@@ -1,0 +1,2217 @@
+{
+  "description": "Round 3 Task C baseline schema equivalence contract for the pre-Round-3 SQLite database. Generated from a brand-new database created solely by EF Core migration 20261219110358_Round3Baseline; used by scripts/adopt-migrations.ps1 (never edit by hand).",
+  "provider": "Sqlite",
+  "migrationId": "20261219110358_Round3Baseline",
+  "productVersion": "10.0.16",
+  "reconciliations": [
+    {
+      "id": "add-missing-payment-refund-fk-index",
+      "reason": "Pre-Round-3 live/dev databases had PaymentRefunds created by ad-hoc raw SQL (Seed.EnsureSchemaAdditionsAsync), which omitted the FK index IX_PaymentRefunds_PaymentID that the EF model and the baseline migration create on fresh databases. Index-only, additive, non-destructive, idempotent.",
+      "sql": "CREATE INDEX IF NOT EXISTS \"IX_PaymentRefunds_PaymentID\" ON \"PaymentRefunds\" (\"PaymentID\");"
+    }
+  ],
+  "shape": {
+    "tables": {
+      "AppointmentStatusHistory": {
+        "columns": [
+          {
+            "name": "HistoryID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "AppointmentID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "BookingStatusID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "ChangedByUserID",
+            "type": "INTEGER",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "ChangedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Reason",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_AppointmentStatusHistory_ChangedByUserID": {
+            "unique": false,
+            "columns": [
+              "ChangedByUserID"
+            ],
+            "where": null
+          },
+          "IX_AppointmentStatusHistory_BookingStatusID": {
+            "unique": false,
+            "columns": [
+              "BookingStatusID"
+            ],
+            "where": null
+          },
+          "IX_AppointmentStatusHistory_AppointmentID": {
+            "unique": false,
+            "columns": [
+              "AppointmentID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "AppointmentID"
+            ],
+            "refTable": "Appointments",
+            "refColumns": [
+              "AppointmentID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "BookingStatusID"
+            ],
+            "refTable": "BookingStatuses",
+            "refColumns": [
+              "BookingStatusID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "ChangedByUserID"
+            ],
+            "refTable": "Users",
+            "refColumns": [
+              "UserID"
+            ],
+            "onDelete": "RESTRICT",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "Appointments": {
+        "columns": [
+          {
+            "name": "AppointmentID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "DoctorID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "ClinicID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "PatientID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "BookedByUserID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "BookingStatusID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "AppointmentDate",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "AppointmentTime",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "DurationMinutes",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "ConsultationPrice",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "QueueNumber",
+            "type": "INTEGER",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "SessionID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "RescheduledFromAppointmentID",
+            "type": "INTEGER",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "HoldExpiresAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "VisitReason",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Notes",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [
+          {
+            "name": "CK_Appointments_1",
+            "expr": "[ConsultationPrice] >= 0"
+          },
+          {
+            "name": "CK_Appointments_3",
+            "expr": "[DurationMinutes] > 0 AND [DurationMinutes] <= 720"
+          }
+        ],
+        "indexes": {
+          "IX_Appointments_SessionID": {
+            "unique": false,
+            "columns": [
+              "SessionID"
+            ],
+            "where": null
+          },
+          "IX_Appointments_RescheduledFromAppointmentID": {
+            "unique": false,
+            "columns": [
+              "RescheduledFromAppointmentID"
+            ],
+            "where": null
+          },
+          "IX_Appointments_PatientID": {
+            "unique": false,
+            "columns": [
+              "PatientID"
+            ],
+            "where": null
+          },
+          "IX_Appointments_DoctorID_ClinicID": {
+            "unique": false,
+            "columns": [
+              "DoctorID",
+              "ClinicID"
+            ],
+            "where": null
+          },
+          "IX_Appointments_DoctorID_AppointmentDate_AppointmentTime": {
+            "unique": true,
+            "columns": [
+              "DoctorID",
+              "AppointmentDate",
+              "AppointmentTime"
+            ],
+            "where": "\"BookingStatusID\" IN (1, 2, 3, 4)"
+          },
+          "IX_Appointments_BookingStatusID": {
+            "unique": false,
+            "columns": [
+              "BookingStatusID"
+            ],
+            "where": null
+          },
+          "IX_Appointments_BookedByUserID": {
+            "unique": false,
+            "columns": [
+              "BookedByUserID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "BookedByUserID"
+            ],
+            "refTable": "Users",
+            "refColumns": [
+              "UserID"
+            ],
+            "onDelete": "RESTRICT",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "BookingStatusID"
+            ],
+            "refTable": "BookingStatuses",
+            "refColumns": [
+              "BookingStatusID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "DoctorID",
+              "ClinicID"
+            ],
+            "refTable": "DoctorClinics",
+            "refColumns": [
+              "DoctorID",
+              "ClinicID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "PatientID"
+            ],
+            "refTable": "Patients",
+            "refColumns": [
+              "PatientID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "RescheduledFromAppointmentID"
+            ],
+            "refTable": "Appointments",
+            "refColumns": [
+              "AppointmentID"
+            ],
+            "onDelete": "RESTRICT",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "SessionID"
+            ],
+            "refTable": "DoctorSessions",
+            "refColumns": [
+              "SessionID"
+            ],
+            "onDelete": "RESTRICT",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "BookingStatuses": {
+        "columns": [
+          {
+            "name": "BookingStatusID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "StatusName",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Description",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "SortOrder",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_BookingStatuses_StatusName": {
+            "unique": true,
+            "columns": [
+              "StatusName"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": []
+      },
+      "ClinicReceptionists": {
+        "columns": [
+          {
+            "name": "ClinicID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "ReceptionistID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 2,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": false,
+        "checks": [],
+        "indexes": {
+          "IX_ClinicReceptionists_ReceptionistID": {
+            "unique": false,
+            "columns": [
+              "ReceptionistID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "ClinicID"
+            ],
+            "refTable": "Clinics",
+            "refColumns": [
+              "ClinicID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "ReceptionistID"
+            ],
+            "refTable": "Receptionists",
+            "refColumns": [
+              "ReceptionistID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "Clinics": {
+        "columns": [
+          {
+            "name": "ClinicID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "Name",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Address",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Phone",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Email",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {},
+        "foreignKeys": []
+      },
+      "ContactMessages": {
+        "columns": [
+          {
+            "name": "ContactMessageID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "FullName",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Email",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Phone",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Subject",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Message",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsRead",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {},
+        "foreignKeys": []
+      },
+      "DoctorClinics": {
+        "columns": [
+          {
+            "name": "DoctorID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "ClinicID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 2,
+            "dflt": null
+          },
+          {
+            "name": "ConsultationPrice",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "ConsultationDurationMinutes",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "MaxPatientsPerDay",
+            "type": "INTEGER",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": false,
+        "checks": [
+          {
+            "name": "CK_DoctorClinics_1",
+            "expr": "[ConsultationPrice] >= 0"
+          },
+          {
+            "name": "CK_DoctorClinics_2",
+            "expr": "[ConsultationDurationMinutes] > 0"
+          }
+        ],
+        "indexes": {
+          "IX_DoctorClinics_ClinicID": {
+            "unique": false,
+            "columns": [
+              "ClinicID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "ClinicID"
+            ],
+            "refTable": "Clinics",
+            "refColumns": [
+              "ClinicID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "DoctorID"
+            ],
+            "refTable": "Doctors",
+            "refColumns": [
+              "DoctorID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "DoctorScheduleExceptions": {
+        "columns": [
+          {
+            "name": "ExceptionID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "DoctorID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "ClinicID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "ExceptionDate",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "StartTime",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "EndTime",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsAvailable",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Reason",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_DoctorScheduleExceptions_DoctorID_ClinicID": {
+            "unique": false,
+            "columns": [
+              "DoctorID",
+              "ClinicID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "DoctorID",
+              "ClinicID"
+            ],
+            "refTable": "DoctorClinics",
+            "refColumns": [
+              "DoctorID",
+              "ClinicID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "DoctorSchedules": {
+        "columns": [
+          {
+            "name": "ScheduleID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "DoctorID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "ClinicID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "DayOfWeek",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "StartTime",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "EndTime",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "SlotDurationMinutes",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "MaxPatients",
+            "type": "INTEGER",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_DoctorSchedules_DoctorID_ClinicID": {
+            "unique": false,
+            "columns": [
+              "DoctorID",
+              "ClinicID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "DoctorID",
+              "ClinicID"
+            ],
+            "refTable": "DoctorClinics",
+            "refColumns": [
+              "DoctorID",
+              "ClinicID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "DoctorSessions": {
+        "columns": [
+          {
+            "name": "SessionID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "DoctorID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "ClinicID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "ScheduleID",
+            "type": "INTEGER",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "SessionDate",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "StartTime",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "EndTime",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "MaxPatients",
+            "type": "INTEGER",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_DoctorSessions_ScheduleID": {
+            "unique": false,
+            "columns": [
+              "ScheduleID"
+            ],
+            "where": null
+          },
+          "IX_DoctorSessions_DoctorID_ClinicID": {
+            "unique": false,
+            "columns": [
+              "DoctorID",
+              "ClinicID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "DoctorID",
+              "ClinicID"
+            ],
+            "refTable": "DoctorClinics",
+            "refColumns": [
+              "DoctorID",
+              "ClinicID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "ScheduleID"
+            ],
+            "refTable": "DoctorSchedules",
+            "refColumns": [
+              "ScheduleID"
+            ],
+            "onDelete": "RESTRICT",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "Doctors": {
+        "columns": [
+          {
+            "name": "DoctorID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "UserID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "SpecializationID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Subtitle",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Achievement",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "PracticeStartDate",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "PhotoUrl",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_Doctors_UserID": {
+            "unique": true,
+            "columns": [
+              "UserID"
+            ],
+            "where": null
+          },
+          "IX_Doctors_SpecializationID": {
+            "unique": false,
+            "columns": [
+              "SpecializationID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "SpecializationID"
+            ],
+            "refTable": "Specializations",
+            "refColumns": [
+              "SpecializationID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "UserID"
+            ],
+            "refTable": "Users",
+            "refColumns": [
+              "UserID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "Genders": {
+        "columns": [
+          {
+            "name": "GenderID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "GenderName",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_Genders_GenderName": {
+            "unique": true,
+            "columns": [
+              "GenderName"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": []
+      },
+      "Notifications": {
+        "columns": [
+          {
+            "name": "NotificationID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "UserID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Title",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Body",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsRead",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "ReadAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "RelatedAppointmentID",
+            "type": "INTEGER",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_Notifications_UserID": {
+            "unique": false,
+            "columns": [
+              "UserID"
+            ],
+            "where": null
+          },
+          "IX_Notifications_RelatedAppointmentID": {
+            "unique": false,
+            "columns": [
+              "RelatedAppointmentID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "RelatedAppointmentID"
+            ],
+            "refTable": "Appointments",
+            "refColumns": [
+              "AppointmentID"
+            ],
+            "onDelete": "RESTRICT",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "UserID"
+            ],
+            "refTable": "Users",
+            "refColumns": [
+              "UserID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "Patients": {
+        "columns": [
+          {
+            "name": "PatientID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "OwnerUserID",
+            "type": "INTEGER",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "FullName",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "DateOfBirth",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "GenderID",
+            "type": "INTEGER",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "RelationshipType",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Phone",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [
+          {
+            "name": "CK_Patients_1",
+            "expr": "\"OwnerUserID\" IS NOT NULL OR length(trim(coalesce(\"Phone\",''))) > 0"
+          },
+          {
+            "name": "CK_Patients_2",
+            "expr": "[RelationshipType] IS NULL OR [RelationshipType] IN ('Self','Son','Daughter','Father','Mother','Spouse','Other')"
+          }
+        ],
+        "indexes": {
+          "IX_Patients_OwnerUserID": {
+            "unique": true,
+            "columns": [
+              "OwnerUserID"
+            ],
+            "where": "\"RelationshipType\" = 'Self' AND \"OwnerUserID\" IS NOT NULL"
+          },
+          "IX_Patients_GenderID": {
+            "unique": false,
+            "columns": [
+              "GenderID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "GenderID"
+            ],
+            "refTable": "Genders",
+            "refColumns": [
+              "GenderID"
+            ],
+            "onDelete": "RESTRICT",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "OwnerUserID"
+            ],
+            "refTable": "Users",
+            "refColumns": [
+              "UserID"
+            ],
+            "onDelete": "RESTRICT",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "PaymentMethods": {
+        "columns": [
+          {
+            "name": "PaymentMethodID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "MethodName",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Description",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_PaymentMethods_MethodName": {
+            "unique": true,
+            "columns": [
+              "MethodName"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": []
+      },
+      "PaymentRefunds": {
+        "columns": [
+          {
+            "name": "RefundID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "PaymentID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Amount",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IdempotencyKey",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedByUserID",
+            "type": "INTEGER",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Reason",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_PaymentRefunds_PaymentID": {
+            "unique": false,
+            "columns": [
+              "PaymentID"
+            ],
+            "where": null
+          },
+          "IX_PaymentRefunds_IdempotencyKey": {
+            "unique": true,
+            "columns": [
+              "IdempotencyKey"
+            ],
+            "where": "\"IdempotencyKey\" IS NOT NULL"
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "PaymentID"
+            ],
+            "refTable": "Payments",
+            "refColumns": [
+              "PaymentID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "PaymentStatuses": {
+        "columns": [
+          {
+            "name": "PaymentStatusID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "StatusName",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Description",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_PaymentStatuses_StatusName": {
+            "unique": true,
+            "columns": [
+              "StatusName"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": []
+      },
+      "Payments": {
+        "columns": [
+          {
+            "name": "PaymentID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "AppointmentID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "PaymentMethodID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "PaymentStatusID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Amount",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "RefundedAmount",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "PaidAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "TransactionReference",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_Payments_PaymentStatusID": {
+            "unique": false,
+            "columns": [
+              "PaymentStatusID"
+            ],
+            "where": null
+          },
+          "IX_Payments_PaymentMethodID": {
+            "unique": false,
+            "columns": [
+              "PaymentMethodID"
+            ],
+            "where": null
+          },
+          "IX_Payments_AppointmentID": {
+            "unique": true,
+            "columns": [
+              "AppointmentID"
+            ],
+            "where": "\"PaymentStatusID\" IN (2, 6)"
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "AppointmentID"
+            ],
+            "refTable": "Appointments",
+            "refColumns": [
+              "AppointmentID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "PaymentMethodID"
+            ],
+            "refTable": "PaymentMethods",
+            "refColumns": [
+              "PaymentMethodID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "PaymentStatusID"
+            ],
+            "refTable": "PaymentStatuses",
+            "refColumns": [
+              "PaymentStatusID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "Receptionists": {
+        "columns": [
+          {
+            "name": "ReceptionistID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "UserID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_Receptionists_UserID": {
+            "unique": true,
+            "columns": [
+              "UserID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "UserID"
+            ],
+            "refTable": "Users",
+            "refColumns": [
+              "UserID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "Reviews": {
+        "columns": [
+          {
+            "name": "ReviewID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "AppointmentID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Rating",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Comment",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsVisible",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [
+          {
+            "name": "CK_Reviews_1",
+            "expr": "[Rating] BETWEEN 1 AND 5"
+          }
+        ],
+        "indexes": {
+          "IX_Reviews_AppointmentID": {
+            "unique": true,
+            "columns": [
+              "AppointmentID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "AppointmentID"
+            ],
+            "refTable": "Appointments",
+            "refColumns": [
+              "AppointmentID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "Roles": {
+        "columns": [
+          {
+            "name": "RoleID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "RoleName",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Description",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_Roles_RoleName": {
+            "unique": true,
+            "columns": [
+              "RoleName"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": []
+      },
+      "Specializations": {
+        "columns": [
+          {
+            "name": "SpecializationID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "Name",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Description",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_Specializations_Name": {
+            "unique": true,
+            "columns": [
+              "Name"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": []
+      },
+      "UserRoles": {
+        "columns": [
+          {
+            "name": "UserID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "RoleID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 2,
+            "dflt": null
+          },
+          {
+            "name": "AssignedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": false,
+        "checks": [],
+        "indexes": {
+          "IX_UserRoles_RoleID": {
+            "unique": false,
+            "columns": [
+              "RoleID"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "RoleID"
+            ],
+            "refTable": "Roles",
+            "refColumns": [
+              "RoleID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          },
+          {
+            "columns": [
+              "UserID"
+            ],
+            "refTable": "Users",
+            "refColumns": [
+              "UserID"
+            ],
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      },
+      "Users": {
+        "columns": [
+          {
+            "name": "UserID",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 1,
+            "dflt": null
+          },
+          {
+            "name": "FullName",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Phone",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Email",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "PasswordHash",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "Address",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "DateOfBirth",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "GenderID",
+            "type": "INTEGER",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "IsActive",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "EmailConfirmed",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "PhoneConfirmed",
+            "type": "INTEGER",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "LastLoginAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "CreatedAt",
+            "type": "TEXT",
+            "notnull": true,
+            "pk": 0,
+            "dflt": null
+          },
+          {
+            "name": "UpdatedAt",
+            "type": "TEXT",
+            "notnull": false,
+            "pk": 0,
+            "dflt": null
+          }
+        ],
+        "autoincrement": true,
+        "checks": [],
+        "indexes": {
+          "IX_Users_Phone": {
+            "unique": true,
+            "columns": [
+              "Phone"
+            ],
+            "where": null
+          },
+          "IX_Users_GenderID": {
+            "unique": false,
+            "columns": [
+              "GenderID"
+            ],
+            "where": null
+          },
+          "IX_Users_Email": {
+            "unique": true,
+            "columns": [
+              "Email"
+            ],
+            "where": null
+          }
+        },
+        "foreignKeys": [
+          {
+            "columns": [
+              "GenderID"
+            ],
+            "refTable": "Genders",
+            "refColumns": [
+              "GenderID"
+            ],
+            "onDelete": "RESTRICT",
+            "onUpdate": "NO ACTION"
+          }
+        ]
+      }
+    },
+    "triggers": {
+      "trg_Appointments_NoOverlap_Insert": "CREATE TRIGGER \"trg_Appointments_NoOverlap_Insert\" BEFORE INSERT ON \"Appointments\" WHEN NEW.\"BookingStatusID\" IN (1, 2, 3, 4) BEGIN SELECT RAISE(ABORT, 'appointment_overlap') WHERE EXISTS ( SELECT 1 FROM \"Appointments\" AS a WHERE a.\"DoctorID\" = NEW.\"DoctorID\" AND a.\"AppointmentDate\" = NEW.\"AppointmentDate\" AND a.\"BookingStatusID\" IN (1, 2, 3, 4) AND (CAST(substr(a.\"AppointmentTime\", 1, 2) AS INTEGER) * 60 + CAST(substr(a.\"AppointmentTime\", 4, 2) AS INTEGER)) < (CAST(substr(NEW.\"AppointmentTime\", 1, 2) AS INTEGER) * 60 + CAST(substr(NEW.\"AppointmentTime\", 4, 2) AS INTEGER)) + NEW.\"DurationMinutes\" AND (CAST(substr(a.\"AppointmentTime\", 1, 2) AS INTEGER) * 60 + CAST(substr(a.\"AppointmentTime\", 4, 2) AS INTEGER)) + a.\"DurationMinutes\" > (CAST(substr(NEW.\"AppointmentTime\", 1, 2) AS INTEGER) * 60 + CAST(substr(NEW.\"AppointmentTime\", 4, 2) AS INTEGER)) ); END",
+      "trg_Appointments_NoOverlap_Update": "CREATE TRIGGER \"trg_Appointments_NoOverlap_Update\" BEFORE UPDATE OF \"DoctorID\", \"AppointmentDate\", \"AppointmentTime\", \"DurationMinutes\", \"BookingStatusID\" ON \"Appointments\" WHEN NEW.\"BookingStatusID\" IN (1, 2, 3, 4) BEGIN SELECT RAISE(ABORT, 'appointment_overlap') WHERE EXISTS ( SELECT 1 FROM \"Appointments\" AS a WHERE a.\"DoctorID\" = NEW.\"DoctorID\" AND a.\"AppointmentDate\" = NEW.\"AppointmentDate\" AND a.\"AppointmentID\" <> NEW.\"AppointmentID\" AND a.\"BookingStatusID\" IN (1, 2, 3, 4) AND (CAST(substr(a.\"AppointmentTime\", 1, 2) AS INTEGER) * 60 + CAST(substr(a.\"AppointmentTime\", 4, 2) AS INTEGER)) < (CAST(substr(NEW.\"AppointmentTime\", 1, 2) AS INTEGER) * 60 + CAST(substr(NEW.\"AppointmentTime\", 4, 2) AS INTEGER)) + NEW.\"DurationMinutes\" AND (CAST(substr(a.\"AppointmentTime\", 1, 2) AS INTEGER) * 60 + CAST(substr(a.\"AppointmentTime\", 4, 2) AS INTEGER)) + a.\"DurationMinutes\" > (CAST(substr(NEW.\"AppointmentTime\", 1, 2) AS INTEGER) * 60 + CAST(substr(NEW.\"AppointmentTime\", 4, 2) AS INTEGER)) ); END"
+    }
+  }
+}

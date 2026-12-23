@@ -1,0 +1,3443 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Eh Gezly | احجزلي — Healthcare Platform</title>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Cairo:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+
+<script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js"></script>
+
+<style>
+:root{
+    --primary:#087F8C;
+    --primary-dark:#05636D;
+    --secondary:#14B8A6;
+    --navy:#123047;
+    --background:#F4F7FA;
+    --surface:#FFFFFF;
+    --text:#172D42;
+    --muted:#8291A5;
+    --border:#E5EBF1;
+    --soft:#E8F7F5;
+    --green:#16A36A;
+    --red:#DC5252;
+    --blue:#466BD9;
+    --shadow:0 4px 16px rgba(24,49,72,.035);
+}
+
+body.dark{
+    --background:#0C1724;
+    --surface:#132333;
+    --text:#E8F0F8;
+    --muted:#94A9BC;
+    --border:#263A4C;
+    --soft:#153C40;
+    --navy:#E5EFF7;
+    --primary:#22B7B0;
+    --primary-dark:#159D98;
+    --shadow:none;
+}
+
+*{
+    box-sizing:border-box;
+    margin:0;
+    padding:0;
+}
+
+body{
+    background:var(--background);
+    color:var(--text);
+    font-family:Inter,Cairo,sans-serif;
+    font-size:14px;
+    transition:background .25s;
+}
+
+[dir="rtl"] body{
+    font-family:Cairo,Inter,sans-serif;
+}
+
+button,input,select,textarea{
+    font:inherit;
+}
+
+button{
+    border:none;
+    background:none;
+    color:inherit;
+    cursor:pointer;
+    transition:all .2s;
+}
+
+button:hover{
+    filter:brightness(.96);
+}
+
+button:focus-visible,
+a:focus-visible{
+    outline:3px solid #40CEC1;
+    outline-offset:3px;
+}
+
+input,select,textarea{
+    padding:13px 15px;
+    border:1px solid var(--border);
+    border-radius:11px;
+    background:var(--surface);
+    color:var(--text);
+    width:100%;
+    outline:none;
+}
+
+input:focus,select:focus{
+    border-color:var(--primary);
+}
+
+h1{
+    font-size:28px;
+    letter-spacing:-1px;
+    line-height:1.3;
+}
+
+h2{
+    font-size:20px;
+    letter-spacing:-.5px;
+}
+
+h3{
+    font-size:16px;
+}
+
+p{
+    line-height:1.7;
+}
+
+small,.muted{
+    color:var(--muted);
+}
+
+svg{
+    width:20px;
+    height:20px;
+    vertical-align:middle;
+    flex-shrink:0;
+}
+
+.flex{
+    display:flex;
+    align-items:center;
+    gap:12px;
+    flex-wrap:wrap;
+}
+
+.between{
+    display:flex;
+    justify-content:space-between;
+    align-items:center;
+    gap:15px;
+    flex-wrap:wrap;
+}
+
+.stack{
+    display:grid;
+    gap:22px;
+}
+
+.btn{
+    display:inline-flex;
+    justify-content:center;
+    align-items:center;
+    gap:8px;
+    padding:13px 20px;
+    border-radius:11px;
+    font-weight:600;
+    background:var(--primary);
+    color:white;
+}
+
+.btn:hover{
+    transform:translateY(-2px);
+    box-shadow:0 5px 14px #087F8C25;
+}
+
+.btn.light{
+    background:var(--soft);
+    color:var(--primary);
+}
+
+.btn.outline{
+    background:var(--surface);
+    border:1px solid var(--border);
+    color:var(--text);
+}
+
+.btn.white{
+    background:white;
+    color:#087F8C;
+}
+
+.btn.danger{
+    background:#FEECEC;
+    color:#D74A4A;
+}
+
+.btn.small{
+    font-size:12px;
+    padding:9px 13px;
+}
+
+.link{
+    color:var(--primary);
+    font-weight:600;
+}
+
+.card{
+    background:var(--surface);
+    border:1px solid var(--border);
+    border-radius:19px;
+    padding:23px;
+    box-shadow:var(--shadow);
+}
+
+.logo{
+    display:flex;
+    align-items:center;
+    gap:11px;
+}
+
+.logo-icon{
+    width:45px;
+    height:45px;
+    border-radius:15px;
+    background:linear-gradient(135deg,#087F8C,#14B8A6);
+    display:grid;
+    place-items:center;
+    color:white;
+    box-shadow:0 5px 14px #087F8C25;
+}
+
+.logo-icon svg{
+    width:28px;
+    height:28px;
+}
+
+.logo strong{
+    font-size:24px;
+    letter-spacing:-1.2px;
+    color:var(--navy);
+}
+
+.logo strong span{
+    color:var(--primary);
+}
+
+.logo small{
+    display:block;
+    font-size:10px;
+    letter-spacing:2px;
+    margin-top:2px;
+}
+
+.sidebar{
+    position:fixed;
+    inset-block:0;
+    inset-inline-start:0;
+    width:258px;
+    padding:27px 18px;
+    background:var(--surface);
+    border-inline-end:1px solid var(--border);
+    display:flex;
+    flex-direction:column;
+    z-index:50;
+    overflow:auto;
+}
+
+.sidebar .logo{
+    padding:0 10px;
+    margin-bottom:30px;
+}
+
+.portal-switch{
+    padding:13px;
+    border-radius:13px;
+    background:var(--background);
+    margin-bottom:22px;
+}
+
+.portal-switch small{
+    display:block;
+    margin-bottom:7px;
+    font-size:10px;
+    text-transform:uppercase;
+    letter-spacing:1.3px;
+    font-weight:700;
+}
+
+.portal-switch select{
+    padding:10px;
+    font-weight:600;
+    color:var(--primary);
+}
+
+.nav-title{
+    font-size:10px;
+    font-weight:700;
+    color:var(--muted);
+    text-transform:uppercase;
+    letter-spacing:1.5px;
+    margin:15px 13px;
+}
+
+.nav-item{
+    width:100%;
+    display:flex;
+    align-items:center;
+    gap:13px;
+    padding:14px 15px;
+    border-radius:11px;
+    margin-bottom:5px;
+    font-weight:500;
+    color:var(--muted);
+    text-align:start;
+}
+
+.nav-item:hover{
+    background:var(--background);
+    color:var(--primary);
+}
+
+.nav-item.active{
+    background:var(--soft);
+    color:var(--primary);
+    font-weight:700;
+}
+
+.sidebar-bottom{
+    margin-top:auto;
+    padding-top:20px;
+}
+
+.help-card{
+    background:var(--soft);
+    border-radius:15px;
+    padding:17px;
+    margin-bottom:15px;
+}
+
+.help-card h3{
+    color:var(--primary);
+    margin:10px 0 6px;
+}
+
+.help-card p{
+    color:var(--muted);
+    font-size:12px;
+    margin-bottom:12px;
+}
+
+.workspace{
+    margin-inline-start:258px;
+}
+
+.topbar{
+    height:81px;
+    background:var(--surface);
+    border-bottom:1px solid var(--border);
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    padding:0 35px;
+    position:sticky;
+    top:0;
+    z-index:30;
+}
+
+.top-search{
+    display:flex;
+    align-items:center;
+    gap:12px;
+    width:360px;
+    padding:0 15px;
+    background:var(--background);
+    border-radius:12px;
+    color:var(--muted);
+}
+
+.top-search input{
+    border:none;
+    background:none;
+    padding:13px 0;
+}
+
+.icon-button{
+    width:42px;
+    height:42px;
+    border-radius:12px;
+    background:var(--background);
+    display:grid;
+    place-items:center;
+    position:relative;
+    color:var(--text);
+}
+
+.notification-dot{
+    width:9px;
+    height:9px;
+    background:#F05F65;
+    border:2px solid var(--surface);
+    border-radius:50%;
+    position:absolute;
+    top:8px;
+    inset-inline-end:9px;
+}
+
+.avatar{
+    height:44px;
+    width:44px;
+    display:grid;
+    place-items:center;
+    border-radius:50%;
+    background:#DDF3EF;
+    color:#087F8C;
+    font-weight:700;
+    object-fit:cover;
+    flex-shrink:0;
+}
+
+.avatar.large{
+    width:80px;
+    height:80px;
+    border-radius:22px;
+    font-size:24px;
+}
+
+.user-info{
+    text-align:start;
+    line-height:1.5;
+}
+
+.user-info strong{
+    display:block;
+    font-size:13px;
+}
+
+.user-info small{
+    font-size:11px;
+}
+
+main{
+    max-width:1640px;
+    margin:auto;
+    padding:32px 36px;
+}
+
+.page-heading p{
+    color:var(--muted);
+    margin-top:6px;
+}
+
+.hero{
+    background:linear-gradient(115deg,#075762,#07848D 62%,#17B3A5);
+    min-height:255px;
+    border-radius:24px;
+    position:relative;
+    overflow:hidden;
+    display:flex;
+    align-items:center;
+    padding:40px;
+    color:white;
+}
+
+.hero:before{
+    content:"";
+    width:420px;
+    height:420px;
+    position:absolute;
+    inset-inline-end:-70px;
+    top:-150px;
+    background:#FFFFFF09;
+    border:1px solid #FFFFFF20;
+    border-radius:50%;
+}
+
+.hero:after{
+    content:"";
+    width:280px;
+    height:280px;
+    position:absolute;
+    inset-inline-end:100px;
+    bottom:-170px;
+    border:1px solid #FFFFFF25;
+    border-radius:50%;
+}
+
+.hero-content{
+    position:relative;
+    z-index:2;
+    max-width:62%;
+}
+
+.hero-label{
+    color:#A9ECE5;
+    font-weight:600;
+    font-size:11px;
+    text-transform:uppercase;
+    letter-spacing:2px;
+    margin-bottom:12px;
+}
+
+.hero h1{
+    font-size:34px;
+    letter-spacing:-1.2px;
+    margin-bottom:10px;
+}
+
+.hero p{
+    color:#CBEDEB;
+    margin-bottom:22px;
+    max-width:480px;
+    font-size:15px;
+}
+
+.hero-visual{
+    position:absolute;
+    inset-inline-end:6%;
+    width:240px;
+    height:240px;
+    display:grid;
+    place-items:center;
+}
+
+.hero-circle{
+    width:210px;
+    height:210px;
+    position:absolute;
+    border-radius:50%;
+    border:1px solid #FFFFFF42;
+    background:#FFFFFF0C;
+    display:grid;
+    place-items:center;
+}
+
+.hero-circle:before{
+    content:"";
+    width:165px;
+    height:165px;
+    position:absolute;
+    border-radius:50%;
+    background:#FFFFFF15;
+}
+
+.hero-circle svg{
+    width:110px;
+    height:110px;
+    stroke-width:1.3;
+}
+
+.floating-card{
+    position:absolute;
+    display:flex;
+    align-items:center;
+    gap:9px;
+    background:white;
+    padding:12px 15px;
+    border-radius:14px;
+    color:#123047;
+    font-size:12px;
+    font-weight:700;
+    box-shadow:0 12px 24px #004E5C35;
+    z-index:2;
+}
+
+.floating-card svg{
+    color:#087F8C;
+}
+
+.fc1{
+    top:23px;
+    inset-inline-end:-12px;
+}
+
+.fc2{
+    bottom:26px;
+    inset-inline-start:-18px;
+}
+
+.stats{
+    display:grid;
+    grid-template-columns:repeat(4,minmax(0,1fr));
+    gap:18px;
+}
+
+.stat{
+    position:relative;
+    overflow:hidden;
+}
+
+.stat-label{
+    color:var(--muted);
+    font-size:13px;
+    font-weight:500;
+}
+
+.stat-icon{
+    width:46px;
+    height:46px;
+    display:grid;
+    place-items:center;
+    border-radius:14px;
+}
+
+.stat-value{
+    font-size:30px;
+    font-weight:750;
+    letter-spacing:-1px;
+    margin:12px 0 5px;
+}
+
+.stat-caption{
+    font-size:11px;
+    color:var(--muted);
+}
+
+.teal{
+    background:#E1F6F2;
+    color:#098B82;
+}
+
+.blue{
+    background:#EAF0FF;
+    color:#4D70D7;
+}
+
+.orange{
+    background:#FFF1DC;
+    color:#D4932B;
+}
+
+.purple{
+    background:#F0E9FC;
+    color:#8860CF;
+}
+
+.grid3{
+    display:grid;
+    grid-template-columns:repeat(3,minmax(0,1fr));
+    gap:20px;
+}
+
+.grid2{
+    display:grid;
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    gap:20px;
+}
+
+.dashboard-grid{
+    display:grid;
+    grid-template-columns:1.4fr 1fr;
+    gap:20px;
+}
+
+.appointment-card{
+    padding:18px 0;
+    border-bottom:1px solid var(--border);
+}
+
+.appointment-card:last-child{
+    border:none;
+    padding-bottom:0;
+}
+
+.appointment-details{
+    flex:1;
+    min-width:130px;
+}
+
+.appointment-details h3{
+    margin-bottom:5px;
+}
+
+.appointment-details p{
+    color:var(--muted);
+    font-size:12px;
+}
+
+.badge{
+    display:inline-flex;
+    align-items:center;
+    gap:5px;
+    font-size:11px;
+    font-weight:600;
+    border-radius:20px;
+    padding:6px 10px;
+    white-space:nowrap;
+}
+
+.confirmed,.paid,.completed{
+    background:#E4F8ED;
+    color:#138956;
+}
+
+.pending,.checked{
+    background:#FFF1D8;
+    color:#B68025;
+}
+
+.cancelled,.unpaid{
+    background:#FFE9E9;
+    color:#D45454;
+}
+
+.consultation{
+    background:#E8F0FF;
+    color:#466BD9;
+}
+
+.doctor-card{
+    display:flex;
+    flex-direction:column;
+    gap:17px;
+    transition:.2s;
+}
+
+.doctor-card:hover{
+    transform:translateY(-4px);
+    box-shadow:0 10px 28px #1B48600D;
+    border-color:#91D7D1;
+}
+
+.doctor-photo{
+    width:77px;
+    height:77px;
+    border-radius:20px;
+    object-fit:cover;
+    background:#E1F6F2;
+}
+
+.doctor-card h3{
+    margin-bottom:5px;
+    font-size:17px;
+}
+
+.specialty{
+    font-size:13px;
+    font-weight:600;
+    color:var(--primary);
+}
+
+.rating{
+    color:#ECA626;
+    font-size:13px;
+    font-weight:700;
+    margin-top:6px;
+}
+
+.doctor-info{
+    display:grid;
+    gap:12px;
+    font-size:13px;
+    color:var(--muted);
+}
+
+.doctor-info div{
+    display:flex;
+    gap:9px;
+    align-items:center;
+}
+
+.doctor-info svg{
+    color:var(--primary);
+    width:17px;
+    height:17px;
+}
+
+.divider{
+    border-top:1px solid var(--border);
+}
+
+.price{
+    font-size:21px;
+    font-weight:750;
+    color:var(--text);
+}
+
+.filters{
+    display:grid;
+    grid-template-columns:2fr 1fr 1fr;
+    gap:13px;
+}
+
+.specialties{
+    display:grid;
+    grid-template-columns:repeat(6,minmax(0,1fr));
+    gap:14px;
+}
+
+.specialty-card{
+    padding:20px 10px;
+    text-align:center;
+    display:grid;
+    justify-items:center;
+    gap:12px;
+    font-weight:600;
+    font-size:12px;
+}
+
+.specialty-card:hover{
+    transform:translateY(-3px);
+    border-color:var(--primary);
+}
+
+.specialty-card .stat-icon{
+    width:52px;
+    height:52px;
+    border-radius:17px;
+}
+
+.specialty-card svg{
+    width:26px;
+    height:26px;
+}
+
+.table-container{
+    overflow:auto;
+}
+
+table{
+    width:100%;
+    text-align:start;
+    border-collapse:collapse;
+    white-space:nowrap;
+}
+
+th{
+    color:var(--muted);
+    text-align:start;
+    padding:15px;
+    font-size:11px;
+    text-transform:uppercase;
+    font-weight:600;
+    letter-spacing:.6px;
+    background:var(--background);
+}
+
+td{
+    padding:17px 15px;
+    border-bottom:1px solid var(--border);
+    font-size:13px;
+}
+
+tr:last-child td{
+    border-bottom:none;
+}
+
+.queue-number{
+    width:43px;
+    height:43px;
+    border-radius:13px;
+    background:var(--soft);
+    color:var(--primary);
+    font-size:16px;
+    font-weight:700;
+    display:grid;
+    place-items:center;
+}
+
+.quick-action{
+    display:flex;
+    align-items:center;
+    text-align:start;
+    width:100%;
+    gap:13px;
+    padding:15px 0;
+    border-bottom:1px solid var(--border);
+}
+
+.quick-action:last-child{
+    border-bottom:none;
+}
+
+.quick-action:hover{
+    color:var(--primary);
+}
+
+.quick-action .action-text{
+    flex:1;
+}
+
+.quick-action small{
+    display:block;
+    margin-top:4px;
+}
+
+.chart{
+    display:flex;
+    align-items:flex-end;
+    justify-content:space-around;
+    gap:14px;
+    height:240px;
+    margin-top:25px;
+    border-bottom:1px solid var(--border);
+    background:repeating-linear-gradient(
+        to top,
+        transparent,
+        transparent 58px,
+        var(--border) 59px,
+        transparent 60px
+    );
+}
+
+.bar-group{
+    height:100%;
+    flex:1;
+    display:flex;
+    justify-content:center;
+    align-items:flex-end;
+    gap:5px;
+}
+
+.bar{
+    width:26%;
+    max-width:32px;
+    background:linear-gradient(#14B8A6,#087F8C);
+    border-radius:7px 7px 0 0;
+    animation:grow .6s ease;
+    transform-origin:bottom;
+}
+
+.bar.secondary{
+    background:#C8E7E6;
+}
+
+@keyframes grow{
+    from{transform:scaleY(0)}
+    to{transform:scaleY(1)}
+}
+
+.chart-labels{
+    display:flex;
+    justify-content:space-around;
+    color:var(--muted);
+    padding-top:12px;
+    font-size:11px;
+}
+
+.progress{
+    height:9px;
+    background:var(--background);
+    border-radius:10px;
+    overflow:hidden;
+    margin-top:9px;
+}
+
+.progress div{
+    height:100%;
+    border-radius:10px;
+    background:var(--primary);
+}
+
+.modal-overlay{
+    display:none;
+    position:fixed;
+    inset:0;
+    z-index:100;
+    background:#102D416B;
+    backdrop-filter:blur(5px);
+    align-items:center;
+    justify-content:center;
+    padding:20px;
+}
+
+.modal-overlay.open{
+    display:flex;
+}
+
+.modal{
+    width:570px;
+    max-width:100%;
+    max-height:92vh;
+    overflow:auto;
+    padding:28px;
+    background:var(--surface);
+    border-radius:24px;
+    box-shadow:0 25px 80px #0C2A3F40;
+    animation:appear .2s ease;
+}
+
+@keyframes appear{
+    from{opacity:0;transform:translateY(18px)}
+    to{opacity:1;transform:translateY(0)}
+}
+
+.modal-header{
+    margin-bottom:23px;
+}
+
+.form-group{
+    display:grid;
+    gap:8px;
+}
+
+.form-group label{
+    font-size:13px;
+    font-weight:600;
+}
+
+.days{
+    display:flex;
+    gap:9px;
+    overflow:auto;
+    padding:4px 0 9px;
+}
+
+.day{
+    flex-shrink:0;
+    width:63px;
+    border-radius:13px;
+    padding:12px 8px;
+    border:1px solid var(--border);
+    color:var(--muted);
+    text-align:center;
+    font-size:12px;
+}
+
+.day strong{
+    display:block;
+    font-size:19px;
+    margin:6px 0;
+    color:var(--text);
+}
+
+.day.selected,
+.slot.selected{
+    background:var(--primary);
+    color:white;
+    border-color:var(--primary);
+}
+
+.day.selected strong{
+    color:white;
+}
+
+.slots{
+    display:grid;
+    grid-template-columns:repeat(4,1fr);
+    gap:9px;
+}
+
+.slot{
+    font-size:12px;
+    padding:12px 5px;
+    border:1px solid var(--border);
+    color:var(--primary);
+    font-weight:600;
+    border-radius:10px;
+}
+
+.slot:hover{
+    border-color:var(--primary);
+}
+
+.slot:disabled{
+    opacity:.35;
+    cursor:not-allowed;
+    text-decoration:line-through;
+}
+
+.summary{
+    border-radius:14px;
+    padding:18px;
+    background:var(--soft);
+}
+
+.toast{
+    position:fixed;
+    bottom:25px;
+    inset-inline-end:25px;
+    background:#123047;
+    color:white;
+    padding:17px 22px;
+    border-radius:14px;
+    z-index:200;
+    display:none;
+    align-items:center;
+    gap:12px;
+    box-shadow:0 10px 30px #12304730;
+}
+
+.toast.show{
+    display:flex;
+}
+
+.toast svg{
+    color:#36D9B4;
+}
+
+.empty{
+    padding:50px 20px;
+    text-align:center;
+    color:var(--muted);
+}
+
+.empty svg{
+    width:45px;
+    height:45px;
+    margin-bottom:15px;
+}
+
+.empty h3{
+    color:var(--text);
+    margin-bottom:5px;
+}
+
+.mobile-only{
+    display:none;
+}
+
+footer{
+    color:var(--muted);
+    font-size:12px;
+    padding:20px 35px 35px;
+    text-align:center;
+}
+
+@media(max-width:1250px){
+    .grid3{
+        grid-template-columns:repeat(2,minmax(0,1fr));
+    }
+    .stats{
+        grid-template-columns:repeat(2,minmax(0,1fr));
+    }
+    .dashboard-grid{
+        grid-template-columns:1fr;
+    }
+    .specialties{
+        grid-template-columns:repeat(3,minmax(0,1fr));
+    }
+}
+
+@media(max-width:950px){
+    .sidebar{
+        display:none;
+        box-shadow:0 0 45px #12304730;
+    }
+    .sidebar.open{
+        display:flex;
+    }
+    .workspace{
+        margin-inline-start:0;
+    }
+    .mobile-only{
+        display:inline-flex;
+    }
+    .hero-visual{
+        opacity:.45;
+    }
+    .top-search{
+        width:260px;
+    }
+    .topbar{
+        padding:0 20px;
+    }
+    main{
+        padding:24px 20px;
+    }
+}
+
+@media(max-width:650px){
+    .grid3,.grid2,.filters{
+        grid-template-columns:1fr;
+    }
+    .hero{
+        padding:26px;
+        min-height:235px;
+    }
+    .hero-content{
+        max-width:100%;
+    }
+    .hero-visual{
+        display:none;
+    }
+    .hero h1{
+        font-size:27px;
+    }
+    .top-search,.desktop-only{
+        display:none;
+    }
+    .topbar{
+        height:68px;
+        padding:0 15px;
+    }
+    .topbar .flex{
+        gap:8px;
+    }
+    .stats{
+        gap:12px;
+    }
+    .stat{
+        padding:16px;
+    }
+    .stat-value{
+        font-size:24px;
+    }
+    .stat-label{
+        font-size:12px;
+    }
+    .stat-icon{
+        width:36px;
+        height:36px;
+    }
+    .card{
+        padding:18px;
+    }
+    .slots{
+        grid-template-columns:repeat(3,1fr);
+    }
+    main{
+        padding:22px 15px;
+    }
+    h1{
+        font-size:24px;
+    }
+    h2{
+        font-size:18px;
+    }
+    .stack{
+        gap:17px;
+    }
+    .modal{
+        padding:20px;
+    }
+    .specialties{
+        grid-template-columns:repeat(3,1fr);
+        gap:9px;
+    }
+    .specialty-card{
+        padding:13px 5px;
+        font-size:11px;
+    }
+}
+</style>
+</head>
+
+<body>
+
+<aside class="sidebar" id="sidebar"></aside>
+
+<div class="workspace">
+    <header class="topbar" id="topbar"></header>
+
+    <main id="content"></main>
+
+    <footer>
+        Eh Gezly © 2026 — Healthcare Management Platform · UI Preview
+    </footer>
+</div>
+
+<div class="modal-overlay" id="modalOverlay"
+     onclick="if(event.target===this) closeModal()">
+    <div class="modal" id="modal" role="dialog"
+         aria-modal="true"></div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+let role = "patient";
+let page = "dashboard";
+let arabic = false;
+let selectedDoctor = null;
+let selectedDay = 0;
+let selectedTime = "";
+let toastTimer;
+
+const t = (en,ar) => arabic ? ar : en;
+
+function icon(name){
+    return `<i data-lucide="${name}"></i>`;
+}
+
+function refreshIcons(){
+    if(window.lucide) lucide.createIcons();
+}
+
+function escapeHTML(value){
+    return String(value ?? "").replace(/[&<>"']/g, c => ({
+        "&":"&amp;",
+        "<":"&lt;",
+        ">":"&gt;",
+        '"':"&quot;",
+        "'":"&#39;"
+    }[c]));
+}
+
+const doctors = [
+    {
+        id:1,
+        name:"Dr. Sarah Ahmed",
+        specialty:"Cardiology",
+        specialtyAr:"أمراض القلب",
+        clinic:"Care Medical Center",
+        location:"Nasr City, Cairo",
+        price:450,
+        rating:4.9,
+        reviews:186,
+        duration:30,
+        photo:"https://images.unsplash.com/photo-1559839734-2b71ea197ec2?w=250&h=250&fit=crop"
+    },
+    {
+        id:2,
+        name:"Dr. Ahmed Khaled",
+        specialty:"Dermatology",
+        specialtyAr:"الأمراض الجلدية",
+        clinic:"Elite Health Clinic",
+        location:"New Cairo, Cairo",
+        price:350,
+        rating:4.8,
+        reviews:142,
+        duration:30,
+        photo:"https://images.unsplash.com/photo-1612349317150-e413f6a5b16d?w=250&h=250&fit=crop"
+    },
+    {
+        id:3,
+        name:"Dr. Mona Ibrahim",
+        specialty:"Pediatrics",
+        specialtyAr:"طب الأطفال",
+        clinic:"Life Medical Center",
+        location:"Heliopolis, Cairo",
+        price:300,
+        rating:4.9,
+        reviews:213,
+        duration:30,
+        photo:"https://images.unsplash.com/photo-1594824476967-48c8b964273f?w=250&h=250&fit=crop"
+    },
+    {
+        id:4,
+        name:"Dr. Karim Hassan",
+        specialty:"Dentistry",
+        specialtyAr:"طب الأسنان",
+        clinic:"Smile Dental Clinic",
+        location:"Maadi, Cairo",
+        price:400,
+        rating:4.7,
+        reviews:98,
+        duration:30,
+        photo:"https://images.unsplash.com/photo-1622253692010-333f2da6031d?w=250&h=250&fit=crop"
+    },
+    {
+        id:5,
+        name:"Dr. Dina Mohamed",
+        specialty:"Neurology",
+        specialtyAr:"المخ والأعصاب",
+        clinic:"Horizon Medical Center",
+        location:"New Cairo, Cairo",
+        price:500,
+        rating:4.9,
+        reviews:176,
+        duration:30,
+        photo:"https://images.unsplash.com/photo-1582750433449-648ed127bb54?w=250&h=250&fit=crop"
+    },
+    {
+        id:6,
+        name:"Dr. Omar Adel",
+        specialty:"Ophthalmology",
+        specialtyAr:"طب العيون",
+        clinic:"Vision Eye Clinic",
+        location:"Nasr City, Cairo",
+        price:350,
+        rating:4.8,
+        reviews:128,
+        duration:30,
+        photo:"https://images.unsplash.com/photo-1537368910025-700350fe46c7?w=250&h=250&fit=crop"
+    }
+];
+
+const users = {
+    patient:{
+        name:"Omar Hassan",
+        initials:"OH",
+        title:"Patient",
+        ar:"مريض"
+    },
+    doctor:{
+        name:"Dr. Sarah Ahmed",
+        initials:"SA",
+        title:"Doctor",
+        ar:"طبيب"
+    },
+    receptionist:{
+        name:"Nour Ali",
+        initials:"NA",
+        title:"Receptionist",
+        ar:"موظف الاستقبال"
+    },
+    admin:{
+        name:"Ahmed Mostafa",
+        initials:"AM",
+        title:"Administrator",
+        ar:"مدير المنصة"
+    }
+};
+
+const family = [
+    {name:"Omar Hassan",relation:"Self"},
+    {name:"Ali Omar",relation:"Son"},
+    {name:"Laila Omar",relation:"Daughter"}
+];
+
+const appointments = [
+    {
+        id:1042,doctor:1,patient:"Omar Hassan",
+        day:0,time:"10:00 AM",status:"Confirmed",
+        queue:4,paid:false
+    },
+    {
+        id:1043,doctor:3,patient:"Ali Omar",
+        day:2,time:"11:30 AM",status:"Confirmed",
+        queue:7,paid:true
+    },
+    {
+        id:1038,doctor:2,patient:"Omar Hassan",
+        day:-5,time:"03:00 PM",status:"Completed",
+        queue:9,paid:true
+    },
+    {
+        id:1032,doctor:4,patient:"Laila Omar",
+        day:-12,time:"01:30 PM",status:"Completed",
+        queue:5,paid:true
+    }
+];
+
+const clinicQueue = [
+    {id:1,name:"Mohamed Ali",time:"09:00 AM",status:"Completed",paid:true},
+    {id:2,name:"Sara Mahmoud",time:"09:30 AM",status:"In Consultation",paid:true},
+    {id:3,name:"Amr Ahmed",time:"10:00 AM",status:"Checked In",paid:false},
+    {id:4,name:"Omar Hassan",time:"10:30 AM",status:"Confirmed",paid:false},
+    {id:5,name:"Nada Adel",time:"11:00 AM",status:"Confirmed",paid:false},
+    {id:6,name:"Khaled Ibrahim",time:"11:30 AM",status:"Confirmed",paid:false}
+];
+
+const menus = {
+    patient:[
+        ["dashboard","layout-dashboard","Dashboard","الرئيسية"],
+        ["doctors","search","Find Doctors","البحث عن طبيب"],
+        ["appointments","calendar-days","My Appointments","مواعيدي"],
+        ["family","users","Family Members","أفراد العائلة"],
+        ["payments","wallet","Payments","المدفوعات"],
+        ["reviews","star","My Reviews","تقييماتي"],
+        ["notifications","bell","Notifications","الإشعارات"]
+    ],
+    doctor:[
+        ["dashboard","layout-dashboard","Dashboard","الرئيسية"],
+        ["appointments","calendar-days","Appointments","المواعيد"],
+        ["queue","list-ordered","Live Queue","قائمة الانتظار"],
+        ["schedule","clock","My Schedule","جدول العمل"],
+        ["clinics","hospital","My Clinics","عياداتي"],
+        ["reviews","star","Reviews","التقييمات"],
+        ["reports","chart-no-axes-combined","Statistics","الإحصائيات"]
+    ],
+    receptionist:[
+        ["dashboard","layout-dashboard","Dashboard","الرئيسية"],
+        ["walkin","user-plus","New Walk-in","تسجيل مريض"],
+        ["appointments","calendar-days","Appointments","المواعيد"],
+        ["queue","list-ordered","Patient Queue","قائمة الانتظار"],
+        ["payments","wallet","Cash Collection","تحصيل المدفوعات"],
+        ["reports","chart-column","Daily Reports","التقارير اليومية"]
+    ],
+    admin:[
+        ["dashboard","layout-dashboard","Dashboard","الرئيسية"],
+        ["doctors","stethoscope","Doctors","الأطباء"],
+        ["clinics","hospital","Clinics","العيادات"],
+        ["appointments","calendar-days","Appointments","المواعيد"],
+        ["users","users","Users","المستخدمون"],
+        ["schedule","clock","Schedules","جداول العمل"],
+        ["payments","wallet","Payments","المدفوعات"],
+        ["reports","chart-no-axes-combined","Reports & Analytics","التقارير والتحليلات"],
+        ["reviews","star","Reviews","التقييمات"]
+    ]
+};
+
+function dateLabel(offset){
+    const d = new Date();
+    d.setDate(d.getDate()+offset);
+
+    return d.toLocaleDateString(arabic?"ar-EG":"en-GB",{
+        weekday:"short",
+        day:"numeric",
+        month:"short"
+    });
+}
+
+function doctorPhoto(d){
+    return `<img class="doctor-photo"
+        src="${d.photo}"
+        alt="${escapeHTML(d.name)}"
+        onerror="this.onerror=null;this.style.display='none';
+        this.nextElementSibling.style.display='grid'">
+        <div class="avatar large" style="display:none">
+        ${d.name.replace("Dr. ","").split(" ").map(n=>n[0]).join("")}
+        </div>`;
+}
+
+function badge(status){
+
+    const classes = {
+        "Confirmed":"confirmed",
+        "Completed":"completed",
+        "Pending":"pending",
+        "Paid":"paid",
+        "Unpaid":"unpaid",
+        "Cancelled":"cancelled",
+        "Checked In":"checked",
+        "In Consultation":"consultation"
+    };
+
+    const translations = {
+        "Confirmed":"مؤكد",
+        "Completed":"مكتمل",
+        "Pending":"قيد الانتظار",
+        "Paid":"مدفوع",
+        "Unpaid":"غير مدفوع",
+        "Cancelled":"ملغي",
+        "Checked In":"تم الحضور",
+        "In Consultation":"داخل الكشف"
+    };
+
+    return `<span class="badge ${classes[status]||"confirmed"}">
+        ${arabic?(translations[status]||status):status}
+    </span>`;
+}
+
+function navTo(target){
+    page=target;
+    closeModal();
+    render();
+    window.scrollTo({top:0,behavior:"smooth"});
+}
+
+function changeRole(value){
+    role=value;
+    page="dashboard";
+    render();
+}
+
+function toggleLanguage(){
+    arabic=!arabic;
+    document.documentElement.dir=arabic?"rtl":"ltr";
+    document.documentElement.lang=arabic?"ar":"en";
+    closeModal();
+    render();
+}
+
+function toggleDark(){
+    document.body.classList.toggle("dark");
+    render();
+}
+
+function sidebar(){
+    return `
+        <div class="between">
+            <div class="logo">
+                <div class="logo-icon">${icon("heart-pulse")}</div>
+                <div>
+                    <strong>${arabic?"احجزلي":"Eh <span>Gezly</span>"}</strong>
+                    <small>HEALTHCARE</small>
+                </div>
+            </div>
+            <button class="mobile-only"
+                onclick="$('sidebar').classList.remove('open')">
+                ${icon("x")}
+            </button>
+        </div>
+
+        <div class="portal-switch">
+            <small>${t("Preview workspace","معاينة لوحة التحكم")}</small>
+            <select onchange="changeRole(this.value)">
+                ${Object.entries(users).map(([key,user])=>`
+                    <option value="${key}" ${key===role?"selected":""}>
+                        ${arabic?user.ar:user.title}
+                    </option>
+                `).join("")}
+            </select>
+        </div>
+
+        <div class="nav-title">${t("Main menu","القائمة الرئيسية")}</div>
+
+        ${menus[role].map(item=>`
+            <button class="nav-item ${page===item[0]?"active":""}"
+                onclick="navTo('${item[0]}')">
+                ${icon(item[1])}
+                ${arabic?item[3]:item[2]}
+            </button>
+        `).join("")}
+
+        <div class="sidebar-bottom">
+
+            <div class="help-card">
+                ${icon("headphones")}
+                <h3>${t("Need help?","تحتاج مساعدة؟")}</h3>
+                <p>${t(
+                    "Our support team is here to help you.",
+                    "فريق الدعم جاهز لمساعدتك."
+                )}</p>
+
+                <button class="link" onclick="support()">
+                    ${t("Contact support","تواصل معنا")} →
+                </button>
+            </div>
+
+            <button class="nav-item ${page==="settings"?"active":""}"
+                onclick="navTo('settings')">
+                ${icon("settings")}
+                ${t("Settings","الإعدادات")}
+            </button>
+
+            <button class="nav-item" onclick="showLogin()">
+                ${icon("log-out")}
+                ${t("Sign out","تسجيل الخروج")}
+            </button>
+        </div>
+    `;
+}
+
+function topbar(){
+
+    const user=users[role];
+
+    return `
+        <div class="flex">
+            <button class="mobile-only icon-button"
+                onclick="$('sidebar').classList.toggle('open')">
+                ${icon("menu")}
+            </button>
+
+            <div class="top-search">
+                ${icon("search")}
+                <input placeholder="${t(
+                    "Search doctors, specialties...",
+                    "ابحث عن طبيب أو تخصص..."
+                )}"
+                onkeydown="if(event.key==='Enter')globalSearch(this.value)">
+            </div>
+        </div>
+
+        <div class="flex">
+            <button class="icon-button" onclick="toggleLanguage()">
+                ${arabic?"EN":"ع"}
+            </button>
+
+            <button class="icon-button" onclick="toggleDark()">
+                ${icon(document.body.classList.contains("dark")?"sun":"moon")}
+            </button>
+
+            <button class="icon-button" onclick="navTo('notifications')">
+                ${icon("bell")}
+                <span class="notification-dot"></span>
+            </button>
+
+            <button class="flex" onclick="navTo('settings')">
+                <div class="avatar">${user.initials}</div>
+                <div class="user-info desktop-only">
+                    <strong>${user.name}</strong>
+                    <small>${arabic?user.ar:user.title}</small>
+                </div>
+                <span class="desktop-only">${icon("chevron-down")}</span>
+            </button>
+        </div>
+    `;
+}
+
+function stat(label,value,caption,i,color){
+    return `
+        <div class="card stat">
+            <div class="between">
+                <span class="stat-label">${label}</span>
+                <div class="stat-icon ${color}">${icon(i)}</div>
+            </div>
+            <div class="stat-value">${value}</div>
+            <div class="stat-caption">${caption}</div>
+        </div>
+    `;
+}
+
+function heading(title,subtitle,action=""){
+    return `
+        <div class="between page-heading">
+            <div>
+                <h1>${title}</h1>
+                <p>${subtitle}</p>
+            </div>
+            ${action}
+        </div>
+    `;
+}
+
+function patientDashboard(){
+
+    const upcoming=appointments.filter(
+        a=>a.status==="Confirmed"&&a.day>=0
+    );
+
+    return `
+        <section class="hero">
+            <div class="hero-content">
+                <div class="hero-label">
+                    ${t("Your health, our priority","صحتك أولويتنا")}
+                </div>
+
+                <h1>${t("Good to see you, Omar!","أهلاً بك يا عمر!")}</h1>
+
+                <p>${t(
+                    "Find trusted doctors and manage your family's healthcare, all in one place.",
+                    "ابحث عن أفضل الأطباء وأدر الرعاية الصحية لعائلتك في مكان واحد."
+                )}</p>
+
+                <button class="btn white" onclick="navTo('doctors')">
+                    ${icon("calendar-plus")}
+                    ${t("Book Appointment","احجز موعداً")}
+                </button>
+            </div>
+
+            <div class="hero-visual">
+                <div class="hero-circle">
+                    ${icon("heart-pulse")}
+                </div>
+
+                <div class="floating-card fc1">
+                    ${icon("shield-check")}
+                    ${t("Trusted doctors","أطباء موثوقون")}
+                </div>
+
+                <div class="floating-card fc2">
+                    ${icon("calendar-check")}
+                    ${t("Easy booking","حجز بسهولة")}
+                </div>
+            </div>
+        </section>
+
+        <div class="stats">
+            ${stat(
+                t("Upcoming Visits","المواعيد القادمة"),
+                upcoming.length,
+                t("Scheduled appointments","مواعيد محجوزة"),
+                "calendar-days","teal"
+            )}
+
+            ${stat(
+                t("Completed Visits","الزيارات المكتملة"),
+                appointments.filter(a=>a.status==="Completed").length,
+                t("Previous consultations","الاستشارات السابقة"),
+                "circle-check","blue"
+            )}
+
+            ${stat(
+                t("Family Profiles","أفراد العائلة"),
+                family.length,
+                t("Managed profiles","الملفات المسجلة"),
+                "users","purple"
+            )}
+
+            ${stat(
+                t("Payments","المدفوعات"),
+                appointments.filter(a=>a.paid).length,
+                t("Successful payments","عمليات دفع ناجحة"),
+                "wallet","orange"
+            )}
+        </div>
+
+        <div class="dashboard-grid">
+            <section class="card">
+                <div class="between">
+                    <h2>${t("Upcoming Appointments","المواعيد القادمة")}</h2>
+                    <button class="link" onclick="navTo('appointments')">
+                        ${t("View all","عرض الكل")} →
+                    </button>
+                </div>
+
+                ${upcoming.length?upcoming.slice(0,3).map(a=>{
+                    const d=doctors.find(x=>x.id===a.doctor);
+
+                    return `
+                        <div class="appointment-card">
+                            <div class="flex">
+                                ${doctorPhoto(d)}
+                                <div class="appointment-details">
+                                    <h3>${d.name}</h3>
+                                    <p>${arabic?d.specialtyAr:d.specialty}</p>
+                                    <p>${dateLabel(a.day)} · ${a.time}</p>
+                                </div>
+                                ${badge(a.status)}
+                            </div>
+
+                            <div class="between" style="margin-top:15px">
+                                <small>
+                                    ${icon("map-pin")} ${d.clinic}
+                                </small>
+                                <button class="btn small light"
+                                    onclick="appointmentDetails(${a.id})">
+                                    ${t("View Details","التفاصيل")}
+                                </button>
+                            </div>
+                        </div>
+                    `;
+                }).join(""):emptyState()}
+            </section>
+
+            <section class="card">
+                <h2>${t("Quick Actions","إجراءات سريعة")}</h2>
+
+                ${quickAction("search","teal",
+                    t("Find a Doctor","ابحث عن طبيب"),
+                    t("Search by specialty or location","ابحث حسب التخصص أو المكان"),
+                    "doctors"
+                )}
+
+                ${quickAction("calendar-days","blue",
+                    t("My Appointments","مواعيدي"),
+                    t("Manage your upcoming visits","إدارة المواعيد القادمة"),
+                    "appointments"
+                )}
+
+                ${quickAction("user-plus","purple",
+                    t("Family Members","أفراد العائلة"),
+                    t("Manage family profiles","إدارة ملفات العائلة"),
+                    "family"
+                )}
+
+                ${quickAction("wallet","orange",
+                    t("Payment History","سجل المدفوعات"),
+                    t("View previous transactions","عرض المعاملات السابقة"),
+                    "payments"
+                )}
+            </section>
+        </div>
+
+        <div class="between">
+            <h2>${t("Browse Specialties","تصفح التخصصات")}</h2>
+            <button class="link" onclick="navTo('doctors')">
+                ${t("All doctors","كل الأطباء")} →
+            </button>
+        </div>
+
+        ${specialties()}
+
+        <div class="between">
+            <h2>${t("Recommended Doctors","أطباء مقترحون")}</h2>
+            <button class="link" onclick="navTo('doctors')">
+                ${t("View all","عرض الكل")} →
+            </button>
+        </div>
+
+        <div class="grid3">
+            ${doctors.slice(0,3).map(doctorCard).join("")}
+        </div>
+    `;
+}
+
+function quickAction(i,color,title,subtitle,target){
+    return `
+        <button class="quick-action" onclick="navTo('${target}')">
+            <div class="stat-icon ${color}">${icon(i)}</div>
+            <div class="action-text">
+                <strong>${title}</strong>
+                <small>${subtitle}</small>
+            </div>
+            ${icon(arabic?"chevron-left":"chevron-right")}
+        </button>
+    `;
+}
+
+function specialties(){
+    const icons=[
+        "heart-pulse","sparkles","baby",
+        "smile","brain","eye"
+    ];
+
+    const colors=[
+        "teal","purple","orange","blue","purple","teal"
+    ];
+
+    return `
+        <div class="specialties">
+            ${doctors.map((d,index)=>`
+                <button class="card specialty-card"
+                    onclick="specialtySearch(${d.id})">
+                    <div class="stat-icon ${colors[index]}">
+                        ${icon(icons[index])}
+                    </div>
+                    ${arabic?d.specialtyAr:d.specialty}
+                </button>
+            `).join("")}
+        </div>
+    `;
+}
+
+function doctorCard(d){
+    return `
+        <article class="card doctor-card">
+            <div class="flex">
+                ${doctorPhoto(d)}
+                <div>
+                    <h3>${d.name}</h3>
+                    <div class="specialty">
+                        ${arabic?d.specialtyAr:d.specialty}
+                    </div>
+                    <div class="rating">
+                        ★ ${d.rating}
+                        <small>(${d.reviews} ${t("reviews","تقييم")})</small>
+                    </div>
+                </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="doctor-info">
+                <div>${icon("hospital")} ${d.clinic}</div>
+                <div>${icon("map-pin")} ${d.location}</div>
+                <div>${icon("clock")} ${d.duration} ${t("minutes","دقيقة")}</div>
+            </div>
+
+            <div class="between">
+                <div>
+                    <small>${t("Consultation","سعر الكشف")}</small>
+                    <div class="price">${d.price} ${t("EGP","ج.م")}</div>
+                </div>
+
+                <button class="btn" onclick="${role==="admin"?
+                    `doctorDetails(${d.id})`:
+                    `openBooking(${d.id})`
+                }">
+                    ${role==="admin"?
+                        t("Details","التفاصيل"):
+                        t("Book Now","احجز الآن")
+                    }
+                </button>
+            </div>
+        </article>
+    `;
+}
+
+function doctorsPage(){
+    return `
+        ${heading(
+            role==="admin"?
+                t("Doctor Management","إدارة الأطباء"):
+                t("Find Your Doctor","ابحث عن طبيبك"),
+            t(
+                "Explore doctors by specialty, location and consultation fee.",
+                "تصفح الأطباء حسب التخصص والموقع وسعر الكشف."
+            )
+        )}
+
+        <div class="card filters">
+            <input id="doctorSearch"
+                placeholder="${t("Search doctor name...","ابحث باسم الطبيب...")}"
+                oninput="filterDoctors()">
+
+            <select id="specialtyFilter" onchange="filterDoctors()">
+                <option value="">${t("All specialties","كل التخصصات")}</option>
+                ${doctors.map(d=>`
+                    <option value="${d.specialty}">
+                        ${arabic?d.specialtyAr:d.specialty}
+                    </option>
+                `).join("")}
+            </select>
+
+            <select id="locationFilter" onchange="filterDoctors()">
+                <option value="">${t("All locations","كل المناطق")}</option>
+                ${[...new Set(doctors.map(d=>d.location))].map(location=>`
+                    <option>${location}</option>
+                `).join("")}
+            </select>
+        </div>
+
+        <div class="grid3" id="doctorGrid">
+            ${doctors.map(doctorCard).join("")}
+        </div>
+    `;
+}
+
+function filterDoctors(){
+
+    const search=$("doctorSearch").value.toLowerCase();
+    const specialty=$("specialtyFilter").value;
+    const location=$("locationFilter").value;
+
+    const result=doctors.filter(d=>
+        `${d.name} ${d.specialty} ${d.specialtyAr} ${d.clinic}`
+        .toLowerCase().includes(search)
+        &&(!specialty||d.specialty===specialty)
+        &&(!location||d.location===location)
+    );
+
+    $("doctorGrid").innerHTML=result.map(doctorCard).join("")||emptyState();
+    refreshIcons();
+}
+
+function globalSearch(value){
+    navTo("doctors");
+    $("doctorSearch").value=value;
+    filterDoctors();
+}
+
+function specialtySearch(id){
+    navTo("doctors");
+    $("specialtyFilter").value=doctors.find(d=>d.id===id).specialty;
+    filterDoctors();
+}
+
+function modal(title,content){
+    $("modal").innerHTML=`
+        <div class="between modal-header">
+            <h2>${title}</h2>
+            <button class="icon-button" onclick="closeModal()"
+                aria-label="Close">
+                ${icon("x")}
+            </button>
+        </div>
+        ${content}
+    `;
+
+    $("modalOverlay").classList.add("open");
+    refreshIcons();
+}
+
+function closeModal(){
+    $("modalOverlay").classList.remove("open");
+}
+
+function toast(message){
+    $("toast").innerHTML=`${icon("circle-check")} ${escapeHTML(message)}`;
+    $("toast").classList.add("show");
+
+    refreshIcons();
+
+    clearTimeout(toastTimer);
+    toastTimer=setTimeout(()=>{
+        $("toast").classList.remove("show");
+    },3000);
+}
+
+function openBooking(id){
+
+    selectedDoctor=doctors.find(d=>d.id===id);
+    selectedDay=0;
+    selectedTime="";
+
+    const d=selectedDoctor;
+
+    modal(t("Book Appointment","حجز موعد"),`
+        <div class="stack">
+
+            <div class="flex">
+                ${doctorPhoto(d)}
+                <div>
+                    <h3>${d.name}</h3>
+                    <p class="specialty">
+                        ${arabic?d.specialtyAr:d.specialty}
+                    </p>
+                    <small>${d.clinic}</small>
+                </div>
+            </div>
+
+            <div class="form-group">
+                <label>${t("Select Patient","اختر المريض")}</label>
+                <select id="bookingPatient">
+                    ${family.map(p=>`
+                        <option value="${escapeHTML(p.name)}">
+                            ${escapeHTML(p.name)} — ${escapeHTML(p.relation)}
+                        </option>
+                    `).join("")}
+                </select>
+            </div>
+
+            <div class="form-group">
+                <label>${t("Select Date","اختر التاريخ")}</label>
+
+                <div class="days">
+                    ${Array.from({length:7},(_,i)=>{
+                        const d=new Date();
+                        d.setDate(d.getDate()+i);
+
+                        return `
+                            <button class="day ${i===0?"selected":""}"
+                                onclick="selectDay(this,${i})">
+                                ${d.toLocaleDateString(
+                                    arabic?"ar-EG":"en-GB",
+                                    {weekday:"short"}
+                                )}
+                                <strong>${d.getDate()}</strong>
+                                ${d.toLocaleDateString(
+                                    arabic?"ar-EG":"en-GB",
+                                    {month:"short"}
+                                )}
+                            </button>
+                        `;
+                    }).join("")}
+                </div>
+            </div>
+
+            <div class="form-group">
+                <label>${t("Available Time","المواعيد المتاحة")}</label>
+                <div class="slots" id="bookingSlots"></div>
+            </div>
+
+            <div class="form-group">
+                <label>${t("Payment Method","طريقة الدفع")}</label>
+                <select id="paymentMethod">
+                    <option value="cash">
+                        ${t("Cash at clinic","الدفع في العيادة")}
+                    </option>
+                    <option value="online">
+                        ${t("Online payment — Preview","دفع إلكتروني — معاينة")}
+                    </option>
+                </select>
+            </div>
+
+            <div class="summary">
+                <div class="between">
+                    <strong>${t("Total Amount","إجمالي المبلغ")}</strong>
+                    <div class="price">${d.price} ${t("EGP","ج.م")}</div>
+                </div>
+                <small>
+                    ${d.duration} ${t("minute consultation","دقيقة مدة الكشف")}
+                </small>
+            </div>
+
+            <button class="btn" onclick="confirmBooking()">
+                ${icon("calendar-check")}
+                ${t("Confirm Booking","تأكيد الحجز")}
+            </button>
+        </div>
+    `);
+
+    renderSlots();
+}
+
+function renderSlots(){
+
+    const times=[
+        "09:00 AM","09:30 AM","10:00 AM","10:30 AM",
+        "11:00 AM","11:30 AM","12:00 PM","12:30 PM",
+        "01:00 PM","01:30 PM","02:00 PM","02:30 PM",
+        "03:00 PM","03:30 PM","04:00 PM","04:30 PM",
+        "05:00 PM","05:30 PM","06:00 PM","06:30 PM"
+    ];
+
+    $("bookingSlots").innerHTML=times.map((time,i)=>{
+
+        const minute=540+i*30;
+
+        const now=new Date();
+
+        const past=selectedDay===0&&
+            minute<=now.getHours()*60+now.getMinutes();
+
+        const busy=appointments.some(a=>
+            a.doctor===selectedDoctor.id&&
+            a.day===selectedDay&&
+            a.time===time&&
+            a.status!=="Cancelled"
+        );
+
+        return `
+            <button class="slot"
+                ${busy||past||(i+selectedDay)%9===3?"disabled":""}
+                onclick="selectTime(this,'${time}')">
+                ${time}
+            </button>
+        `;
+    }).join("");
+}
+
+function selectDay(button,day){
+    selectedDay=day;
+    selectedTime="";
+
+    document.querySelectorAll(".day").forEach(el=>
+        el.classList.remove("selected")
+    );
+
+    button.classList.add("selected");
+    renderSlots();
+}
+
+function selectTime(button,time){
+    selectedTime=time;
+
+    document.querySelectorAll(".slot").forEach(el=>
+        el.classList.remove("selected")
+    );
+
+    button.classList.add("selected");
+}
+
+function confirmBooking(){
+
+    if(!selectedTime){
+        toast(t("Please select a time","اختر موعداً أولاً"));
+        return;
+    }
+
+    const patient=$("bookingPatient").value;
+
+    const conflict=appointments.some(a=>
+        a.patient===patient&&
+        a.day===selectedDay&&
+        a.time===selectedTime&&
+        a.status!=="Cancelled"
+    );
+
+    if(conflict){
+        toast(t(
+            "Patient already has an appointment at this time",
+            "المريض لديه موعد في هذا الوقت"
+        ));
+        return;
+    }
+
+    const online=$("paymentMethod").value==="online";
+
+    const queue=1+Math.max(
+        0,
+        ...appointments
+        .filter(a=>a.doctor===selectedDoctor.id&&a.day===selectedDay)
+        .map(a=>a.queue)
+    );
+
+    const appointment={
+        id:Math.max(...appointments.map(a=>a.id))+1,
+        doctor:selectedDoctor.id,
+        patient,
+        day:selectedDay,
+        time:selectedTime,
+        status:online?"Pending":"Confirmed",
+        queue,
+        paid:false
+    };
+
+    appointments.unshift(appointment);
+
+    render();
+
+    modal(
+        online?
+            t("Payment Pending","في انتظار الدفع"):
+            t("Appointment Confirmed","تم تأكيد الحجز"),
+        `
+        <div class="stack" style="text-align:center">
+
+            <div class="stat-icon teal"
+                style="width:80px;height:80px;margin:auto;border-radius:50%">
+                ${icon(online?"wallet":"circle-check")}
+            </div>
+
+            <div>
+                <h2>${selectedDoctor.name}</h2>
+                <p class="muted">${selectedDoctor.clinic}</p>
+            </div>
+
+            <div class="summary">
+                <p>${t("Queue Number","رقم الدور")}</p>
+                <h1 style="font-size:42px;color:var(--primary)">
+                    #${queue}
+                </h1>
+                <p>${dateLabel(selectedDay)} · ${selectedTime}</p>
+            </div>
+
+            <small>
+                ${online?
+                    t("Payment simulation only. No real payment is made.",
+                      "محاكاة للدفع فقط. لن يتم خصم أي مبلغ."):
+                    t("Your appointment has been added to the preview.",
+                      "تمت إضافة موعدك إلى المعاينة.")}
+            </small>
+
+            ${online?`
+                <button class="btn"
+                    onclick="simulatePayment(${appointment.id})">
+                    ${t("Simulate Successful Payment","محاكاة الدفع الناجح")}
+                </button>
+            `:""}
+
+            <button class="btn light" onclick="navTo('appointments')">
+                ${t("View Appointments","عرض المواعيد")}
+            </button>
+        </div>
+        `
+    );
+}
+
+function simulatePayment(id){
+    const a=appointments.find(a=>a.id===id);
+    a.paid=true;
+    a.status="Confirmed";
+    navTo("appointments");
+    toast(t("Demo payment completed","تمت محاكاة الدفع"));
+}
+
+function appointmentsPage(){
+
+    if(role==="doctor"||role==="receptionist"){
+        return queuePage();
+    }
+
+    return `
+        ${heading(
+            t("Appointments","المواعيد"),
+            t("Manage appointments and visit information.",
+              "إدارة المواعيد ومعلومات الزيارات."),
+            role==="patient"?`
+                <button class="btn" onclick="navTo('doctors')">
+                    ${icon("plus")}
+                    ${t("New Appointment","حجز جديد")}
+                </button>
+            `:""
+        )}
+
+        <div class="card table-container">
+            <table>
+                <thead>
+                    <tr>
+                        <th>${t("Booking","الحجز")}</th>
+                        <th>${t("Patient","المريض")}</th>
+                        <th>${t("Doctor","الطبيب")}</th>
+                        <th>${t("Date & Time","التاريخ والوقت")}</th>
+                        <th>${t("Queue","الدور")}</th>
+                        <th>${t("Status","الحالة")}</th>
+                        <th>${t("Actions","الإجراءات")}</th>
+                    </tr>
+                </thead>
+
+                <tbody>
+                    ${appointments.map(a=>{
+                        const d=doctors.find(d=>d.id===a.doctor);
+
+                        return `
+                            <tr>
+                                <td><strong>#${a.id}</strong></td>
+                                <td>${escapeHTML(a.patient)}</td>
+                                <td>
+                                    <strong>${d.name}</strong><br>
+                                    <small>${d.clinic}</small>
+                                </td>
+                                <td>
+                                    ${dateLabel(a.day)}<br>
+                                    <strong>${a.time}</strong>
+                                </td>
+                                <td>
+                                    <div class="queue-number">#${a.queue}</div>
+                                </td>
+                                <td>${badge(a.status)}</td>
+                                <td>
+                                    <button class="btn light small"
+                                        onclick="appointmentDetails(${a.id})">
+                                        ${t("Details","التفاصيل")}
+                                    </button>
+                                </td>
+                            </tr>
+                        `;
+                    }).join("")}
+                </tbody>
+            </table>
+        </div>
+    `;
+}
+
+function appointmentDetails(id){
+
+    const a=appointments.find(a=>a.id===id);
+    const d=doctors.find(d=>d.id===a.doctor);
+
+    modal(`${t("Appointment","موعد")} #${id}`,`
+        <div class="stack">
+
+            <div class="flex">
+                ${doctorPhoto(d)}
+                <div>
+                    <h3>${d.name}</h3>
+                    <p class="muted">${d.clinic}</p>
+                </div>
+            </div>
+
+            <div class="summary">
+                <div class="between">
+                    <strong>${escapeHTML(a.patient)}</strong>
+                    ${badge(a.status)}
+                </div>
+                <p>${dateLabel(a.day)} · ${a.time}</p>
+                <p>${t("Queue number","رقم الدور")}: #${a.queue}</p>
+            </div>
+
+            <div class="between">
+                <strong>${d.price} EGP</strong>
+                ${badge(a.paid?"Paid":"Unpaid")}
+            </div>
+
+            ${["Confirmed","Pending"].includes(a.status)?`
+                <button class="btn danger"
+                    onclick="cancelAppointment(${id})">
+                    ${t("Cancel Appointment","إلغاء الموعد")}
+                </button>
+            `:""}
+
+            <button class="btn light" onclick="closeModal()">
+                ${t("Close","إغلاق")}
+            </button>
+        </div>
+    `);
+}
+
+function cancelAppointment(id){
+    const a=appointments.find(a=>a.id===id);
+
+    if(!confirm(t(
+        "Cancel this appointment?",
+        "هل تريد إلغاء هذا الموعد؟"
+    )))return;
+
+    a.status="Cancelled";
+    closeModal();
+    render();
+
+    toast(a.paid?
+        t("Cancelled. Refund processing is not included in this preview.",
+          "تم الإلغاء. استرداد المبلغ غير متاح في المعاينة."):
+        t("Appointment cancelled","تم إلغاء الموعد")
+    );
+}
+
+function familyPage(){
+    return `
+        ${heading(
+            t("Family Members","أفراد العائلة"),
+            t("Manage your family profiles.",
+              "إدارة ملفات أفراد عائلتك."),
+            `<button class="btn" onclick="addFamily()">
+                ${icon("user-plus")}
+                ${t("Add Member","إضافة فرد")}
+            </button>`
+        )}
+
+        <div class="grid3">
+            ${family.map(p=>`
+                <div class="card stack">
+                    <div class="avatar large">
+                        ${escapeHTML(p.name.split(" ").map(n=>n[0]).join("").slice(0,2))}
+                    </div>
+
+                    <div>
+                        <h2>${escapeHTML(p.name)}</h2>
+                        <p class="muted">${escapeHTML(p.relation)}</p>
+                    </div>
+
+                    <button class="btn light" onclick="navTo('doctors')">
+                        ${icon("calendar-plus")}
+                        ${t("Book Appointment","حجز موعد")}
+                    </button>
+                </div>
+            `).join("")}
+        </div>
+    `;
+}
+
+function addFamily(){
+    modal(t("Add Family Member","إضافة فرد من العائلة"),`
+        <form class="stack" onsubmit="saveFamily(event)">
+            <div class="form-group">
+                <label>${t("Full Name","الاسم الكامل")}</label>
+                <input id="familyName" required maxlength="100">
+            </div>
+
+            <div class="form-group">
+                <label>${t("Relationship","صلة القرابة")}</label>
+                <select id="relationship">
+                    <option>Son</option>
+                    <option>Daughter</option>
+                </select>
+            </div>
+
+            <small>
+                ${t("Only add dependents you are authorized to manage.",
+                "أضف فقط الأشخاص المصرح لك بإدارة بياناتهم.")}
+            </small>
+
+            <button class="btn">${t("Save Member","حفظ")}</button>
+        </form>
+    `);
+}
+
+function saveFamily(e){
+    e.preventDefault();
+
+    const name=$("familyName").value.trim();
+    if(!name)return;
+
+    family.push({
+        name,
+        relation:$("relationship").value
+    });
+
+    closeModal();
+    render();
+    toast(t("Family member added","تمت إضافة فرد العائلة"));
+}
+
+function staffDashboard(){
+
+    const doctor=role==="doctor";
+
+    return `
+        ${heading(
+            doctor?
+                t("Doctor Dashboard","لوحة تحكم الطبيب"):
+                t("Reception Dashboard","لوحة الاستقبال"),
+            `${dateLabel(0)} · Care Medical Center`,
+            `<button class="btn"
+                onclick="navTo('${doctor?"queue":"walkin"}')">
+                ${icon(doctor?"list-ordered":"user-plus")}
+                ${doctor?
+                    t("Open Queue","قائمة الانتظار"):
+                    t("New Walk-in","تسجيل مريض")}
+            </button>`
+        )}
+
+        <div class="stats">
+            ${stat(
+                t("Today's Patients","مرضى اليوم"),
+                clinicQueue.length,
+                t("Scheduled visits","الزيارات المجدولة"),
+                "users","teal"
+            )}
+
+            ${stat(
+                t("Waiting","في الانتظار"),
+                clinicQueue.filter(p=>p.status==="Checked In").length,
+                t("Checked in","تم تسجيل الحضور"),
+                "clock","orange"
+            )}
+
+            ${stat(
+                t("In Consultation","داخل الكشف"),
+                clinicQueue.filter(p=>p.status==="In Consultation").length,
+                t("Active visits","زيارات نشطة"),
+                "stethoscope","blue"
+            )}
+
+            ${stat(
+                t("Completed","مكتمل"),
+                clinicQueue.filter(p=>p.status==="Completed").length,
+                t("Finished consultations","زيارات منتهية"),
+                "circle-check","purple"
+            )}
+        </div>
+
+        ${queueTable()}
+
+        <div class="grid2">
+            ${chartCard()}
+            ${scheduleCard()}
+        </div>
+    `;
+}
+
+function queueTable(){
+    return `
+        <section class="card">
+            <div class="between" style="margin-bottom:20px">
+                <h2>${t("Today's Patient Queue","قائمة انتظار اليوم")}</h2>
+                <span class="badge confirmed">
+                    ● ${t("Live Preview","معاينة مباشرة")}
+                </span>
+            </div>
+
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>${t("Queue","الدور")}</th>
+                            <th>${t("Patient","المريض")}</th>
+                            <th>${t("Time","الوقت")}</th>
+                            <th>${t("Status","الحالة")}</th>
+                            <th>${t("Payment","الدفع")}</th>
+                            <th>${t("Actions","الإجراءات")}</th>
+                        </tr>
+                    </thead>
+
+                    <tbody>
+                        ${clinicQueue.map(p=>`
+                            <tr>
+                                <td><div class="queue-number">#${p.id}</div></td>
+                                <td><strong>${escapeHTML(p.name)}</strong></td>
+                                <td>${escapeHTML(p.time)}</td>
+                                <td>${badge(p.status)}</td>
+                                <td>${badge(p.paid?"Paid":"Unpaid")}</td>
+                                <td>
+                                    <div class="flex">
+                                        ${queueActions(p)}
+                                    </div>
+                                </td>
+                            </tr>
+                        `).join("")}
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    `;
+}
+
+function queueActions(p){
+
+    let buttons="";
+
+    if(role==="doctor"){
+        if(p.status==="Checked In"){
+            buttons+=`
+                <button class="btn small"
+                    onclick="updateQueue(${p.id},'In Consultation')">
+                    ${t("Start Visit","بدء الكشف")}
+                </button>`;
+        }
+
+        if(p.status==="In Consultation"){
+            buttons+=`
+                <button class="btn small light"
+                    onclick="updateQueue(${p.id},'Completed')">
+                    ${t("Complete","إنهاء الكشف")}
+                </button>`;
+        }
+    }
+
+    if(role==="receptionist"){
+
+        if(p.status==="Confirmed"){
+            buttons+=`
+                <button class="btn small"
+                    onclick="updateQueue(${p.id},'Checked In')">
+                    ${t("Check In","تسجيل الحضور")}
+                </button>`;
+        }
+
+        if(!p.paid){
+            buttons+=`
+                <button class="btn small light"
+                    onclick="collectCash(${p.id})">
+                    ${t("Collect Cash","تحصيل")}
+                </button>`;
+        }
+    }
+
+    return buttons||"—";
+}
+
+function updateQueue(id,status){
+    const p=clinicQueue.find(p=>p.id===id);
+    p.status=status;
+    render();
+
+    toast(t("Patient status updated","تم تحديث حالة المريض"));
+}
+
+function collectCash(id){
+    const p=clinicQueue.find(p=>p.id===id);
+
+    modal(t("Cash Collection","تحصيل نقدي"),`
+        <div class="stack">
+            <div class="summary">
+                <small>${t("Amount Due","المبلغ المطلوب")}</small>
+                <h1>450 EGP</h1>
+            </div>
+
+            <h3>${escapeHTML(p.name)}</h3>
+
+            <button class="btn" onclick="confirmCash(${id})">
+                ${t("Confirm Cash Received","تأكيد استلام المبلغ")}
+            </button>
+        </div>
+    `);
+}
+
+function confirmCash(id){
+    clinicQueue.find(p=>p.id===id).paid=true;
+    closeModal();
+    render();
+
+    toast(t("Payment recorded","تم تسجيل الدفع"));
+}
+
+function queuePage(){
+    return `
+        ${heading(
+            t("Patient Queue","قائمة انتظار المرضى"),
+            t("Manage patient arrivals and consultation status.",
+              "إدارة حضور المرضى وحالة الكشف.")
+        )}
+        ${queueTable()}
+    `;
+}
+
+function walkinPage(){
+    return `
+        ${heading(
+            t("Register Walk-in Patient","تسجيل مريض بدون حساب"),
+            t("Create an appointment for a patient without an online account.",
+              "إنشاء موعد لمريض لا يمتلك حساباً إلكترونياً.")
+        )}
+
+        <form class="card stack" onsubmit="saveWalkin(event)">
+
+            <div class="grid2">
+                <div class="form-group">
+                    <label>${t("Patient Full Name","اسم المريض")}</label>
+                    <input id="walkName" required maxlength="100">
+                </div>
+
+                <div class="form-group">
+                    <label>${t("Phone Number","رقم الهاتف")}</label>
+                    <input id="walkPhone" type="tel" required
+                        placeholder="01XXXXXXXXX">
+                </div>
+
+                <div class="form-group">
+                    <label>${t("Doctor","الطبيب")}</label>
+                    <select>
+                        <option>Dr. Sarah Ahmed</option>
+                    </select>
+                </div>
+
+                <div class="form-group">
+                    <label>${t("Appointment Time","وقت الموعد")}</label>
+                    <input id="walkTime" type="time" required>
+                </div>
+            </div>
+
+            <div class="summary between">
+                <strong>${t("Consultation Fee","سعر الكشف")}</strong>
+                <h2>450 EGP</h2>
+            </div>
+
+            <button class="btn">
+                ${icon("user-plus")}
+                ${t("Register & Book","تسجيل وحجز")}
+            </button>
+        </form>
+    `;
+}
+
+function saveWalkin(e){
+    e.preventDefault();
+
+    const name=$("walkName").value.trim();
+
+    if(!name||!$("walkPhone").value.trim())return;
+
+    clinicQueue.push({
+        id:clinicQueue.length+1,
+        name,
+        time:$("walkTime").value,
+        status:"Confirmed",
+        paid:false
+    });
+
+    navTo("queue");
+    toast(t("Walk-in registered","تم تسجيل المريض"));
+}
+
+function adminDashboard(){
+    return `
+        ${heading(
+            t("Executive Dashboard","لوحة التحكم الرئيسية"),
+            t("Overview of your healthcare platform.",
+              "نظرة عامة على أداء المنصة الطبية."),
+            `<button class="btn" onclick="navTo('reports')">
+                ${icon("chart-no-axes-combined")}
+                ${t("View Reports","عرض التقارير")}
+            </button>`
+        )}
+
+        <div class="stats">
+            ${stat(
+                t("Total Patients","إجمالي المرضى"),
+                "12,846",
+                "↑ 12.4% "+t("this month","هذا الشهر"),
+                "users","teal"
+            )}
+
+            ${stat(
+                t("Active Doctors","الأطباء النشطون"),
+                "248",
+                "↑ 8.2% "+t("this month","هذا الشهر"),
+                "stethoscope","blue"
+            )}
+
+            ${stat(
+                t("Appointments","المواعيد"),
+                "3,624",
+                "↑ 18.6% "+t("this month","هذا الشهر"),
+                "calendar-days","purple"
+            )}
+
+            ${stat(
+                t("Revenue","الإيرادات"),
+                "1.28M",
+                "EGP · ↑ 14.2%",
+                "wallet","orange"
+            )}
+        </div>
+
+        <div class="dashboard-grid">
+            ${chartCard()}
+            ${distributionCard()}
+        </div>
+
+        <div class="between">
+            <h2>${t("Featured Doctors","الأطباء المميزون")}</h2>
+
+            <button class="link" onclick="navTo('doctors')">
+                ${t("Manage Doctors","إدارة الأطباء")} →
+            </button>
+        </div>
+
+        <div class="grid3">
+            ${doctors.slice(0,3).map(doctorCard).join("")}
+        </div>
+
+        <small>
+            ${t("All statistics shown are illustrative sample data.",
+                "جميع الإحصائيات المعروضة بيانات تجريبية.")}
+        </small>
+    `;
+}
+
+function chartCard(){
+
+    const values=[48,62,54,81,69,93,76];
+    const previous=[30,46,37,52,45,61,49];
+
+    const labels=arabic?
+        ["السبت","الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة"]:
+        ["Sat","Sun","Mon","Tue","Wed","Thu","Fri"];
+
+    return `
+        <section class="card">
+            <div class="between">
+                <h2>${t("Appointment Overview","إحصائيات المواعيد")}</h2>
+                <small>${t("Weekly","أسبوعي")}</small>
+            </div>
+
+            <div class="flex" style="margin-top:15px">
+                <small style="color:var(--primary)">
+                    ● ${t("This Week","هذا الأسبوع")}
+                </small>
+
+                <small>● ${t("Last Week","الأسبوع الماضي")}</small>
+            </div>
+
+            <div class="chart">
+                ${values.map((v,i)=>`
+                    <div class="bar-group">
+                        <div class="bar secondary"
+                            style="height:${previous[i]}%"
+                            title="${previous[i]}"></div>
+
+                        <div class="bar"
+                            style="height:${v}%"
+                            title="${v}"></div>
+                    </div>
+                `).join("")}
+            </div>
+
+            <div class="chart-labels">
+                ${labels.map(label=>`<span>${label}</span>`).join("")}
+            </div>
+        </section>
+    `;
+}
+
+function distributionCard(){
+
+    const data=[
+        [t("Completed","مكتمل"),68,"#14B8A6"],
+        [t("Confirmed","مؤكد"),18,"#5277DC"],
+        [t("Pending","قيد الانتظار"),8,"#E9A441"],
+        [t("Cancelled","ملغي"),6,"#EB6C72"]
+    ];
+
+    return `
+        <section class="card stack">
+            <h2>${t("Appointment Status","حالة المواعيد")}</h2>
+
+            ${data.map(([label,value,color])=>`
+                <div>
+                    <div class="between">
+                        <strong>${label}</strong>
+                        <span>${value}%</span>
+                    </div>
+
+                    <div class="progress">
+                        <div style="width:${value}%;background:${color}"></div>
+                    </div>
+                </div>
+            `).join("")}
+
+            <small>${t("Sample monthly distribution","توزيع شهري تجريبي")}</small>
+        </section>
+    `;
+}
+
+function scheduleCard(){
+    return `
+        <section class="card">
+            <div class="between" style="margin-bottom:15px">
+                <h2>${t("Weekly Schedule","جدول العمل الأسبوعي")}</h2>
+                ${icon("calendar-days")}
+            </div>
+
+            ${[0,1,2,3,4,5,6].map(i=>`
+                <div class="between appointment-card">
+                    <strong>${dateLabel(i)}</strong>
+                    ${i===5?
+                        `<span class="badge cancelled">${t("Day Off","إجازة")}</span>`:
+                        `<span class="badge confirmed">09:00 AM – 05:00 PM</span>`
+                    }
+                </div>
+            `).join("")}
+        </section>
+    `;
+}
+
+function paymentsPage(){
+
+    if(role==="receptionist"){
+        return `
+            ${heading(
+                t("Cash Collection","تحصيل المدفوعات"),
+                t("Record cash received at the clinic.",
+                  "تسجيل المدفوعات النقدية داخل العيادة.")
+            )}
+
+            <div class="stats">
+                ${stat(
+                    t("Collected","المبلغ المحصل"),
+                    `${clinicQueue.filter(p=>p.paid).length*450} EGP`,
+                    t("Today","اليوم"),
+                    "wallet","teal"
+                )}
+
+                ${stat(
+                    t("Unpaid","غير مدفوع"),
+                    clinicQueue.filter(p=>!p.paid).length,
+                    t("Patients","مرضى"),
+                    "clock","orange"
+                )}
+            </div>
+
+            ${queueTable()}
+        `;
+    }
+
+    const total=appointments.filter(a=>a.paid).reduce(
+        (sum,a)=>sum+doctors.find(d=>d.id===a.doctor).price,0
+    );
+
+    return `
+        ${heading(
+            t("Payments","المدفوعات"),
+            t("Review payment transactions.",
+              "مراجعة معاملات الدفع.")
+        )}
+
+        <div class="stats">
+            ${stat(
+                t("Total Paid","إجمالي المدفوعات"),
+                `${total} EGP`,
+                t("Payment history","سجل المدفوعات"),
+                "wallet","teal"
+            )}
+
+            ${stat(
+                t("Transactions","المعاملات"),
+                appointments.filter(a=>a.paid).length,
+                t("Successful payments","عمليات ناجحة"),
+                "circle-check","blue"
+            )}
+        </div>
+
+        <section class="card table-container">
+            <table>
+                <thead>
+                    <tr>
+                        <th>${t("Booking","الحجز")}</th>
+                        <th>${t("Doctor","الطبيب")}</th>
+                        <th>${t("Amount","المبلغ")}</th>
+                        <th>${t("Status","الحالة")}</th>
+                    </tr>
+                </thead>
+
+                <tbody>
+                    ${appointments.map(a=>{
+                        const d=doctors.find(d=>d.id===a.doctor);
+
+                        return `
+                            <tr>
+                                <td>#${a.id}</td>
+                                <td>${d.name}</td>
+                                <td><strong>${d.price} EGP</strong></td>
+                                <td>${badge(a.paid?"Paid":"Unpaid")}</td>
+                            </tr>
+                        `;
+                    }).join("")}
+                </tbody>
+            </table>
+        </section>
+    `;
+}
+
+function clinicsPage(){
+
+    const list=role==="doctor"?doctors.slice(0,1):doctors;
+
+    return `
+        ${heading(
+            t("Clinics","العيادات"),
+            t("Clinic locations and assignments.",
+              "مواقع العيادات والأطباء المرتبطون بها.")
+        )}
+
+        <div class="grid3">
+            ${list.map(d=>`
+                <section class="card stack">
+                    <div class="stat-icon teal">${icon("hospital")}</div>
+
+                    <div>
+                        <h2>${d.clinic}</h2>
+                        <p class="muted">${d.location}</p>
+                    </div>
+
+                    <div class="divider"></div>
+
+                    <div class="flex">
+                        <div class="avatar">${icon("stethoscope")}</div>
+                        <strong>${d.name}</strong>
+                    </div>
+
+                    <div class="between">
+                        <span>${d.price} EGP</span>
+                        <span class="badge confirmed">
+                            ${t("Active","نشط")}
+                        </span>
+                    </div>
+                </section>
+            `).join("")}
+        </div>
+    `;
+}
+
+function doctorDetails(id){
+
+    const d=doctors.find(d=>d.id===id);
+
+    modal(t("Doctor Details","بيانات الطبيب"),`
+        <div class="stack">
+            ${doctorPhoto(d)}
+            <h2>${d.name}</h2>
+            <p>${d.specialty}</p>
+            <p>${d.clinic}</p>
+            <p>${d.location}</p>
+            <div class="summary">
+                ${d.price} EGP · ${d.duration} min
+            </div>
+            <button class="btn" onclick="closeModal()">
+                ${t("Close","إغلاق")}
+            </button>
+        </div>
+    `);
+}
+
+function notificationsPage(){
+
+    const notifications=[
+        ["calendar-check",
+            t("Appointment confirmed","تم تأكيد الموعد"),
+            "Dr. Sarah Ahmed · 10:00 AM"
+        ],
+        ["bell",
+            t("Upcoming appointment reminder","تذكير بموعد قادم"),
+            "Care Medical Center"
+        ],
+        ["wallet",
+            t("Payment received","تم استلام الدفعة"),
+            "350 EGP"
+        ],
+        ["star",
+            t("Rate your last appointment","قيّم زيارتك السابقة"),
+            "Dr. Ahmed Khaled"
+        ]
+    ];
+
+    return `
+        ${heading(
+            t("Notifications","الإشعارات"),
+            t("Stay updated with your latest activity.",
+              "تابع أحدث نشاطاتك.")
+        )}
+
+        <section class="card">
+            ${notifications.map(([i,title,subtitle])=>`
+                <div class="quick-action">
+                    <div class="stat-icon teal">${icon(i)}</div>
+                    <div class="action-text">
+                        <strong>${title}</strong>
+                        <small>${subtitle}</small>
+                    </div>
+                </div>
+            `).join("")}
+        </section>
+    `;
+}
+
+function reviewsPage(){
+
+    const completed=appointments.filter(a=>a.status==="Completed");
+
+    return `
+        ${heading(
+            t("Reviews","التقييمات"),
+            t("Consultation feedback and ratings.",
+              "آراء وتقييمات الزيارات الطبية.")
+        )}
+
+        <div class="grid2">
+            ${completed.map(a=>{
+
+                const d=doctors.find(d=>d.id===a.doctor);
+
+                return `
+                    <div class="card stack">
+                        <div class="flex">
+                            ${doctorPhoto(d)}
+                            <div>
+                                <h3>${d.name}</h3>
+                                <p class="muted">${dateLabel(a.day)}</p>
+                            </div>
+                        </div>
+
+                        ${a.rating?
+                            `<div class="rating" style="font-size:24px">
+                                ${"★".repeat(a.rating)}
+                            </div>`:
+                            role==="patient"?
+                            `<button class="btn light" onclick="addReview(${a.id})">
+                                ${icon("star")}
+                                ${t("Write Review","إضافة تقييم")}
+                            </button>`:
+                            `<div class="rating">★★★★★</div>`
+                        }
+                    </div>
+                `;
+            }).join("")}
+        </div>
+    `;
+}
+
+function addReview(id){
+    modal(t("Rate Your Visit","تقييم الزيارة"),`
+        <div class="stack">
+            <select id="reviewRating">
+                <option value="5">★★★★★ — 5/5</option>
+                <option value="4">★★★★ — 4/5</option>
+                <option value="3">★★★ — 3/5</option>
+                <option value="2">★★ — 2/5</option>
+                <option value="1">★ — 1/5</option>
+            </select>
+
+            <textarea id="reviewComment" rows="4"
+                placeholder="${t("Your feedback...","اكتب رأيك...")}"></textarea>
+
+            <button class="btn" onclick="saveReview(${id})">
+                ${t("Submit Review","إرسال التقييم")}
+            </button>
+        </div>
+    `);
+}
+
+function saveReview(id){
+    const a=appointments.find(a=>a.id===id);
+
+    a.rating=Number($("reviewRating").value);
+    a.comment=$("reviewComment").value;
+
+    closeModal();
+    render();
+
+    toast(t("Thank you for your feedback","شكراً لتقييمك"));
+}
+
+function usersPage(){
+    return `
+        ${heading(
+            t("User Management","إدارة المستخدمين"),
+            t("Preview platform user roles.",
+              "معاينة أدوار المستخدمين.")
+        )}
+
+        <div class="card table-container">
+            <table>
+                <thead>
+                    <tr>
+                        <th>${t("User","المستخدم")}</th>
+                        <th>${t("Role","الدور")}</th>
+                        <th>${t("Status","الحالة")}</th>
+                    </tr>
+                </thead>
+
+                <tbody>
+                    ${Object.values(users).map(u=>`
+                        <tr>
+                            <td>
+                                <div class="flex">
+                                    <div class="avatar">${u.initials}</div>
+                                    <strong>${u.name}</strong>
+                                </div>
+                            </td>
+                            <td>${arabic?u.ar:u.title}</td>
+                            <td>
+                                <span class="badge confirmed">
+                                    ${t("Active","نشط")}
+                                </span>
+                            </td>
+                        </tr>
+                    `).join("")}
+                </tbody>
+            </table>
+        </div>
+    `;
+}
+
+function settingsPage(){
+    const user=users[role];
+
+    return `
+        ${heading(
+            t("Account Settings","إعدادات الحساب"),
+            t("Manage your profile and preferences.",
+              "إدارة الملف الشخصي والتفضيلات.")
+        )}
+
+        <section class="card stack">
+            <div class="flex">
+                <div class="avatar large">${user.initials}</div>
+                <div>
+                    <h2>${user.name}</h2>
+                    <p class="muted">${arabic?user.ar:user.title}</p>
+                </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="grid2">
+                <div class="form-group">
+                    <label>${t("Full Name","الاسم الكامل")}</label>
+                    <input value="${user.name}" readonly>
+                </div>
+
+                <div class="form-group">
+                    <label>${t("Email","البريد الإلكتروني")}</label>
+                    <input value="${role}@ehgezly.example" readonly>
+                </div>
+            </div>
+
+            <div class="between">
+                <strong>${t("Appearance","المظهر")}</strong>
+                <button class="btn light" onclick="toggleDark()">
+                    ${icon("moon")}
+                    ${t("Toggle Dark Mode","تبديل الوضع الليلي")}
+                </button>
+            </div>
+
+            <div class="between">
+                <strong>${t("Language","اللغة")}</strong>
+                <button class="btn light" onclick="toggleLanguage()">
+                    ${icon("languages")}
+                    ${arabic?"English":"العربية"}
+                </button>
+            </div>
+        </section>
+    `;
+}
+
+function reportsPage(){
+    return `
+        ${heading(
+            t("Reports & Analytics","التقارير والتحليلات"),
+            t("Illustrative performance and operational statistics.",
+              "إحصائيات تجريبية للأداء والعمليات.")
+        )}
+
+        <div class="stats">
+            ${stat(t("Appointments","المواعيد"),"3,624","+18.6%","calendar","teal")}
+            ${stat(t("Completed","مكتمل"),"2,464","+12.3%","circle-check","blue")}
+            ${stat(t("Cancellation Rate","نسبة الإلغاء"),"6%","−2.1%","chart-pie","orange")}
+            ${stat(t("Revenue","الإيرادات"),"1.28M","EGP","wallet","purple")}
+        </div>
+
+        <div class="dashboard-grid">
+            ${chartCard()}
+            ${distributionCard()}
+        </div>
+    `;
+}
+
+function emptyState(){
+    return `
+        <div class="empty">
+            ${icon("calendar")}
+            <h3>${t("No results found","لا توجد نتائج")}</h3>
+            <p>${t("Try another selection.","جرب اختياراً آخر.")}</p>
+        </div>
+    `;
+}
+
+function support(){
+    modal(t("Contact Support","تواصل مع الدعم"),`
+        <div class="stack">
+            <div class="stat-icon teal">${icon("headphones")}</div>
+            <h2>${t("How can we help?","كيف يمكننا مساعدتك؟")}</h2>
+            <textarea rows="5"
+                placeholder="${t("Write your message...","اكتب رسالتك...")}"></textarea>
+            <button class="btn" onclick="closeModal();
+                toast('Demo only — no message was sent')">
+                ${t("Preview Message","معاينة الرسالة")}
+            </button>
+        </div>
+    `);
+}
+
+function showLogin(){
+    modal(t("Welcome to Eh Gezly","مرحباً بك في احجزلي"),`
+        <div class="stack">
+            <div class="logo">
+                <div class="logo-icon">${icon("heart-pulse")}</div>
+                <strong>Eh <span>Gezly</span></strong>
+            </div>
+
+            <p class="muted">
+                ${t("Choose a demo workspace to continue.",
+                  "اختر لوحة تحكم تجريبية للمتابعة.")}
+            </p>
+
+            ${Object.entries(users).map(([key,u])=>`
+                <button class="btn outline"
+                    onclick="closeModal();changeRole('${key}')">
+                    ${arabic?u.ar:u.title}
+                </button>
+            `).join("")}
+        </div>
+    `);
+}
+
+function render(){
+
+    $("sidebar").classList.remove("open");
+
+    $("sidebar").innerHTML=sidebar();
+    $("topbar").innerHTML=topbar();
+
+    let content="";
+
+    switch(page){
+
+        case "dashboard":
+            if(role==="patient"){
+                content=patientDashboard();
+            }else if(role==="admin"){
+                content=adminDashboard();
+            }else{
+                content=staffDashboard();
+            }
+            break;
+
+        case "doctors":
+            content=doctorsPage();
+            break;
+
+        case "appointments":
+            content=appointmentsPage();
+            break;
+
+        case "family":
+            content=familyPage();
+            break;
+
+        case "payments":
+            content=paymentsPage();
+            break;
+
+        case "notifications":
+            content=notificationsPage();
+            break;
+
+        case "queue":
+            content=queuePage();
+            break;
+
+        case "walkin":
+            content=walkinPage();
+            break;
+
+        case "clinics":
+            content=clinicsPage();
+            break;
+
+        case "users":
+            content=usersPage();
+            break;
+
+        case "reviews":
+            content=reviewsPage();
+            break;
+
+        case "reports":
+            content=reportsPage();
+            break;
+
+        case "settings":
+            content=settingsPage();
+            break;
+
+        case "schedule":
+            content=`
+                ${heading(
+                    t("Doctor Schedule","جدول الطبيب"),
+                    t("Weekly availability and working hours.",
+                      "مواعيد العمل الأسبوعية.")
+                )}
+                ${scheduleCard()}
+            `;
+            break;
+
+        default:
+            content=patientDashboard();
+    }
+
+    $("content").innerHTML=`<div class="stack">${content}</div>`;
+
+    refreshIcons();
+}
+
+document.addEventListener("keydown",event=>{
+    if(event.key==="Escape"){
+        closeModal();
+        $("sidebar").classList.remove("open");
+    }
+});
+
+render();
+</script>
+
+</body>
+</html>

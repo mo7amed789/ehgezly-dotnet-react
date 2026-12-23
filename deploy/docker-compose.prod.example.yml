@@ -1,0 +1,49 @@
+# Placeholder-only production compose example for a SINGLE API instance with SQLite and no
+# SignalR backplane. Do not scale the api service above one replica against the same SQLite file.
+# Copy to docker-compose.prod.yml, supply secrets via the host environment or secret manager,
+# and terminate TLS in a maintained reverse proxy (Caddy/nginx) bound to loopback.
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: ehgezly-api:stage1-placeholder
+    restart: unless-stopped
+    user: "1654:1654"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://0.0.0.0:5080
+      ConnectionStrings__Default: Data Source=/var/lib/ehgezly/ehgezly.db
+      Database__Provider: Sqlite
+      Database__MigrateOnStartup: "false"
+      DemoMode: "false"
+      Payments__Provider: None
+      Payments__OnlineEnabled: "false"
+      Payments__AllowSimulatedOutsideDevelopment: "false"
+      Email__Enabled: "false"
+      Email__Provider: Disabled
+      Email__PublicBaseUrl: https://app.example.invalid
+      Jwt__Key: ${Jwt__Key:?provide via secret manager}
+      Jwt__Issuer: EhGezly
+      Jwt__Audience: EhGezly
+      Cors__AllowedOrigins__0: https://app.example.invalid
+      ForwardedHeaders__KnownProxies__0: 127.0.0.1
+      ForwardedHeaders__ForwardLimit: "1"
+      DataProtection__KeysDirectory: /var/lib/ehgezly/data-protection-keys
+      AdminBootstrap__Enabled: "false"
+      RateLimit__Auth__PermitLimit: "10"
+      RateLimit__Auth__WindowSeconds: "300"
+    ports:
+      # Bind only to loopback; the reverse proxy is the public boundary.
+      - "127.0.0.1:5080:5080"
+    volumes:
+      - ehgezly-data:/var/lib/ehgezly
+    stop_grace_period: 30s
+
+volumes:
+  ehgezly-data:
+    # Use a host path or managed volume with restricted permissions and encrypted storage.
+    # Back up the SQLite DB (WAL-safe) and the Data Protection key ring together.

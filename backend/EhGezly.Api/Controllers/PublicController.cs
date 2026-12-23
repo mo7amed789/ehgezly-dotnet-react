@@ -1,0 +1,283 @@
+using EhGezly.Api.Data;
+using EhGezly.Api.Dtos;
+using EhGezly.Api.Models;
+using EhGezly.Api.Services;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace EhGezly.Api.Controllers;
+
+[ApiController]
+[Route("api/public")]
+public class PublicController(AppDbContext db, IConfiguration? configuration = null) : ControllerBase
+{
+    private bool OnlinePaymentsEnabled => configuration?.GetValue<bool?>("Payments:OnlineEnabled") ??
+        (HttpContext?.RequestServices?.GetService<IHostEnvironment>()?.IsDevelopment() ?? true);
+
+    [HttpGet("capabilities")]
+    public IActionResult Capabilities() => Ok(new
+    {
+        onlinePaymentsEnabled = OnlinePaymentsEnabled
+    });
+
+    [HttpGet("specializations")]
+    public async Task<IActionResult> Specializations() => Ok(await db.Specializations
+        .Where(s => s.IsActive).OrderBy(s => s.Name)
+        .Select(s => new { id = s.SpecializationID, name = s.Name }).ToListAsync());
+
+    [HttpGet("clinics")]
+    public async Task<IActionResult> Clinics() => Ok(await db.Clinics
+        .Where(c => c.IsActive).OrderBy(c => c.Name)
+        .Select(c => new { id = c.ClinicID, name = c.Name, address = c.Address, phone = c.Phone })
+        .ToListAsync());
+
+    /// Doctor directory: one card per doctor-clinic assignment (price/duration live there).
+    [HttpGet("doctors")]
+    public async Task<IActionResult> Doctors(
+        [FromQuery] string? search, [FromQuery] int? specializationId, [FromQuery] int? clinicId)
+    {
+        var q = db.DoctorClinics
+            .Include(dc => dc.Doctor).ThenInclude(d => d.User)
+            .Include(dc => dc.Doctor).ThenInclude(d => d.Specialization)
+            .Include(dc => dc.Clinic)
+            .Where(dc => dc.IsActive && dc.Doctor.IsActive && dc.Clinic.IsActive);
+        if (specializationId.HasValue)
+            q = q.Where(dc => dc.Doctor.SpecializationID == specializationId.Value);
+        if (clinicId.HasValue)
+            q = q.Where(dc => dc.ClinicID == clinicId.Value);
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var term = search.Trim();
+            q = q.Where(dc => dc.Doctor.User.FullName.Contains(term)
+                           || dc.Doctor.Specialization.Name.Contains(term)
+                           || dc.Clinic.Name.Contains(term)
+                           || dc.Clinic.Address.Contains(term));
+        }
+        var assignments = await q.OrderBy(dc => dc.DoctorID).ToListAsync();
+
+        var ratings = await db.Reviews.Where(r => r.IsVisible)
+            .GroupBy(r => r.Appointment.DoctorID)
+            .Select(g => new { DoctorID = g.Key, Avg = g.Average(r => (double)r.Rating), Count = g.Count() })
+            .ToDictionaryAsync(x => x.DoctorID);
+
+        return Ok(assignments.Select(dc => new
+        {
+            doctorId = dc.DoctorID,
+            doctorName = dc.Doctor.User.FullName,
+            specializationId = dc.Doctor.SpecializationID,
+            specialty = dc.Doctor.Specialization.Name,
+            subtitle = dc.Doctor.Subtitle,
+            clinicId = dc.ClinicID,
+            clinicName = dc.Clinic.Name,
+            clinicAddress = dc.Clinic.Address,
+            price = dc.ConsultationPrice,
+            durationMinutes = dc.ConsultationDurationMinutes,
+            rating = ratings.TryGetValue(dc.DoctorID, out var r) ? Math.Round(r.Avg, 1) : (double?)null,
+            reviewCount = ratings.TryGetValue(dc.DoctorID, out var r2) ? r2.Count : 0
+        }));
+    }
+
+    /// <summary>Doctor public profile: bio, clinics with fees, rating summary and visible reviews.</summary>
+    [HttpGet("doctors/{id:int}")]
+    public async Task<IActionResult> DoctorProfile(int id)
+    {
+        var doctor = await db.Doctors
+            .Include(d => d.User).Include(d => d.Specialization)
+            .Include(d => d.DoctorClinics).ThenInclude(dc => dc.Clinic)
+            .FirstOrDefaultAsync(d => d.DoctorID == id && d.IsActive && d.User.IsActive);
+        if (doctor is null) return NotFound(new { error = "الطبيب غير موجود" });
+
+        var reviews = await db.Reviews
+            .Where(r => r.Appointment.DoctorID == id && r.IsVisible)
+            .OrderByDescending(r => r.CreatedAt)
+            .Select(r => new
+            {
+                rating = (int)r.Rating, r.Comment, r.CreatedAt,
+                patientName = r.Appointment.Patient.FullName
+            }).ToListAsync();
+
+        static string Mask(string name)
+        {
+            var parts = name.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return "مريض";
+            return parts.Length == 1 ? parts[0] : $"{parts[0]} {parts[1][0]}.";
+        }
+
+        return Ok(new
+        {
+            doctorId = doctor.DoctorID,
+            doctorName = doctor.User.FullName,
+            specializationId = doctor.SpecializationID,
+            specialty = doctor.Specialization.Name,
+            subtitle = doctor.Subtitle,
+            achievement = doctor.Achievement,
+            practiceStartDate = doctor.PracticeStartDate?.ToString("yyyy-MM-dd"),
+            photoUrl = doctor.PhotoUrl,
+            rating = reviews.Count > 0 ? Math.Round(reviews.Average(r => (double)r.rating), 1) : (double?)null,
+            reviewCount = reviews.Count,
+            ratingBreakdown = Enumerable.Range(1, 5).Reverse().Select(star => new
+            {
+                stars = star,
+                count = reviews.Count(r => r.rating == star)
+            }),
+            clinics = doctor.DoctorClinics
+                .Where(dc => dc.IsActive && dc.Clinic.IsActive)
+                .OrderBy(dc => dc.ClinicID)
+                .Select(dc => new
+                {
+                    clinicId = dc.ClinicID,
+                    clinicName = dc.Clinic.Name,
+                    clinicAddress = dc.Clinic.Address,
+                    clinicPhone = dc.Clinic.Phone,
+                    price = dc.ConsultationPrice,
+                    durationMinutes = dc.ConsultationDurationMinutes
+                }),
+            reviews = reviews.Take(20).Select(r => new
+            {
+                rating = r.rating,
+                comment = r.Comment,
+                createdAt = r.CreatedAt,
+                patientName = Mask(r.patientName)
+            })
+        });
+    }
+
+    /// <summary>Clinic public profile: contact info, doctors working there and their weekly hours.</summary>
+    [HttpGet("clinics/{id:int}")]
+    public async Task<IActionResult> ClinicProfile(int id)
+    {
+        var clinic = await db.Clinics.FirstOrDefaultAsync(c => c.ClinicID == id && c.IsActive);
+        if (clinic is null) return NotFound(new { error = "العيادة غير موجودة" });
+
+        var assignments = await db.DoctorClinics
+            .Include(dc => dc.Doctor).ThenInclude(d => d.User)
+            .Include(dc => dc.Doctor).ThenInclude(d => d.Specialization)
+            .Where(dc => dc.ClinicID == id && dc.IsActive && dc.Doctor.IsActive && dc.Doctor.User.IsActive)
+            .OrderBy(dc => dc.DoctorID).ToListAsync();
+
+        var doctorIds = assignments.Select(a => a.DoctorID).ToList();
+        var ratings = (await db.Reviews
+                .Where(r => r.IsVisible && doctorIds.Contains(r.Appointment.DoctorID))
+                .GroupBy(r => r.Appointment.DoctorID)
+                .Select(g => new { DoctorID = g.Key, Avg = g.Average(r => (double)r.Rating), Count = g.Count() })
+                .ToListAsync())
+            .ToDictionary(x => x.DoctorID);
+
+        var schedules = await db.DoctorSchedules
+            .Include(s => s.DoctorClinic).ThenInclude(dc => dc.Doctor).ThenInclude(d => d.User)
+            .Where(s => s.ClinicID == id && s.IsActive
+                        && s.DoctorClinic.IsActive && s.DoctorClinic.Doctor.IsActive)
+            .OrderBy(s => s.DayOfWeek).ThenBy(s => s.StartTime)
+            .ToListAsync();
+
+        return Ok(new
+        {
+            clinicId = clinic.ClinicID,
+            name = clinic.Name,
+            address = clinic.Address,
+            phone = clinic.Phone,
+            email = clinic.Email,
+            doctors = assignments.Select(dc => new
+            {
+                doctorId = dc.DoctorID,
+                doctorName = dc.Doctor.User.FullName,
+                specializationId = dc.Doctor.SpecializationID,
+                specialty = dc.Doctor.Specialization.Name,
+                subtitle = dc.Doctor.Subtitle,
+                clinicId = clinic.ClinicID,
+                clinicName = clinic.Name,
+                clinicAddress = clinic.Address,
+                price = dc.ConsultationPrice,
+                durationMinutes = dc.ConsultationDurationMinutes,
+                rating = ratings.TryGetValue(dc.DoctorID, out var r) ? Math.Round(r.Avg, 1) : (double?)null,
+                reviewCount = ratings.TryGetValue(dc.DoctorID, out var r2) ? r2.Count : 0
+            }),
+            schedules = schedules.Select(s => new
+            {
+                doctorId = s.DoctorID,
+                doctorName = s.DoctorClinic.Doctor.User.FullName,
+                dayOfWeek = (int)s.DayOfWeek,
+                startTime = s.StartTime.ToString("HH:mm"),
+                endTime = s.EndTime.ToString("HH:mm")
+            })
+        });
+    }
+
+    /// <summary>Public contact form → stored for the admin inbox.</summary>
+    [HttpPost("contact")]
+    [EnableRateLimiting("public-contact")]
+    public async Task<IActionResult> Contact(ContactDto dto)
+    {
+        var message = new ContactMessage
+        {
+            FullName = dto.FullName.Trim(),
+            Email = dto.Email.Trim().ToLowerInvariant(),
+            Phone = string.IsNullOrWhiteSpace(dto.Phone) ? null : dto.Phone.Trim(),
+            Subject = dto.Subject.Trim(),
+            Message = dto.Message.Trim()
+        };
+        db.ContactMessages.Add(message);
+        await db.SaveChangesAsync();
+        return Ok(new { ok = true, id = message.ContactMessageID });
+    }
+
+    /// <summary>Sessions + busy slots for the next 30 days for one doctor at one clinic.</summary>
+    [HttpGet("availability")]
+    public async Task<IActionResult> Availability(
+        [FromQuery] int doctorId, [FromQuery] int clinicId)
+    {
+        var assignment = await db.DoctorClinics
+            .FirstOrDefaultAsync(dc => dc.DoctorID == doctorId && dc.ClinicID == clinicId && dc.IsActive);
+        if (assignment is null) return NotFound(new { error = "الطبيب غير مرتبط بهذه العيادة" });
+        var policy = await db.ClinicPaymentPolicies.AsNoTracking()
+            .SingleOrDefaultAsync(p => p.ClinicID == clinicId && p.IsActive);
+        var requiredOnline = policy?.CollectionModel == PaymentModels.Deposit
+            ? Money.Major(policy.FixedDepositMinor) : assignment.ConsultationPrice;
+
+        var today = CairoTime.Today;
+        var sessions = await db.DoctorSessions
+            .Where(s => s.DoctorID == doctorId && s.ClinicID == clinicId
+                        && s.IsActive && s.SessionDate >= today)
+            .OrderBy(s => s.SessionDate).ThenBy(s => s.StartTime)
+            .ToListAsync();
+        var sessionIds = sessions.Select(s => s.SessionID).ToList();
+        var busy = await db.Appointments
+            .Where(a => sessionIds.Contains(a.SessionID)
+                        && Lookup.Occupying.Contains(a.BookingStatusID))
+            .Select(a => new { a.SessionID, a.AppointmentTime, a.DurationMinutes })
+            .ToListAsync();
+
+        return Ok(new
+        {
+            durationMinutes = assignment.ConsultationDurationMinutes,
+            price = assignment.ConsultationPrice,
+            currency = policy?.Currency ?? "EGP",
+            collectionModel = policy?.CollectionModel ?? PaymentModels.Full,
+            requiredOnlineAmount = requiredOnline,
+            clinicBalanceAmount = Math.Max(0m, assignment.ConsultationPrice - requiredOnline),
+            onlinePaymentsEnabled = OnlinePaymentsEnabled,
+            today = today.ToString("yyyy-MM-dd"),
+            nowMinutes = CairoTime.NowMinutes,
+            sessions = sessions.Select(s =>
+            {
+                var slots = busy.Where(b => b.SessionID == s.SessionID).ToList();
+                return new
+                {
+                    sessionId = s.SessionID,
+                    date = s.SessionDate.ToString("yyyy-MM-dd"),
+                    startMinutes = s.StartTime.Hour * 60 + s.StartTime.Minute,
+                    endMinutes = s.EndTime.Hour * 60 + s.EndTime.Minute,
+                    capacity = s.MaxPatients,
+                    bookedCount = slots.Count,
+                    busy = slots.Select(b => new
+                    {
+                        startMinutes = b.AppointmentTime.Hour * 60 + b.AppointmentTime.Minute,
+                        durationMinutes = b.DurationMinutes
+                    })
+                };
+            })
+        });
+    }
+}

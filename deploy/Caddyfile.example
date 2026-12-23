@@ -1,0 +1,46 @@
+# Placeholder Caddy template. Replace app.example.invalid and point Caddy at the loopback API.
+# Caddy terminates TLS, supports WebSockets for SignalR (/hubs/queue) automatically, and must be
+# the only public listener. Configure the API with ForwardedHeaders__KnownProxies__0=127.0.0.1.
+# Access-log redaction: query values for access_token/token/code are removed before logging.
+#
+# Global options belong in the main Caddyfile; this site block can be imported from it.
+app.example.invalid {
+	encode zstd gzip
+
+	log {
+		output file /var/log/caddy/ehgezly-access.log {
+			roll_size 10mb
+			roll_keep 5
+			roll_keep_for 720h
+		}
+		format filter {
+			wrap json
+			fields {
+				request>headers delete Authorization
+				request>headers>Cookie delete
+				request>uri query {
+					delete access_token
+					delete token
+					delete code
+				}
+			}
+		}
+	}
+
+	request_body {
+		max_size 2MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:5080 {
+		# Caddy sets X-Forwarded-For / X-Forwarded-Proto itself; do not pass untrusted client values.
+		header_up X-Real-IP {remote_host}
+	}
+}

@@ -1,0 +1,682 @@
+using EhGezly.Api.Data;
+using EhGezly.Api.Dtos;
+using EhGezly.Api.Models;
+using EhGezly.Api.Services;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace EhGezly.Api.Controllers;
+
+[ApiController]
+[Route("api/appointments")]
+[Authorize]
+public class AppointmentsController(AppDbContext db, AuditService? audit = null, PaymentService? paymentService = null,
+    TimeProvider? clock = null, IQueueUpdatePublisher? realtime = null) : ControllerBase
+{
+    private int Uid => CurrentUser.Id(User);
+    private AuditService? _audit = audit;
+    private AuditService Audit => _audit ??= AuditService.ForHttp(db, HttpContext);
+    private bool OnlinePaymentsEnabled =>
+        HttpContext?.RequestServices?.GetService<Microsoft.Extensions.Options.IOptions<PaymentGatewayOptions>>()?.Value.OnlineEnabled ?? true;
+
+    [HttpGet]
+    public async Task<IActionResult> List()
+    {
+        var q = await Mapping.ScopedAppointments(db, User);
+        var list = await q.OrderBy(a => a.AppointmentDate).ThenBy(a => a.AppointmentTime)
+            .ToListAsync();
+        return Ok(list.Select(Mapping.AppointmentDto));
+    }
+
+    /// Core booking: transactional overlap/capacity guard (mirrors usp_BookAppointment),
+    /// price + duration snapshot, per-session queue number, history + notification.
+    private Task<Appointment> BookCoreAsync(
+        int sessionId, int startMinutes, int patientId, int bookedByUserId,
+        int? rescheduledFromId = null, string? visitReason = null, bool onlineHold = false) =>
+        BookingEngine.BookCoreAsync(db, clock, sessionId, startMinutes, patientId, bookedByUserId,
+            rescheduledFromId, visitReason, onlineHold);
+
+    [HttpPost]
+    [Authorize(Roles = "Patient,Receptionist")]
+    public async Task<IActionResult> Book(BookDto dto)
+    {
+        var onlineHold = string.Equals(dto.PaymentMethod, "Online", StringComparison.OrdinalIgnoreCase);
+        if (onlineHold && !OnlinePaymentsEnabled)
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "online_payments_disabled" });
+        if (onlineHold && !User.IsInRole("Patient"))
+            return BadRequest(new { error = "الحجز المؤقت بالدفع أونلاين متاح للمريض فقط؛ سجّل الحضور المباشر نقداً" });
+
+        await using var tx = await db.Database.BeginTransactionAsync();
+        try
+        {
+            int patientId;
+            if (User.IsInRole("Patient"))
+            {
+                if (dto.PatientID is null)
+                    return BadRequest(new { error = "اختر المريض" });
+                var patient = await db.Patients.FirstOrDefaultAsync(p =>
+                    p.PatientID == dto.PatientID && p.OwnerUserID == Uid && p.IsActive);
+                if (patient is null)
+                    return BadRequest(new { error = "المريض غير تابع لحسابك" });
+                patientId = patient.PatientID;
+            }
+            else // Receptionist walk-in, scoped to assigned clinics
+            {
+                var session = await db.DoctorSessions
+                    .FirstOrDefaultAsync(s => s.SessionID == dto.SessionID);
+                if (session is null) return NotFound(new { error = "الجلسة غير موجودة" });
+                var clinicIds = await Mapping.ReceptionistClinicIds(db, Uid);
+                if (!clinicIds.Contains(session.ClinicID))
+                    return StatusCode(403, new { error = "هذه العيادة ليست ضمن عياداتك" });
+                if (string.IsNullOrWhiteSpace(dto.WalkInName)
+                    || string.IsNullOrWhiteSpace(dto.WalkInPhone))
+                    return BadRequest(new { error = "اسم المريض ورقم الهاتف مطلوبان للحجز المباشر" });
+                var walkIn = new Patient
+                {
+                    OwnerUserID = null, FullName = dto.WalkInName.Trim(),
+                    RelationshipType = "Other", Phone = dto.WalkInPhone.Trim()
+                };
+                db.Patients.Add(walkIn);
+                await db.SaveChangesAsync();
+                patientId = walkIn.PatientID;
+            }
+
+            var appointment = await BookCoreAsync(
+                dto.SessionID, dto.StartMinutes, patientId, Uid, visitReason: dto.VisitReason,
+                onlineHold: onlineHold);
+
+            var patientRow = await db.Patients.FindAsync(patientId);
+            if (onlineHold)
+            {
+                db.Payments.Add(new Payment
+                {
+                    AppointmentID = appointment.AppointmentID,
+                    PaymentMethodID = Lookup.MethodOnline,
+                    PaymentStatusID = Lookup.PayPending,
+                    Amount = Money.Major(appointment.FinancialTerms!.RequiredOnlineAmountMinor),
+                    Purpose = appointment.FinancialTerms.CollectionModel == PaymentModels.Deposit ? PaymentModels.BookingDeposit : PaymentModels.FullPayment,
+                    TransactionReference = $"HOLD-{appointment.AppointmentID}"
+                });
+                Mapping.Notify(db, patientRow?.OwnerUserID, "حجز مؤقت — أكمل الدفع",
+                    $"موعدك رقم {appointment.AppointmentID} محجوز مؤقتاً لمدة {SchedulingService.OnlineHoldMinutes} دقيقة. أكمل الدفع أونلاين لتأكيده.",
+                    appointment.AppointmentID);
+            }
+            else
+            {
+                Mapping.Notify(db, patientRow?.OwnerUserID, "تم تأكيد الحجز",
+                    $"تم تأكيد حجزك رقم {appointment.AppointmentID}، ورقمك في الدور {appointment.QueueNumber}.",
+                    appointment.AppointmentID);
+            }
+            // Audit row is written inside the same transaction as the booking/walk-in.
+            if (User.IsInRole("Receptionist"))
+            {
+                Audit.Record(AuditActions.WalkInCreated, "Appointment", appointment.AppointmentID.ToString(),
+                    AuditOutcomes.Success,
+                    new Dictionary<string, object?>
+                    {
+                        ["appointmentId"] = appointment.AppointmentID,
+                        ["sessionId"] = appointment.SessionID,
+                        ["doctorId"] = appointment.DoctorID,
+                        ["clinicId"] = appointment.ClinicID,
+                    });
+            }
+            else
+            {
+                Audit.Record(AuditActions.AppointmentCreated, "Appointment", appointment.AppointmentID.ToString(),
+                    AuditOutcomes.Success,
+                    new Dictionary<string, object?>
+                    {
+                        ["appointmentId"] = appointment.AppointmentID,
+                        ["sessionId"] = appointment.SessionID,
+                        ["doctorId"] = appointment.DoctorID,
+                        ["clinicId"] = appointment.ClinicID,
+                        ["method"] = onlineHold ? "Online" : "Cash",
+                        ["newStatus"] = onlineHold ? "Pending" : "Confirmed",
+                    });
+            }
+            await db.SaveChangesAsync();
+            await tx.CommitAsync();
+
+            var full = await db.WithDetails()
+                .FirstAsync(a => a.AppointmentID == appointment.AppointmentID);
+            return Ok(Mapping.AppointmentDto(full));
+        }
+        catch (ApiException ex)
+        {
+            await tx.RollbackAsync();
+            return StatusCode(ex.Status, new { error = ex.Message });
+        }
+        catch (DbUpdateException)
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { error = "هذا الموعد تم حجزه للتو، اختر موعداً آخر" });
+        }
+    }
+
+    private async Task<Appointment?> FindScopedAsync(int id)
+    {
+        var q = await Mapping.ScopedAppointments(db, User);
+        return await q.FirstOrDefaultAsync(a => a.AppointmentID == id);
+    }
+
+    [HttpPost("/api/doctor-workspace/follow-ups/{followUpId:int}/book")]
+    [Authorize(Roles = "Doctor")]
+    public async Task<IActionResult> BookFollowUp(int followUpId, DoctorFollowUpBookingDto dto)
+    {
+        var doctorId = await db.Doctors.Where(d => d.UserID == Uid && d.IsActive)
+            .Select(d => (int?)d.DoctorID).SingleOrDefaultAsync();
+        var followUp = doctorId is null ? null : await db.CareFollowUps
+            .SingleOrDefaultAsync(f => f.Id == followUpId && f.DoctorId == doctorId &&
+                f.Clinic.IsActive && f.Patient.IsActive &&
+                db.DoctorClinics.Any(dc => dc.DoctorID == f.DoctorId && dc.ClinicID == f.ClinicId &&
+                    dc.IsActive && dc.Doctor.IsActive));
+        if (followUp is null) return NotFound(new { error = "follow_up_not_found" });
+        if (!FollowUpStates.Schedulable.Contains(followUp.Status, StringComparer.Ordinal) ||
+            followUp.BookedAppointmentId is not null)
+            return Conflict(new { error = "follow_up_not_schedulable" });
+        await using var tx = await db.Database.BeginTransactionAsync();
+        try
+        {
+            var appointment = await FollowUpBooking.BookInTransactionAsync(db, clock ?? TimeProvider.System,
+                Audit, followUp, dto.SessionId, dto.StartMinutes, Uid);
+            await tx.CommitAsync();
+            return Ok(new { followUpId = followUp.Id, status = followUp.Status, bookedAppointmentId = appointment.AppointmentID,
+                dueAtUtc = followUp.DueAtUtc });
+        }
+        catch (ApiException ex)
+        {
+            await tx.RollbackAsync();
+            return StatusCode(ex.Status, new { error = ex.Message });
+        }
+        catch (Exception ex) when (ex is DbUpdateException ||
+            (ex is SqliteException sqlite && sqlite.SqliteErrorCode is 5 or 6 or 517))
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { error = "appointment_slot_conflict" });
+        }
+    }
+
+    [HttpPost("{id:int}/status")]
+    public async Task<IActionResult> ChangeStatus(int id, StatusDto dto)
+    {
+        var a = await FindScopedAsync(id);
+        if (a is null) return NotFound(new { error = "الحجز غير متاح" });
+
+        // Receptionist check-in is the single entry point for appointment -> queue integration.
+        if (dto.Status == "CheckedIn" && User.IsInRole("Receptionist"))
+        {
+            try
+            {
+                var entry = await new QueueService(db, clock ?? TimeProvider.System, realtime).CheckInAsync(id, Audit);
+                return Ok(new { appointmentId = id, status = "CheckedIn", ticketNumber = entry.TicketNumber,
+                    queueEntryId = entry.Id, queueStatus = entry.SessionQueueId });
+            }
+            catch (ApiException ex) { return StatusCode(ex.Status, new { error = ex.Message }); }
+        }
+
+        // Keep the existing doctor appointment controls usable, but make queue state authoritative.
+        if ((dto.Status is "InConsultation" or "Completed") && User.IsInRole("Doctor"))
+        {
+            var entry = await db.QueueEntries.Include(x => x.SessionQueue)
+                .ThenInclude(x => x.DoctorSession).SingleOrDefaultAsync(x => x.AppointmentId == id);
+            if (entry is null) return Conflict(new { error = "appointment_has_no_queue_ticket" });
+            var queue = new QueueService(db, clock ?? TimeProvider.System, realtime);
+            try
+            {
+                if (dto.Status == "InConsultation")
+                {
+                    if (entry.Status == ClinicQueueStates.Waiting)
+                    {
+                        var called = await queue.CallNextAsync(entry.SessionQueue.DoctorSessionId, Audit, id);
+                        entry = called;
+                    }
+                    await queue.TransitionAsync(entry.Id, "start", Audit);
+                }
+                else
+                {
+                    await queue.TransitionAsync(entry.Id, "complete", Audit);
+                }
+                return Ok(Mapping.AppointmentDto(a));
+            }
+            catch (ApiException ex) { return StatusCode(ex.Status, new { error = ex.Message }); }
+        }
+
+        var role = User.IsInRole("PlatformAdmin") ? "PlatformAdmin"
+            : User.IsInRole("Doctor") ? "Doctor"
+            : User.IsInRole("Receptionist") ? "Receptionist" : "Patient";
+        var current = Lookup.StatusName(a.BookingStatusID);
+        var today = CairoTime.Today;
+        var startMinutes = a.AppointmentTime.Hour * 60 + a.AppointmentTime.Minute;
+        var isFuture = a.AppointmentDate > today
+            || (a.AppointmentDate == today && startMinutes > CairoTime.NowMinutes);
+        // Paid or partially refunded = money still held. Fully refunded frees the booking.
+        var paid = a.Payments.Any(p => p.PaymentStatusID is Lookup.PayPaid or Lookup.PayPartial);
+
+        var allowed = (role, current, dto.Status) switch
+        {
+            ("Patient", "Pending", "Cancelled") => !paid,
+            ("Patient", "Confirmed", "Cancelled") => isFuture && !paid,
+            ("Receptionist", "Pending", "Cancelled") => !paid,
+            ("Receptionist", "Confirmed", "CheckedIn") => false,
+            ("Receptionist", "Confirmed", "Cancelled") => !paid,
+            ("Receptionist", "CheckedIn", "Cancelled") => !paid,
+            ("Receptionist", "Confirmed", "NoShow") => !isFuture,
+            // Doctor consultation transitions are handled by the persistent queue engine only.
+            ("Doctor", "CheckedIn", "InConsultation") => false,
+            ("Doctor", "InConsultation", "Completed") => false,
+            _ => false
+        };
+        if (!allowed)
+        {
+            var hint = dto.Status == "Cancelled" && paid
+                ? "الحجز المدفوع يحتاج إجراء استرداد قبل الإلغاء"
+                : "هذا الإجراء غير مسموح الآن";
+            return BadRequest(new { error = hint });
+        }
+
+        var newStatus = dto.Status switch
+        {
+            "CheckedIn" => Lookup.CheckedIn,
+            "InConsultation" => Lookup.InConsultation,
+            "Completed" => Lookup.Completed,
+            "Cancelled" => Lookup.Cancelled,
+            "NoShow" => Lookup.NoShow,
+            _ => 0
+        };
+        var now = (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+        await using var tx = await db.Database.BeginTransactionAsync();
+        a.BookingStatusID = newStatus;
+        a.UpdatedAt = now;
+        if (newStatus is Lookup.Cancelled or Lookup.NoShow)
+            await FollowUpReconciler.ReconcileAppointmentAsync(db, a.AppointmentID,
+                newStatus == Lookup.Cancelled ? FollowUpReconciler.CancelledKind : FollowUpReconciler.NoShowKind,
+                now, Audit);
+        if (newStatus == Lookup.Cancelled)
+        {
+            a.HoldExpiresAt = null;
+            foreach (var p in a.Payments.Where(p => p.PaymentStatusID == Lookup.PayPending))
+            {
+                p.PaymentStatusID = Lookup.PayCancelled;
+                p.UpdatedAt = now;
+            }
+            var queueEntry = await db.QueueEntries.Include(x => x.SessionQueue)
+                .SingleOrDefaultAsync(x => x.AppointmentId == a.AppointmentID &&
+                    (x.Status == ClinicQueueStates.Waiting || x.Status == ClinicQueueStates.Called ||
+                     x.Status == ClinicQueueStates.Skipped));
+            if (queueEntry is not null)
+            {
+                queueEntry.Status = ClinicQueueStates.Cancelled;
+                queueEntry.Version++;
+                queueEntry.SessionQueue.Version++;
+            }
+        }
+        Mapping.History(db, a.AppointmentID, newStatus, Uid, dto.Reason);
+        Mapping.Notify(db, a.Patient.OwnerUserID, "تحديث الحجز",
+            $"حجزك رقم {a.AppointmentID}: {dto.Status}.", a.AppointmentID);
+        var auditAction = newStatus switch
+        {
+            Lookup.CheckedIn => AuditActions.AppointmentCheckedIn,
+            Lookup.InConsultation => AuditActions.AppointmentInConsultation,
+            Lookup.Completed => AuditActions.AppointmentCompleted,
+            Lookup.Cancelled => AuditActions.AppointmentCancelled,
+            Lookup.NoShow => AuditActions.AppointmentNoShow,
+            _ => null
+        };
+        if (auditAction is not null)
+            Audit.Record(auditAction, "Appointment", a.AppointmentID.ToString(), AuditOutcomes.Success,
+                new Dictionary<string, object?>
+                {
+                    ["appointmentId"] = a.AppointmentID,
+                    ["previousStatus"] = current,
+                    ["newStatus"] = dto.Status,
+                });
+        // Status change + history + notification + audit commit together.
+        try { await db.SaveChangesAsync(); await tx.CommitAsync(); }
+        catch (DbUpdateException)
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { error = "appointment_state_concurrency_conflict" });
+        }
+        return Ok(Mapping.AppointmentDto(a));
+    }
+
+    /// <summary>Receptionist cash collection (idempotent: a second attempt returns 409).</summary>
+    [HttpPost("{id:int}/pay")]
+    [Authorize(Roles = "Receptionist")]
+    public async Task<IActionResult> PayCash(int id)
+    {
+        try
+        {
+            // Acquire SQLite's write transaction before reading payment state; concurrent callers
+            // must observe the committed result, including its audit row.
+            await using var tx = await db.Database.BeginTransactionAsync();
+            db.ChangeTracker.Clear();
+            var a = await FindScopedAsync(id);
+            if (a is null) return NotFound(new { error = "الحجز غير متاح" });
+            if (!Lookup.Occupying.Contains(a.BookingStatusID)
+                && a.BookingStatusID != Lookup.Completed)
+                return BadRequest(new { error = "الدفع غير مسموح لهذا الحجز" });
+            var financial = PaymentFinancials.Summary(a);
+            if (financial.OutstandingBalanceMinor <= 0)
+                return Conflict(new { error = "تم الدفع بالفعل" });
+            if (a.ConsultationPrice <= 0)
+                return BadRequest(new { error = "لا يوجد مبلغ مستحق" });
+
+            var now = DateTime.UtcNow;
+            // Cash collected at the desk supersedes an online hold that was never paid.
+            foreach (var p in a.Payments.Where(p => p.PaymentStatusID == Lookup.PayPending))
+            {
+                p.PaymentStatusID = Lookup.PayCancelled;
+                p.UpdatedAt = now;
+            }
+            if (a.BookingStatusID == Lookup.Pending)
+            {
+                a.BookingStatusID = Lookup.Confirmed;
+                a.HoldExpiresAt = null;
+                Mapping.History(db, a.AppointmentID, Lookup.Confirmed, Uid, "Cash paid (converted pending hold)");
+            }
+
+            var payment = new Payment
+            {
+                AppointmentID = a.AppointmentID,
+                PaymentMethodID = Lookup.MethodCash,
+                PaymentStatusID = Lookup.PayPaid,
+                Amount = Money.Major(financial.OutstandingBalanceMinor),
+                Purpose = financial.HasCapturedFunds && a.FinancialTerms?.CollectionModel == PaymentModels.Deposit
+                    ? PaymentModels.ClinicBalance : PaymentModels.FullPayment,
+                PaidAt = now
+            };
+            db.Payments.Add(payment);
+            Mapping.Notify(db, a.Patient.OwnerUserID, "تم استلام الدفع",
+                $"تم استلام الدفع النقدي لحجزك رقم {a.AppointmentID}.", a.AppointmentID);
+            try { await db.SaveChangesAsync(); }
+            catch (DbUpdateException)
+            {
+                await tx.RollbackAsync();
+                return Conflict(new { error = "تم الدفع بالفعل" });
+            }
+        // Audit insert shares the transaction: if it fails, the cash payment is rolled back.
+            Audit.Record(AuditActions.PaymentCashConfirmed, "Payment", payment.PaymentID.ToString(),
+                AuditOutcomes.Success,
+                new Dictionary<string, object?>
+                {
+                    ["paymentId"] = payment.PaymentID,
+                    ["appointmentId"] = a.AppointmentID,
+                    ["amount"] = payment.Amount,
+                    ["method"] = "Cash",
+                    ["paymentStatus"] = "Paid",
+                });
+            await db.SaveChangesAsync();
+            await tx.CommitAsync();
+
+            var full = await db.WithDetails().FirstAsync(x => x.AppointmentID == id);
+            return Ok(Mapping.AppointmentDto(full));
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
+        {
+            return Conflict(new { error = "عملية دفع متزامنة؛ أعد المحاولة" });
+        }
+    }
+
+    /// <summary>
+    /// Simulated online payment (V2.1 payment gateway placeholder). Idempotent:
+    /// replaying the same IdempotencyKey returns the current appointment state without charging twice.
+    /// A Pending appointment must be paid before HoldExpiresAt or its slot is released.
+    /// </summary>
+    [HttpPost("{id:int}/pay-online")]
+    [Authorize(Roles = "Patient")]
+    public async Task<IActionResult> PayOnline(int id, PayOnlineDto? dto)
+    {
+        if (!OnlinePaymentsEnabled)
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "online_payments_disabled" });
+        var service = paymentService ?? new PaymentService(db,
+            new PaymentGatewayResolver(new SimulatedPaymentGateway(),
+                Microsoft.Extensions.Options.Options.Create(new PaymentGatewayOptions())), clock ?? TimeProvider.System);
+        try
+        {
+            // Keep expiry side-effects and legacy response semantics; no gateway call has happened yet.
+            var scoped = await FindScopedAsync(id);
+            if (scoped is null) return NotFound(new { error = "الحجز غير متاح" });
+            if (scoped.BookingStatusID == Lookup.Pending && (scoped.HoldExpiresAt is null || scoped.HoldExpiresAt <= (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime))
+            {
+                await SchedulingService.ExpireHoldsAsync(db, "payment_attempt", clock);
+                return Conflict(new { error = "انتهت مهلة الدفع وتم تحرير الموعد، يرجى الحجز من جديد" });
+            }
+            var key = string.IsNullOrWhiteSpace(dto?.IdempotencyKey) ? $"SIM-{Guid.NewGuid():N}" : dto.IdempotencyKey.Trim();
+            var attempt = await service.CreateCheckoutAsync(id, Uid, key);
+            await service.SimulateAsync(attempt, Audit);
+            db.ChangeTracker.Clear();
+            var full = await db.WithDetails().FirstAsync(x => x.AppointmentID == id);
+            return Ok(Mapping.AppointmentDto(full));
+        }
+        catch (ApiException ex)
+        {
+            return StatusCode(ex.Status, new { error = ex.Message == "idempotency_conflict" ? "مفتاح التكرار مستخدم لطلب آخر" : ex.Message });
+        }
+    }
+
+    // Retained temporarily for comparison while the new finalization path is verified; not an HTTP endpoint.
+    private async Task<IActionResult> LegacyPayOnline(int id, PayOnlineDto? dto)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var key = string.IsNullOrWhiteSpace(dto?.IdempotencyKey) ? null : dto!.IdempotencyKey!.Trim();
+        var a = await FindScopedAsync(id);
+        if (a is null) return NotFound(new { error = "الحجز غير متاح" });
+
+        // Idempotent replay: the key already completed a payment.
+        if (key is not null)
+        {
+            var previous = await db.Payments.FirstOrDefaultAsync(p => p.TransactionReference == key);
+            if (previous is not null)
+            {
+                if (previous.AppointmentID != a.AppointmentID)
+                    return Conflict(new { error = "مفتاح التكرار مستخدم لطلب آخر" });
+                var same = await db.WithDetails().FirstAsync(x => x.AppointmentID == a.AppointmentID);
+                return Ok(Mapping.AppointmentDto(same));
+            }
+        }
+
+        if (a.Payments.Any(p => p.PaymentStatusID is Lookup.PayPaid or Lookup.PayPartial))
+            return Conflict(new { error = "تم دفع هذا الحجز بالفعل" });
+        if (a.ConsultationPrice <= 0)
+            return BadRequest(new { error = "لا يوجد مبلغ مستحق" });
+        if (a.BookingStatusID is Lookup.Cancelled or Lookup.NoShow or Lookup.Rescheduled)
+            return BadRequest(new { error = "لا يمكن دفع حجز ملغي" });
+
+        var now = DateTime.UtcNow;
+        if (a.BookingStatusID == Lookup.Pending)
+        {
+            if (a.HoldExpiresAt is null || a.HoldExpiresAt <= now)
+            {
+                // Hold already ran out: release it atomically before refusing payment.
+                a.BookingStatusID = Lookup.Cancelled;
+                a.HoldExpiresAt = null;
+                a.UpdatedAt = now;
+                foreach (var p in a.Payments.Where(p => p.PaymentStatusID == Lookup.PayPending))
+                {
+                    p.PaymentStatusID = Lookup.PayCancelled;
+                    p.UpdatedAt = now;
+                }
+                Mapping.History(db, a.AppointmentID, Lookup.Cancelled, null, "Hold expired");
+                Mapping.Notify(db, a.Patient.OwnerUserID, "انتهت مهلة الدفع",
+                    $"انتهت مهلة دفع الحجز رقم {a.AppointmentID} وتم تحرير الموعد.", a.AppointmentID);
+                Audit.Record(AuditActions.AppointmentHoldExpired, "Appointment", a.AppointmentID.ToString(),
+                    AuditOutcomes.Success,
+                    new Dictionary<string, object?>
+                    {
+                        ["appointmentId"] = a.AppointmentID,
+                        ["previousStatus"] = "Pending",
+                        ["newStatus"] = "Cancelled",
+                        ["trigger"] = "payment_attempt",
+                    });
+                await db.SaveChangesAsync();
+                await tx.CommitAsync();
+                return Conflict(new { error = "انتهت مهلة الدفع وتم تحرير الموعد، يرجى الحجز من جديد" });
+            }
+        }
+
+        var pending = a.Payments.FirstOrDefault(p =>
+            p.PaymentStatusID == Lookup.PayPending && p.PaymentMethodID == Lookup.MethodOnline);
+        var reference = key ?? $"SIM-{a.AppointmentID}-{Guid.NewGuid():N}";
+        Payment payment;
+        if (pending is not null)
+        {
+            pending.PaymentStatusID = Lookup.PayPaid;
+            pending.PaidAt = now;
+            pending.UpdatedAt = now;
+            pending.TransactionReference = reference;
+            payment = pending;
+        }
+        else
+        {
+            payment = new Payment
+            {
+                AppointmentID = a.AppointmentID,
+                PaymentMethodID = Lookup.MethodOnline,
+                PaymentStatusID = Lookup.PayPaid,
+                Amount = a.ConsultationPrice,
+                PaidAt = now,
+                TransactionReference = reference
+            };
+            db.Payments.Add(payment);
+        }
+
+        if (a.BookingStatusID == Lookup.Pending)
+        {
+            a.BookingStatusID = Lookup.Confirmed;
+            a.HoldExpiresAt = null;
+            Mapping.History(db, a.AppointmentID, Lookup.Confirmed, Uid, "Online payment confirmed");
+        }
+        a.UpdatedAt = now;
+        Mapping.Notify(db, a.Patient.OwnerUserID, "تم الدفع أونلاين",
+            $"تم استلام دفعتك أونلاين لحجزك رقم {a.AppointmentID} وأصبح الحجز مؤكداً.", a.AppointmentID);
+
+        try { await db.SaveChangesAsync(); }
+        catch (DbUpdateException)
+        {
+            await tx.RollbackAsync();
+            // Concurrent duplicate request with the same key (or a second payer): return the stored
+            // state without writing a second success audit record.
+            if (key is not null)
+            {
+                db.ChangeTracker.Clear();
+                var previous = await db.Payments.FirstOrDefaultAsync(p => p.TransactionReference == key);
+                if (previous is not null && previous.AppointmentID == id)
+                {
+                    var same = await db.WithDetails().FirstAsync(x => x.AppointmentID == id);
+                    return Ok(Mapping.AppointmentDto(same));
+                }
+            }
+            return Conflict(new { error = "تم دفع هذا الحجز بالفعل" });
+        }
+
+        // Payment confirmation + audit commit atomically; a failed audit insert rolls the payment back.
+        Audit.Record(AuditActions.PaymentOnlineSucceeded, "Payment", payment.PaymentID.ToString(),
+            AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["paymentId"] = payment.PaymentID,
+                ["appointmentId"] = a.AppointmentID,
+                ["amount"] = payment.Amount,
+                ["method"] = "Online",
+                ["paymentStatus"] = "Paid",
+            });
+        await db.SaveChangesAsync();
+        await tx.CommitAsync();
+
+        var full = await db.WithDetails().FirstAsync(x => x.AppointmentID == id);
+        return Ok(Mapping.AppointmentDto(full));
+    }
+
+    [HttpPost("{id:int}/review")]
+    [Authorize(Roles = "Patient")]
+    public async Task<IActionResult> Review(int id, ReviewDto dto)
+    {
+        var a = await FindScopedAsync(id);
+        if (a is null) return NotFound(new { error = "الحجز غير متاح" });
+        if (a.BookingStatusID != Lookup.Completed)
+            return BadRequest(new { error = "التقييم متاح بعد اكتمال الزيارة" });
+        if (a.Review is not null)
+            return Conflict(new { error = "تم تقييم هذه الزيارة بالفعل" });
+        db.Reviews.Add(new Review
+        {
+            AppointmentID = id, Rating = (byte)dto.Rating,
+            Comment = dto.Comment?.Trim()
+        });
+        await db.SaveChangesAsync();
+        var full = await db.WithDetails().FirstAsync(x => x.AppointmentID == id);
+        return Ok(Mapping.AppointmentDto(full));
+    }
+
+    /// Atomic reschedule: create replacement linked via RescheduledFromAppointmentId,
+    /// mark the original Rescheduled (frees its slot). Paid appointments are blocked
+    /// until a refund/credit workflow is completed.
+    [HttpPost("{id:int}/reschedule")]
+    [Authorize(Roles = "Patient")]
+    public async Task<IActionResult> Reschedule(int id, RescheduleDto dto)
+    {
+        var original = await FindScopedAsync(id);
+        if (original is null) return NotFound(new { error = "الحجز غير متاح" });
+        if (original.BookingStatusID != Lookup.Confirmed)
+            return BadRequest(new { error = "إعادة الجدولة متاحة للحجوزات المؤكدة فقط" });
+        if (original.Payments.Any(p => p.PaymentStatusID is Lookup.PayPaid or Lookup.PayPartial))
+            return BadRequest(new { error = "الحجز المدفوع يحتاج إجراء استرداد قبل إعادة الجدولة" });
+        var today = CairoTime.Today;
+        var startMinutes = original.AppointmentTime.Hour * 60 + original.AppointmentTime.Minute;
+        if (original.AppointmentDate < today
+            || (original.AppointmentDate == today && startMinutes <= CairoTime.NowMinutes))
+            return BadRequest(new { error = "لا يمكن إعادة جدولة حجز ماضٍ" });
+
+        await using var tx = await db.Database.BeginTransactionAsync();
+        try
+        {
+            // Free the original slot first so the patient-overlap check passes
+            // when moving within the same time window.
+            original.BookingStatusID = Lookup.Rescheduled;
+            original.UpdatedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync();
+
+            var replacement = await BookCoreAsync(
+                dto.SessionID, dto.StartMinutes, original.PatientID, Uid,
+                rescheduledFromId: original.AppointmentID,
+                visitReason: original.VisitReason);
+            Mapping.History(db, original.AppointmentID, Lookup.Rescheduled, Uid,
+                $"Rescheduled to #{replacement.AppointmentID}");
+            Mapping.Notify(db, original.Patient.OwnerUserID, "تمت إعادة الجدولة",
+                $"تم نقل حجزك إلى رقم {replacement.AppointmentID}، ورقمك في الدور {replacement.QueueNumber}.",
+                replacement.AppointmentID);
+            // Reschedule (original + replacement) and its audit record commit atomically.
+            Audit.Record(AuditActions.AppointmentRescheduled, "Appointment", original.AppointmentID.ToString(),
+                AuditOutcomes.Success,
+                new Dictionary<string, object?>
+                {
+                    ["appointmentId"] = original.AppointmentID,
+                    ["newAppointmentId"] = replacement.AppointmentID,
+                    ["previousStatus"] = "Confirmed",
+                    ["newStatus"] = "Rescheduled",
+                    ["sessionId"] = replacement.SessionID,
+                });
+            await db.SaveChangesAsync();
+            await tx.CommitAsync();
+
+            var full = await db.WithDetails()
+                .FirstAsync(a => a.AppointmentID == replacement.AppointmentID);
+            return Ok(Mapping.AppointmentDto(full));
+        }
+        catch (ApiException ex)
+        {
+            await tx.RollbackAsync();
+            return StatusCode(ex.Status, new { error = ex.Message });
+        }
+        catch (DbUpdateException)
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { error = "هذا الموعد تم حجزه للتو، اختر موعداً آخر" });
+        }
+    }
+}
+
+public sealed record DoctorFollowUpBookingDto(int SessionId, int StartMinutes);

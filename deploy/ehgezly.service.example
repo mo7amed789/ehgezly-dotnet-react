@@ -1,0 +1,32 @@
+[Unit]
+Description=EhGezly API (single-instance SQLite, cash-only pilot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ehgezly
+Group=ehgezly
+WorkingDirectory=/opt/ehgezly
+ExecStart=/usr/bin/dotnet /opt/ehgezly/EhGezly.Api.dll --urls http://127.0.0.1:5080
+Environment=ASPNETCORE_ENVIRONMENT=Production
+# Contains Jwt__Key and optional SMTP/bootstrap values. Install as root:ehgezly mode 0640.
+# Never commit the real file. Remove bootstrap variables after first-admin provisioning.
+EnvironmentFile=/etc/ehgezly/ehgezly.env
+Restart=on-failure
+RestartSec=5
+
+# Service hardening. Only the data directory (SQLite DB, WAL/SHM, Data Protection keys) is writable.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/ehgezly
+UMask=0077
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
