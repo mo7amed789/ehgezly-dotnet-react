@@ -19,7 +19,8 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
 
     public async Task<SessionQueue> GetOrCreateAsync(int sessionId, CancellationToken ct = default)
     {
-        var session = await db.DoctorSessions.SingleOrDefaultAsync(x => x.SessionID == sessionId && x.IsActive, ct)
+        var session = await db.DoctorSessions.SingleOrDefaultAsync(x => x.SessionID == sessionId && x.IsActive &&
+                x.DoctorClinic.IsActive && x.DoctorClinic.Doctor.IsActive && x.DoctorClinic.Clinic.IsActive, ct)
             ?? throw new ApiException(404, "session_not_found");
         var existing = await db.SessionQueues.Include(x => x.Entries)
             .SingleOrDefaultAsync(x => x.DoctorSessionId == sessionId, ct);
@@ -31,7 +32,7 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
             await db.SaveChangesAsync(ct);
             return queue;
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex) || DbErrors.IsTransientConflict(ex))
         {
             // Two read-only callers (e.g. initial dashboard GETs) can race to create the
             // same session queue. The unique index decides; the loser adopts the winner.
@@ -50,11 +51,17 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         try
         {
+            db.ChangeTracker.Clear(); // B-09: never decide on a stale tracked entity
             var queue = await GetOrCreateAsync(sessionId, ct);
             switch (action)
             {
                 case "open":
                     if (queue.Status == ClinicQueueStates.Closed) throw new ApiException(409, "queue_closed");
+                    // B-39: a queue opens only on its session day (Cairo).
+                    var sessionDate = await db.DoctorSessions.Where(x => x.SessionID == sessionId)
+                        .Select(x => x.SessionDate).SingleAsync(ct);
+                    if (sessionDate != DateOnly.FromDateTime(CairoTime.FromUtc(Now)))
+                        throw new ApiException(409, "queue_outside_session_day");
                     if (queue.Status == ClinicQueueStates.NotStarted) queue.OpenedAtUtc = Now;
                     queue.Status = ClinicQueueStates.Open;
                     break;
@@ -83,7 +90,7 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
             PublishAfterCommit(sessionId);
             return queue;
         }
-        catch (DbUpdateException) { await tx.RollbackAsync(ct); throw new ApiException(409, "queue_concurrency_conflict"); }
+        catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex)) { await tx.RollbackAsync(ct); throw new ApiException(409, "queue_concurrency_conflict"); }
     }
 
     public async Task<QueueEntry> CheckInAsync(int appointmentId, AuditService audit, CancellationToken ct = default)
@@ -91,13 +98,15 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         try
         {
+            db.ChangeTracker.Clear(); // B-09: never decide on a stale tracked entity
             var appointment = await db.Appointments.Include(x => x.Payments).Include(x => x.Patient)
                 .SingleOrDefaultAsync(x => x.AppointmentID == appointmentId, ct)
                 ?? throw new ApiException(404, "appointment_not_found");
             var existing = await db.QueueEntries.SingleOrDefaultAsync(x => x.AppointmentId == appointmentId, ct);
             if (existing is not null)
             {
-                if (existing.Status is ClinicQueueStates.Cancelled or ClinicQueueStates.NoShow)
+                if (existing.Status is ClinicQueueStates.Cancelled or ClinicQueueStates.NoShow
+                    or ClinicQueueStates.Completed)
                     throw new ApiException(409, "appointment_already_resolved");
                 await tx.CommitAsync(ct);
                 return existing;
@@ -131,7 +140,7 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
             return entry;
         }
         catch (ApiException) { await tx.RollbackAsync(ct); throw; }
-        catch (DbUpdateException) { await tx.RollbackAsync(ct); throw new ApiException(409, "queue_concurrency_conflict"); }
+        catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex)) { await tx.RollbackAsync(ct); throw new ApiException(409, "queue_concurrency_conflict"); }
     }
 
     public async Task<QueueEntry> TransitionAsync(int entryId, string action, AuditService audit, CancellationToken ct = default)
@@ -139,6 +148,7 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         try
         {
+            db.ChangeTracker.Clear(); // B-09: never decide on a stale tracked entity
             var entry = await db.QueueEntries.Include(x => x.SessionQueue).ThenInclude(x => x.DoctorSession)
                 .Include(x => x.Appointment).ThenInclude(x => x.Patient)
                 .SingleOrDefaultAsync(x => x.Id == entryId, ct)
@@ -150,24 +160,19 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
             switch (action)
             {
                 case "call-next":
-                    if (queue.Status != ClinicQueueStates.Open) throw new ApiException(409, "queue_not_open");
-                    if (await db.QueueEntries.AnyAsync(x => x.DoctorId == entry.DoctorId && x.Status == ClinicQueueStates.InConsultation, ct))
-                        throw new ApiException(409, "doctor_consultation_active");
-                    var next = await db.QueueEntries.Where(x => x.SessionQueueId == queue.Id && x.Status == ClinicQueueStates.Waiting)
-                        .OrderBy(x => x.Appointment.AppointmentTime).ThenBy(x => x.JoinedAtUtc).ThenBy(x => x.TicketNumber).FirstOrDefaultAsync(ct)
-                        ?? throw new ApiException(409, "queue_empty");
-                    entry = next; appointment = next.Appointment;
-                    entry.Status = ClinicQueueStates.Called; entry.CalledAtUtc = now;
-                    audit.Record(AuditActions.QueuePatientCalled, "QueueEntry", entry.Id.ToString(), AuditOutcomes.Success,
-                        new Dictionary<string, object?> { ["sessionId"] = queue.DoctorSessionId, ["ticketNumber"] = entry.TicketNumber });
-                    break;
+                    // B-39: divergent branch removed; CallNextAsync is the only path.
+                    throw new ApiException(400, "invalid_queue_transition");
                 case "recall":
                     if (entry.Status != ClinicQueueStates.Called) throw new ApiException(409, "entry_not_called");
+                    if (entry.RecallCount >= 5) throw new ApiException(409, "recall_limit_reached");
+                    if (entry.LastRecalledAtUtc is { } lastRecall && now - lastRecall < TimeSpan.FromSeconds(30))
+                        throw new ApiException(409, "recall_cooldown");
                     entry.RecallCount++; entry.LastRecalledAtUtc = now;
                     audit.Record(AuditActions.QueuePatientRecalled, "QueueEntry", entry.Id.ToString(), AuditOutcomes.Success);
                     break;
                 case "start":
                     if (entry.Status != ClinicQueueStates.Called || queue.Status != ClinicQueueStates.Open) throw new ApiException(409, "entry_not_startable");
+                    if (appointment.BookingStatusID != Lookup.CheckedIn) throw new ApiException(409, "appointment_state_conflict");
                     if (await db.QueueEntries.AnyAsync(x => x.DoctorId == entry.DoctorId && x.Status == ClinicQueueStates.InConsultation, ct))
                         throw new ApiException(409, "doctor_consultation_active");
                     entry.Status = ClinicQueueStates.InConsultation; entry.ConsultationStartedAtUtc = now;
@@ -177,11 +182,12 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
                         $"حجزك رقم {appointment.AppointmentID}: InConsultation.", appointment.AppointmentID);
                     audit.Record(AuditActions.AppointmentInConsultation, "Appointment", appointment.AppointmentID.ToString(), AuditOutcomes.Success,
                         new Dictionary<string, object?> { ["appointmentId"] = appointment.AppointmentID,
-                            ["previousStatus"] = "CheckedIn", ["newStatus"] = "InConsultation" });
+                            ["previousStatus"] = previousAppointmentStatus, ["newStatus"] = "InConsultation" });
                     audit.Record(AuditActions.ConsultationStarted, "QueueEntry", entry.Id.ToString(), AuditOutcomes.Success);
                     break;
                 case "complete":
                     if (entry.Status != ClinicQueueStates.InConsultation) throw new ApiException(409, "entry_not_in_consultation");
+                    if (appointment.BookingStatusID != Lookup.InConsultation) throw new ApiException(409, "appointment_state_conflict");
                     entry.Status = ClinicQueueStates.Completed; entry.ConsultationCompletedAtUtc = now;
                     appointment.BookingStatusID = Lookup.Completed; appointment.UpdatedAt = now;
                     Mapping.History(db, appointment.AppointmentID, Lookup.Completed, audit.ActorId, null);
@@ -189,7 +195,7 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
                         $"حجزك رقم {appointment.AppointmentID}: Completed.", appointment.AppointmentID);
                     audit.Record(AuditActions.AppointmentCompleted, "Appointment", appointment.AppointmentID.ToString(), AuditOutcomes.Success,
                         new Dictionary<string, object?> { ["appointmentId"] = appointment.AppointmentID,
-                            ["previousStatus"] = "InConsultation", ["newStatus"] = "Completed" });
+                            ["previousStatus"] = previousAppointmentStatus, ["newStatus"] = "Completed" });
                     audit.Record(AuditActions.ConsultationCompleted, "QueueEntry", entry.Id.ToString(), AuditOutcomes.Success);
                     break;
                 case "skip":
@@ -199,12 +205,16 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
                     break;
                 case "return":
                     if (entry.Status != ClinicQueueStates.Skipped) throw new ApiException(409, "entry_not_skipped");
+                    // B-39: rejoin at the back; original ticket kept for display only.
                     entry.Status = ClinicQueueStates.Waiting;
+                    entry.JoinedAtUtc = now; entry.SkippedAtUtc = null; entry.CalledAtUtc = null;
                     audit.Record(AuditActions.QueuePatientReturned, "QueueEntry", entry.Id.ToString(), AuditOutcomes.Success);
                     break;
                 case "no-show":
                     if (entry.Status is not (ClinicQueueStates.Called or ClinicQueueStates.Waiting or ClinicQueueStates.Skipped))
                         throw new ApiException(409, "entry_not_no_show_eligible");
+                    if (appointment.BookingStatusID is Lookup.Cancelled or Lookup.Completed or Lookup.Rescheduled)
+                        throw new ApiException(409, "appointment_state_conflict");
                     entry.Status = ClinicQueueStates.NoShow; appointment.BookingStatusID = Lookup.NoShow; appointment.UpdatedAt = now;
                     Mapping.History(db, appointment.AppointmentID, Lookup.NoShow, audit.ActorId, null);
                     await FollowUpReconciler.ReconcileAppointmentAsync(db, appointment.AppointmentID,
@@ -225,7 +235,7 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
             return entry;
         }
         catch (ApiException) { await tx.RollbackAsync(ct); throw; }
-        catch (DbUpdateException) { await tx.RollbackAsync(ct); throw new ApiException(409, "queue_concurrency_conflict"); }
+        catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex)) { await tx.RollbackAsync(ct); throw new ApiException(409, "queue_concurrency_conflict"); }
     }
 
     public async Task<QueueEntry> CallNextAsync(int sessionId, AuditService audit, int? expectedAppointmentId = null,
@@ -234,13 +244,15 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         try
         {
+            db.ChangeTracker.Clear(); // B-09: never decide on a stale tracked entity
             var queue = await db.SessionQueues.SingleOrDefaultAsync(x => x.DoctorSessionId == sessionId, ct)
                 ?? throw new ApiException(404, "queue_not_found");
             if (queue.Status != ClinicQueueStates.Open) throw new ApiException(409, "queue_not_open");
             var session = await db.DoctorSessions.SingleAsync(x => x.SessionID == sessionId, ct);
             if (await db.QueueEntries.AnyAsync(x => x.DoctorId == session.DoctorID && x.Status == ClinicQueueStates.InConsultation, ct))
                 throw new ApiException(409, "doctor_consultation_active");
-            var currentCalled = await db.QueueEntries.SingleOrDefaultAsync(x => x.SessionQueueId == queue.Id && x.Status == ClinicQueueStates.Called, ct);
+            var currentCalled = await db.QueueEntries.Where(x => x.SessionQueueId == queue.Id && x.Status == ClinicQueueStates.Called)
+                .OrderBy(x => x.CalledAtUtc).ThenBy(x => x.TicketNumber).FirstOrDefaultAsync(ct);
             if (currentCalled is not null)
             {
                 if (expectedAppointmentId is not null && currentCalled.AppointmentId != expectedAppointmentId)
@@ -265,7 +277,7 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
             return next;
         }
         catch (ApiException) { await tx.RollbackAsync(ct); throw; }
-        catch (DbUpdateException) { await tx.RollbackAsync(ct); throw new ApiException(409, "queue_concurrency_conflict"); }
+        catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex)) { await tx.RollbackAsync(ct); throw new ApiException(409, "queue_concurrency_conflict"); }
     }
 
     public async Task<object> SnapshotAsync(int sessionId, int? appointmentId = null, CancellationToken ct = default)

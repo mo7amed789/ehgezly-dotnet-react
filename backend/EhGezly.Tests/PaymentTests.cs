@@ -47,7 +47,7 @@ public class PaymentTests
         Assert.True(pb.Value.GetProperty("paid").GetBoolean());
 
         var (pay2, _) = await Result(await Appointments(db, ReceptionUserId, "Receptionist").PayCash(apptId));
-        Assert.Equal(409, pay2);
+        Assert.Equal(200, pay2); // already-settled replay is idempotent since Round 8 (B-33)
 
         // Paid appointment cannot be cancelled by patient or receptionist until refunded.
         var (pc, _) = await Result(await Appointments(db, PatientUserId, "Patient")
@@ -136,7 +136,9 @@ public class PaymentTests
         // Case 1: sweep job cancels an expired hold and releases the slot.
         var (_, id1, _) = await BookOnline(db, date, 12 * 60);
         var appt1 = await db.Appointments.FirstAsync(a => a.AppointmentID == id1);
+        appt1.CreatedAt = DateTime.UtcNow.AddMinutes(-30);
         appt1.HoldExpiresAt = DateTime.UtcNow.AddMinutes(-1);
+        
         await db.SaveChangesAsync();
 
         var expired = await SchedulingService.ExpireHoldsAsync(db);
@@ -160,7 +162,9 @@ public class PaymentTests
         // Case 2: paying an expired hold directly is refused and the hold is cancelled.
         var (_, id2, _) = await BookOnline(db, date, 12 * 60 + 30);
         var appt2 = await db.Appointments.FirstAsync(a => a.AppointmentID == id2);
+        appt2.CreatedAt = DateTime.UtcNow.AddMinutes(-30);
         appt2.HoldExpiresAt = DateTime.UtcNow.AddMinutes(-1);
+        
         await db.SaveChangesAsync();
 
         var (late, lateBody) = await Result(await Appointments(db, PatientUserId, "Patient")
@@ -215,13 +219,13 @@ public class PaymentTests
         var price = pb.Value.GetProperty("price").GetDecimal();
 
         // Over-refund and zero refund are rejected.
-        Assert.Equal(400, (await Result(await AdminPayments(db).Refund(paymentId, new RefundDto { Amount = price + 1 }))).Status);
-        Assert.Equal(400, (await Result(await AdminPayments(db).Refund(paymentId, new RefundDto { Amount = 0 }))).Status);
+        Assert.Equal(400, (await Result(await AdminPayments(db).Refund(paymentId, new RefundDto { Amount = price + 1, IdempotencyKey = "refund-too-much" }))).Status);
+        Assert.Equal(400, (await Result(await AdminPayments(db).Refund(paymentId, new RefundDto { Amount = 0, IdempotencyKey = "refund-zero-amt" }))).Status);
 
         // Partial refund
         var (r1, r1b) = await Result(await AdminPayments(db).Refund(paymentId, new RefundDto
         {
-            Amount = 100m, IdempotencyKey = "ref-1", Reason = "partial"
+            Amount = 100m, IdempotencyKey = "refund-part-1", Reason = "partial"
         }));
         Assert.Equal(200, r1);
         var p1 = r1b!.Value.GetProperty("payment");
@@ -233,14 +237,14 @@ public class PaymentTests
         // Replay with same key + amount → 200 and no extra refund; same key different amount → 409.
         var (r1Replay, rr) = await Result(await AdminPayments(db).Refund(paymentId, new RefundDto
         {
-            Amount = 100m, IdempotencyKey = "ref-1"
+            Amount = 100m, IdempotencyKey = "refund-part-1"
         }));
         Assert.Equal(200, r1Replay);
         Assert.True(rr!.Value.GetProperty("replayed").GetBoolean());
         Assert.Equal(100m, rr.Value.GetProperty("payment").GetProperty("refundedAmount").GetDecimal());
         Assert.Equal(409, (await Result(await AdminPayments(db).Refund(paymentId, new RefundDto
         {
-            Amount = 50m, IdempotencyKey = "ref-1"
+            Amount = 50m, IdempotencyKey = "refund-part-1"
         }))).Status);
         Assert.Equal(1, await db.PaymentRefunds.CountAsync(r => r.PaymentID == paymentId));
 
@@ -260,7 +264,7 @@ public class PaymentTests
         // Full refund of the remainder
         var (r2, r2b) = await Result(await AdminPayments(db).Refund(paymentId, new RefundDto
         {
-            Amount = price - 100m, IdempotencyKey = "ref-2"
+            Amount = price - 100m, IdempotencyKey = "refund-rest-2"
         }));
         Assert.Equal(200, r2);
         var p2 = r2b!.Value.GetProperty("payment");
@@ -269,7 +273,7 @@ public class PaymentTests
         Assert.Equal(2, await db.PaymentRefunds.CountAsync(r => r.PaymentID == paymentId));
 
         // Nothing left to refund.
-        Assert.Equal(400, (await Result(await AdminPayments(db).Refund(paymentId, new RefundDto { Amount = 1m }))).Status);
+        Assert.Equal(400, (await Result(await AdminPayments(db).Refund(paymentId, new RefundDto { Amount = 1m, IdempotencyKey = "refund-after-full" }))).Status);
 
         // After full refund, the booking is effectively unpaid and may be cancelled by the patient.
         var (cancel, cb) = await Result(await Appointments(db, PatientUserId, "Patient")
@@ -282,7 +286,7 @@ public class PaymentTests
         var (_, holdId, holdBody) = await BookOnline(db, date5, 14 * 60);
         var holdPaymentId = holdBody.GetProperty("paymentId").GetInt32();
         Assert.True(holdPaymentId > 0);
-        Assert.Equal(400, (await Result(await AdminPayments(db).Refund(holdPaymentId, new RefundDto { Amount = 10m }))).Status);
+        Assert.Equal(400, (await Result(await AdminPayments(db).Refund(holdPaymentId, new RefundDto { Amount = 10m, IdempotencyKey = "refund-hold-pay" }))).Status);
 
         // Admin ledger lists payments with refund amounts.
         var (ledger, ledgerBody) = await Result(await AdminPayments(db).List(null, null));

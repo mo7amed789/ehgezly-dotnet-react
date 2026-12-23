@@ -21,7 +21,7 @@ namespace EhGezly.Tests;
 /// <summary>Stage 1 production hardening tests on disposable SQLite databases only.</summary>
 public sealed class ProductionStage1Tests
 {
-    private const string StrongProdJwt = "prod-only-signing-key-7Hq2!mZ9#xLp4@vRw8$nKc3^tYs6&bFd1";
+    private const string StrongProdJwt = "prod-signing-7Hq2!mZ9#xLp4@vRw8$nKc3^tYs6&bFd1!gJ5%hN7*qW3(eR9)zX2_cV6";
 
     private static string ApiContentRoot() =>
         Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../EhGezly.Api"));
@@ -81,7 +81,7 @@ public sealed class ProductionStage1Tests
             await ExpectFailure(new() { ["Jwt:Key"] = "short" }, "Jwt:Key");
             await ExpectFailure(new()
             {
-                ["Jwt:Key"] = "DEV-ONLY-CHANGE-ME-ehgezly-local-development-signing-key-0123456789"
+                ["Jwt:Key"] = "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234"
             }, "Jwt:Key");
             await ExpectFailure(new() { ["Jwt:Key"] = "REPLACE_WITH_SECRET_MANAGER_VALUE_AT_LEAST_32_CHARACTERS" }, "Jwt:Key");
             await ExpectFailure(new() { ["Jwt:Key"] = new string('a', 48) }, "Jwt:Key");
@@ -157,7 +157,7 @@ public sealed class ProductionStage1Tests
         try
         {
             await using var db = new AppDbContext(options);
-            await DatabaseMigrator.InitializeAsync(db, migrateOnStartup: true, seedDemoData: false); // all seven migrations + reference rows, no demo accounts
+            await DatabaseMigrator.InitializeAsync(db, migrateOnStartup: true, seedDemoData: false); // all migrations + reference rows, no demo accounts
             Assert.Empty(await db.Users.ToListAsync());
             Assert.Equal(0, await db.Appointments.CountAsync());
 
@@ -194,11 +194,11 @@ public sealed class ProductionStage1Tests
             // Login through the controller with the bootstrapped admin works on the empty database.
             await using (var context = new AppDbContext(options))
             {
-                var auth = new EhGezly.Api.Controllers.AuthController(context,
+                var auth = TestKit.WithHttp(new EhGezly.Api.Controllers.AuthController(context,
                     new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
                     {
                         ["Jwt:Key"] = StrongProdJwt
-                    }).Build());
+                    }).Build()));
                 var result = await auth.Login(new EhGezly.Api.Dtos.LoginDto { Email = "admin@example.test", Password = strongPassword });
                 var (status, body) = await TestKit.Result(result);
                 Assert.Equal(200, status);
@@ -317,7 +317,7 @@ public sealed class ProductionStage1Tests
         }
 
         var allLogs = string.Join("\n", capture.Lines);
-        foreach (var secret in new[] { wrongPassword, Seed.DemoPassword, admin, doctor, reception, patient,
+        foreach (var secret in new[] { wrongPassword, TestKit.DemoPassword, admin, doctor, reception, patient,
                      code, displayToken, noteMarker })
             Assert.DoesNotContain(secret, allLogs, StringComparison.Ordinal);
     }

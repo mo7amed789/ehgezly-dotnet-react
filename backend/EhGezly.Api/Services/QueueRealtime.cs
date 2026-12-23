@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Threading.Channels;
 using EhGezly.Api.Data;
 using EhGezly.Api.Hubs;
@@ -47,13 +48,43 @@ public sealed class QueueUpdatePublisher : IQueueUpdatePublisher
 
     public ChannelReader<int> Reader => _channel.Reader;
 
+    private readonly ConcurrentDictionary<int, byte> _pending = new();
+
     public void Publish(int sessionId)
     {
         if (sessionId <= 0) return;
-        // DropOldest keeps the producer non-blocking; clients that miss a version detect the
-        // gap and fetch a REST snapshot. Never throws to callers.
-        _channel.Writer.TryWrite(sessionId);
+        // B-49 coalescing: one pending broadcast per session, however many
+        // transitions committed while the dispatcher was busy.
+        if (!_pending.TryAdd(sessionId, 0)) return;
+        if (!_channel.Writer.TryWrite(sessionId)) _pending.TryRemove(sessionId, out _);
     }
+
+    public void Completed(int sessionId) => _pending.TryRemove(sessionId, out _);
+}
+
+/// <summary>B-08: registry of staff/patient hub subscriptions so membership can be
+/// revalidated (and pruned) before every broadcast, like display connections.</summary>
+public sealed class QueueConnectionRegistry
+{
+    public sealed record Subscription(string ConnectionId, int UserId, string Kind, int SessionId, int? AppointmentId);
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, Subscription>> _byConnection = new();
+
+    public void Add(Subscription sub) =>
+        _byConnection.GetOrAdd(sub.ConnectionId, _ => new())[sub.Kind + ":" + (sub.AppointmentId ?? sub.SessionId)] = sub;
+
+    public void RemoveConnection(string connectionId) => _byConnection.TryRemove(connectionId, out _);
+
+    public void Remove(string connectionId, string kind, int id)
+    {
+        if (_byConnection.TryGetValue(connectionId, out var subs))
+            subs.TryRemove(kind + ":" + id, out _);
+    }
+
+    public IReadOnlyList<Subscription> ForSession(int sessionId) => _byConnection.Values
+        .SelectMany(x => x.Values).Where(x => x.SessionId == sessionId).ToArray();
+
+    public int CountForConnection(string connectionId) =>
+        _byConnection.TryGetValue(connectionId, out var subs) ? subs.Count : 0;
 }
 
 /// <summary>
@@ -65,6 +96,7 @@ public sealed class QueueRealtimeDispatcher(
     IServiceScopeFactory scopeFactory,
     IHubContext<QueueHub> hub,
     QueueUpdatePublisher publisher,
+    QueueConnectionRegistry registry,
     TimeProvider clock,
     ILogger<QueueRealtimeDispatcher> logger) : BackgroundService
 {
@@ -75,7 +107,16 @@ public sealed class QueueRealtimeDispatcher(
         try
         {
             await foreach (var sessionId in publisher.Reader.ReadAllAsync(stoppingToken))
-                await BroadcastAsync(sessionId, stoppingToken);
+            {
+                // Drain + coalesce everything already queued (B-49).
+                var batch = new HashSet<int> { sessionId };
+                while (publisher.Reader.TryRead(out var extra)) batch.Add(extra);
+                foreach (var id in batch)
+                {
+                    publisher.Completed(id);
+                    await BroadcastAsync(id, stoppingToken);
+                }
+            }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -94,11 +135,22 @@ public sealed class QueueRealtimeDispatcher(
                 displayOptions.UpcomingCount, stoppingToken, clock);
             if (update is null) return;
 
+            // B-08: revalidate staff/patient membership before broadcasting.
+            await PruneSubscriptionsAsync(db, sessionId, stoppingToken);
             await SendSafeAsync(hub.Clients.Group(QueueGroups.Staff(sessionId)),
                 QueueRealtimeEvents.StaffUpdated, update.Staff, sessionId, stoppingToken);
-            foreach (var patient in update.Patients)
-                await SendSafeAsync(hub.Clients.Group(QueueGroups.Patient(patient.AppointmentId)),
-                    QueueRealtimeEvents.PatientUpdated, patient.Payload, sessionId, stoppingToken);
+            // B-49: bounded-parallel patient sends; one slow group cannot stall all.
+            using var gate = new SemaphoreSlim(8);
+            await Task.WhenAll(update.Patients.Select(async patient =>
+            {
+                await gate.WaitAsync(stoppingToken);
+                try
+                {
+                    await SendSafeAsync(hub.Clients.Group(QueueGroups.Patient(patient.AppointmentId)),
+                        QueueRealtimeEvents.PatientUpdated, patient.Payload, sessionId, stoppingToken);
+                }
+                finally { gate.Release(); }
+            }));
 
             // Round 6E display group: prune expired/revoked connections first, then broadcast the
             // separate display DTO. If pruning could not remove a stale connection from the
@@ -133,6 +185,59 @@ public sealed class QueueRealtimeDispatcher(
             // Sanitized: no payload, token or patient data in logs.
             logger.LogWarning("Queue realtime broadcast failed for session {SessionId} ({ErrorType}).",
                 sessionId, ex.GetType().Name);
+        }
+    }
+
+    private async Task PruneSubscriptionsAsync(AppDbContext db, int sessionId, CancellationToken ct)
+    {
+        var subs = registry.ForSession(sessionId);
+        if (subs.Count == 0) return;
+        var session = await db.DoctorSessions.AsNoTracking()
+            .Include(x => x.DoctorClinic).ThenInclude(x => x.Doctor)
+            .SingleOrDefaultAsync(x => x.SessionID == sessionId, ct);
+        if (session is null) return;
+        var userIds = subs.Select(x => x.UserId).Distinct().ToList();
+        var users = await db.Users.AsNoTracking().Where(u => userIds.Contains(u.UserID))
+            .Select(u => new { u.UserID, u.IsActive,
+                Roles = u.UserRoles.Select(ur => ur.Role.RoleName).ToList() })
+            .ToDictionaryAsync(u => u.UserID, ct);
+        var receptionistClinics = await db.ClinicReceptionists.AsNoTracking()
+            .Where(cr => userIds.Contains(cr.Receptionist.UserID) && cr.IsActive &&
+                         cr.Receptionist.IsActive && cr.Clinic.IsActive)
+            .Select(cr => new { cr.Receptionist.UserID, cr.ClinicID }).ToListAsync(ct);
+        var patientOwners = await db.Appointments.AsNoTracking()
+            .Where(a => a.SessionID == sessionId)
+            .Select(a => new { a.AppointmentID, a.Patient.OwnerUserID })
+            .ToDictionaryAsync(a => a.AppointmentID, a => a.OwnerUserID, ct);
+
+        foreach (var sub in subs)
+        {
+            var valid = false;
+            if (users.TryGetValue(sub.UserId, out var user) && user.IsActive)
+            {
+                valid = sub.Kind switch
+                {
+                    "staff" => user.Roles.Contains("PlatformAdmin") ||
+                        (user.Roles.Contains("Doctor") &&
+                         session.DoctorClinic.Doctor.UserID == sub.UserId &&
+                         session.DoctorClinic.Doctor.IsActive && session.DoctorClinic.IsActive) ||
+                        (user.Roles.Contains("Receptionist") &&
+                         receptionistClinics.Any(cr => cr.UserID == sub.UserId && cr.ClinicID == session.ClinicID)),
+                    "patient" => sub.AppointmentId is { } aid &&
+                        patientOwners.TryGetValue(aid, out var owner) && owner == sub.UserId,
+                    _ => false
+                };
+            }
+            if (valid) continue;
+            registry.Remove(sub.ConnectionId, sub.Kind, sub.AppointmentId ?? sub.SessionId);
+            var group = sub.Kind == "staff"
+                ? QueueGroups.Staff(sessionId) : QueueGroups.Patient(sub.AppointmentId ?? 0);
+            try { await hub.Groups.RemoveFromGroupAsync(sub.ConnectionId, group, ct); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning("Queue subscription prune failed for session {SessionId} ({ErrorType}).",
+                    sessionId, ex.GetType().Name);
+            }
         }
     }
 
@@ -223,7 +328,7 @@ public static class QueueRealtimePayloads
             nextTicketNumber = queue.NextTicketNumber,
             currentTicketNumber = current?.TicketNumber,
             waitingCount = waiting.Count,
-            generatedAtUtc = DateTime.UtcNow,
+            generatedAtUtc = (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime,
             entries = ordered.Select(x => new
             {
                 id = x.Id, ticketNumber = x.TicketNumber, status = x.Status,
@@ -231,8 +336,13 @@ public static class QueueRealtimePayloads
             }).ToArray()
         };
 
+        // B-49: waiting order + current computed once, not per patient.
+        var waitingIndex = waiting.Select((entry, index) => (entry.Id, index))
+            .ToDictionary(x => x.Id, x => x.index);
         var patients = ordered
-            .Select(entry => new PatientRealtimeUpdate(entry.AppointmentId, PatientPayload(entry, queue, entries)))
+            .Select(entry => new PatientRealtimeUpdate(entry.AppointmentId,
+                PatientPayload(entry, queue, current,
+                    waitingIndex.TryGetValue(entry.Id, out var idx) ? idx : 0)))
             .ToList();
 
         var display = BuildDisplayPayload(queue, entries, current, waiting, displayUpcomingCount, clock);
@@ -339,11 +449,13 @@ public static class QueueRealtimePayloads
     {
         var current = entries.FirstOrDefault(x => x.Status == ClinicQueueStates.InConsultation)
             ?? entries.FirstOrDefault(x => x.Status == ClinicQueueStates.Called);
-        var waiting = entries.Where(x => x.Status == ClinicQueueStates.Waiting)
-            .OrderBy(x => x.Appointment.AppointmentTime).ThenBy(x => x.JoinedAtUtc)
-            .ThenBy(x => x.TicketNumber).ToList();
+        var waiting = OrderWaiting(entries);
         var ownIndex = waiting.FindIndex(x => x.Id == entry.Id);
-        var ahead = ownIndex < 0 ? 0 : ownIndex;
+        return PatientPayload(entry, queue, current, ownIndex < 0 ? 0 : ownIndex);
+    }
+
+    private static object PatientPayload(QueueEntry entry, SessionQueue queue, QueueEntry? current, int ahead)
+    {
         var updatedAtUtc = new[]
         {
             entry.JoinedAtUtc, entry.CalledAtUtc, entry.ConsultationStartedAtUtc,

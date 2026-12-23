@@ -19,13 +19,13 @@ public sealed partial class Round5A1PaymentReliabilityTests
         await using var db = file.NewContext();
         await ConfigureDeposit(db);
         var date = CairoTime.Today.AddDays(4);
+        // Book+settle interleaved: Round 8 caps concurrent online holds at 3 (B-30).
         var ids = new List<int>();
         for (var i = 0; i < 8; i++)
-            ids.Add(i is 0 or 5 ? await BookCash(db, date, 540 + i * 30) : await BookPending(db, date, 540 + i * 30));
-        await Appointments(db, ReceptionUserId, "Receptionist").PayCash(ids[0]);
-        for (var i = 1; i < 8; i++)
         {
-            if (i == 5) continue;
+            ids.Add(i is 0 or 5 ? await BookCash(db, date, 540 + i * 30) : await BookPending(db, date, 540 + i * 30));
+            if (i == 0) await Appointments(db, ReceptionUserId, "Receptionist").PayCash(ids[0]);
+            if (i is 0 or 5) continue;
             var service = new PaymentService(db, Gateway(), TimeProvider.System);
             var attempt = await service.CreateCheckoutAsync(ids[i], PatientUserId, $"matrix-{i}");
             if (i == 7)
@@ -155,12 +155,15 @@ public sealed partial class Round5A1PaymentReliabilityTests
         var second = await payments.CreateCheckoutAsync(id, PatientUserId, "distinct-second");
         await reconciliation.ApplyAsync(Success(first, "late-success"), new AuditService(db, null));
         var extra = await reconciliation.ApplyAsync(Success(second), new AuditService(db, null));
-        Assert.Equal("RequiresReconciliation", extra.ProcessingStatus);
+        // Round 8 (B-44): the late success on the FAILED first attempt went to
+        // reconciliation without settling, so the legitimate second checkout settles.
+        Assert.Equal("Processed", extra.ProcessingStatus);
         Assert.Equal(1, await db.Payments.CountAsync(x => x.PaidAt != null));
         Assert.Equal(2, await db.PaymentAttempts.CountAsync(x => x.ProviderTransactionReference != null));
         Assert.Equal(1, await db.AuditLogs.CountAsync(x => x.Action == AuditActions.PaymentOnlineSucceeded));
         Assert.Equal(2, await db.Notifications.CountAsync());
         var reused = await reconciliation.ApplyAsync(Success(second, "reused") with { TransactionReference = Success(first, "late-success").TransactionReference }, new AuditService(db, null));
-        Assert.Equal("Rejected", reused.ProcessingStatus);
+        // Captured event reusing another attempt's transaction reference: reconciliation (B-15).
+        Assert.Equal("RequiresReconciliation", reused.ProcessingStatus);
     }
 }

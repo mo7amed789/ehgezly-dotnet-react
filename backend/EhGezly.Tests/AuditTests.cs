@@ -93,7 +93,9 @@ public class AuditTests
         Assert.True((await db.Users.FindAsync(PatientUserId))!.IsActive);
         var before = await db.Appointments.CountAsync();
         var dto = await Booking(db);
-        Assert.Equal(409, (await Result(await Appointments(db, PatientUserId, "Patient").Book(dto))).Status);
+        // Round 8: audit failure fails loudly (no ghost booking, no swallowed 409).
+        await Assert.ThrowsAsync<DbUpdateException>(() =>
+            Appointments(db, PatientUserId, "Patient").Book(dto));
         db.ChangeTracker.Clear();
         Assert.Equal(before, await db.Appointments.CountAsync());
         Assert.Empty(await db.AuditLogs.ToListAsync());
@@ -146,7 +148,9 @@ public class AuditTests
         using var t = new TestDb();
         var db = t.Db;
         var id = await Book(db);
-        (await db.Appointments.FindAsync(id))!.HoldExpiresAt = DateTime.UtcNow.AddMinutes(-1);
+        var held = (await db.Appointments.FindAsync(id))!;
+        held.CreatedAt = DateTime.UtcNow.AddMinutes(-30);
+        held.HoldExpiresAt = DateTime.UtcNow.AddMinutes(-1);
         await db.SaveChangesAsync();
         Assert.Equal(1, await SchedulingService.ExpireHoldsAsync(db));
         Assert.Equal(0, await SchedulingService.ExpireHoldsAsync(db));
@@ -224,7 +228,7 @@ public class AuditTests
             actor: AdminUserId, action: AuditActions.UserDeactivated, type: "User", id: "2", outcome: "Success")).Body!.Value;
         Assert.Equal(105, filtered.GetProperty("total").GetInt32());
         Assert.Equal(105, filtered.GetProperty("items")[0].GetProperty("id").GetInt64());
-        Assert.Equal(5, (await List(page: 2, size: 100, outcome: "Success")).Body!.Value.GetProperty("items").GetArrayLength());
+        Assert.Equal(5, (await List(page: 2, size: 100, action: AuditActions.UserDeactivated)).Body!.Value.GetProperty("items").GetArrayLength()); // audit reads self-audit (B-47), so filter by action for a stable page
         Assert.Empty((await List(page: int.MaxValue)).Body!.Value.GetProperty("items").EnumerateArray());
         Assert.Equal(400, (await List(page: 0)).Status);
         Assert.Equal(400, (await List(size: 101)).Status);

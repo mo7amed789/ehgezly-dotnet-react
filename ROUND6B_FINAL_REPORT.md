@@ -1,5 +1,9 @@
 # Round 6B Final Report — SignalR Queue Synchronization
 
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
+
 **Outcome:** Round 6A Gate 1 passed and Round 6B is implemented and verified. The database remains the queue source of truth; authenticated SignalR broadcasts privacy-safe, versioned updates after commit. Round 6C/6D (wait-time estimates, full queue dashboards, waiting-room display) were **not** started.
 
 ## Acceptance result matrix

@@ -19,7 +19,7 @@ const checks = [];
 async function call(method, route, body, token, expected = 200) {
   const response = await fetch(`${base}${route}`, {
     method,
-    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    headers: { 'content-type': 'application/json', 'x-auth-mode': 'bearer', 'x-ehgezly-client': 'web', ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await response.text();
@@ -29,7 +29,7 @@ async function call(method, route, body, token, expected = 200) {
   try { return JSON.parse(text); } catch { return text; }
 }
 function rawCall(method, route, token) {
-  return fetch(`${base}${route}`, { method, headers: token ? { authorization: `Bearer ${token}` } : {} });
+  return fetch(`${base}${route}`, { method, headers: { 'x-auth-mode': 'bearer', 'x-ehgezly-client': 'web', ...(token ? { authorization: `Bearer ${token}` } : {}) } });
 }
 function cairoToday() {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());

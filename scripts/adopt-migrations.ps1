@@ -28,23 +28,76 @@ param(
     [string]$BackupDir = '',
     [switch]$DryRun,
     [switch]$SkipBackup,
-    [switch]$SkipApiCheck
+    [switch]$SkipApiCheck,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $apiDir = Join-Path $repoRoot 'backend\EhGezly.Api'
-$settingsPath = Join-Path $apiDir 'appsettings.json'
-$settings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-
-function Get-DefaultDbPath {
-    $conn = $settings.ConnectionStrings.Default
-    if ($conn -match '(?i)(?:Data\s+Source|DataSource)\s*=\s*([^;]+)') {
-        $raw = $Matches[1].Trim().Trim('"')
-        if ([System.IO.Path]::IsPathRooted($raw)) { return [System.IO.Path]::GetFullPath($raw) }
-        return [System.IO.Path]::GetFullPath((Join-Path $apiDir $raw))
+# --- Shared DB path resolution (duplicated per script; keep in sync) ---
+# Resolution order: explicit -Db/-Source override > env ConnectionStrings__Default >
+# appsettings.Production.json > appsettings.json (same precedence the API effectively uses
+# in production). The resolved absolute path is always printed before any work happens.
+function ConvertFrom-SqliteConnectionString([string]$conn, [string]$apiDir) {
+    if ([string]::IsNullOrWhiteSpace($conn)) { return $null }
+    # Split on ';' respecting single/double quotes so paths containing ';' survive.
+    $parts = @(); $cur = ''; $quote = $null
+    foreach ($ch in $conn.ToCharArray()) {
+        if ($quote) { $cur += $ch; if ($ch -eq $quote) { $quote = $null } }
+        elseif ($ch -eq '"' -or $ch -eq "'") { $quote = $ch; $cur += $ch }
+        elseif ($ch -eq ';') { $parts += $cur; $cur = '' }
+        else { $cur += $ch }
     }
-    throw 'ConnectionStrings:Default is not a SQLite file connection string'
+    if ($cur -ne '') { $parts += $cur }
+    foreach ($part in $parts) {
+        if ($part -match '^\s*(Data\s+Source|DataSource|Filename)\s*=\s*(.+?)\s*$') {
+            $raw = $Matches[2].Trim().Trim('"').Trim("'")
+            if ($raw -eq ':memory:' -or $raw -match '^(?i)file:') {
+                throw "Connection string uses an in-memory/URI data source ('$raw'); pass -Db with a real file path."
+            }
+            if ([System.IO.Path]::IsPathRooted($raw)) { return [System.IO.Path]::GetFullPath($raw) }
+            return [System.IO.Path]::GetFullPath((Join-Path $apiDir $raw))
+        }
+    }
+    throw "Connection string does not contain a SQLite Data Source: $conn"
+}
+function Get-EhGezlyConfiguredDbPath([string]$apiDir) {
+    if ($env:ConnectionStrings__Default) {
+        return ConvertFrom-SqliteConnectionString $env:ConnectionStrings__Default $apiDir
+    }
+    foreach ($name in @('appsettings.Production.json', 'appsettings.json')) {
+        $path = Join-Path $apiDir $name
+        if (Test-Path -LiteralPath $path) {
+            $json = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($json.ConnectionStrings -and $json.ConnectionStrings.Default) {
+                return ConvertFrom-SqliteConnectionString ([string]$json.ConnectionStrings.Default) $apiDir
+            }
+        }
+    }
+    throw 'ConnectionStrings:Default not found in environment, appsettings.Production.json, or appsettings.json'
+}
+function Get-CanonicalPath([string]$p) {
+    $full = [System.IO.Path]::GetFullPath($p)
+    if (Test-Path -LiteralPath $full) {
+        try { return (Resolve-Path -LiteralPath $full).Path } catch { return $full }
+    }
+    return $full
+}
+function Test-EhGezlyApiRunning {
+    if (Get-Process -Name 'EhGezly.Api' -ErrorAction SilentlyContinue) { return $true }
+    try {
+        $procs = Get-CimInstance Win32_Process -Filter "Name='dotnet.exe'" -ErrorAction Stop
+        foreach ($proc in $procs) {
+            if ($proc.CommandLine -and $proc.CommandLine -match 'EhGezly\.Api') { return $true }
+        }
+    } catch { }
+    return $false
+}
+
+function Get-DefaultDbPath { return Get-EhGezlyConfiguredDbPath $apiDir }
+if (($SkipBackup -or $SkipApiCheck) -and -not $Force) {
+    throw '-SkipBackup/-SkipApiCheck bypass safety checks and require explicit -Force confirmation.'
 }
 
 function Resolve-UserPath([string]$p) {
@@ -60,7 +113,10 @@ if ($BackupDir -eq '') { $BackupDir = Join-Path $repoRoot 'backups' } else { $Ba
 if (-not (Test-Path -LiteralPath $dbPath)) { throw "SQLite database not found: $dbPath" }
 if (-not (Test-Path -LiteralPath $Expected)) { throw "Expected schema contract not found: $Expected" }
 
+$dbPath = Get-CanonicalPath $dbPath
+$liveDb = Get-CanonicalPath $liveDb
 $isLive = ([string]::Equals($dbPath, $liveDb, [System.StringComparison]::OrdinalIgnoreCase))
+Write-Output "resolved database: $dbPath (live: $liveDb, isLive: $isLive)"
 $node = (Get-Command node -ErrorAction Stop).Source
 $tool = Join-Path $PSScriptRoot 'db-tool.mjs'
 
@@ -100,7 +156,7 @@ if (-not $SkipBackup) {
 }
 
 # ---- 2) Safety: never adopt the live database while the API is running ----
-if ($isLive -and -not $SkipApiCheck -and (Get-Process -Name 'EhGezly.Api' -ErrorAction SilentlyContinue)) {
+if ($isLive -and -not $SkipApiCheck -and (Test-EhGezlyApiRunning)) {
     throw ("Verified backup is ready at {0}. Stop EhGezly.Api first, then re-run: powershell -ExecutionPolicy Bypass -File scripts\adopt-migrations.ps1 -SkipBackup" -f $backupPath)
 }
 

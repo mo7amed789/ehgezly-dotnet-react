@@ -1,5 +1,9 @@
 # Round 6A — Persistent Clinic Queue Engine
 
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
+
 ## Scope and status
 
 Round 6A adds a persistent queue engine backed by the existing SQLite database. Appointment status remains the source of truth for the booking/consultation lifecycle; queue entries are the source of truth for ticket assignment and queue operations. The existing simulated EGP payment model is unchanged. This stage does not add SignalR, wait-time estimates, staff queue dashboards, or a waiting-room display. Clients must refresh/read the API; no real-time synchronization is claimed.

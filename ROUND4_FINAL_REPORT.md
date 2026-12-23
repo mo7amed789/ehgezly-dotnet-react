@@ -1,4 +1,8 @@
-﻿# EhGezly Round 4.1 — Final Verification Report
+# EhGezly Round 4.1 — Final Verification Report
+
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
 
 **Date:** 19 December 2026  
 **Application:** EhGezly (احجزلي) V2.1  

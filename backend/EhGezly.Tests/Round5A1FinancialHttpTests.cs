@@ -95,7 +95,9 @@ public sealed partial class Round5A1PaymentReliabilityTests
                 await ConfigureDeposit(db);
                 var id = await BookPending(db, CairoTime.Today.AddDays(4), 600);
                 var attempt = await new PaymentService(db, Gateway(), TimeProvider.System).CreateCheckoutAsync(id, PatientUserId, "restart-evidence");
-                await db.Appointments.Where(x => x.AppointmentID == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.HoldExpiresAt, DateTime.UtcNow.AddMinutes(-1)));
+                await db.Appointments.Where(x => x.AppointmentID == id).ExecuteUpdateAsync(s => s
+                    .SetProperty(x => x.CreatedAt, DateTime.UtcNow.AddMinutes(-30))
+                    .SetProperty(x => x.HoldExpiresAt, DateTime.UtcNow.AddMinutes(-1)));
                 var row = await new PaymentReconciliationService(db, TimeProvider.System).ApplyAsync(Success(attempt), new AuditService(db, null));
                 Assert.Equal("RequiresReconciliation", row.ProcessingStatus);
                 eventId = row.Id;
@@ -116,7 +118,7 @@ public sealed partial class Round5A1PaymentReliabilityTests
     {
         using var file = new FileTestDb();
         await using var db = file.NewContext();
-        var expected = new[] { "20261219110358_Round3Baseline", "20261219112536_Round3AuditLogs", "20261219143408_Round4Notifications", "20261219205607_Round5APaymentArchitecture", "20261221200522_Round6AClinicQueues", "20261222111050_Round6EDisplayAuth", "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement" };
+        var expected = new[] { "20261219110358_Round3Baseline", "20261219112536_Round3AuditLogs", "20261219143408_Round4Notifications", "20261219205607_Round5APaymentArchitecture", "20261221200522_Round6AClinicQueues", "20261222111050_Round6EDisplayAuth", "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement", "20261223092546_Round8FixAllHardening" };
         Assert.Equal(expected, await db.Database.GetAppliedMigrationsAsync());
         var id = await BookCash(db, CairoTime.Today.AddDays(4), 600);
         await Appointments(db, ReceptionUserId, "Receptionist").PayCash(id);
@@ -130,6 +132,8 @@ public sealed partial class Round5A1PaymentReliabilityTests
         db.ChangeTracker.Clear();
         await db.Database.MigrateAsync();
         await db.Database.MigrateAsync();
+        // App startup re-installs custom triggers EF table rebuilds drop (Round 8).
+        await DatabaseMigrator.EnsureTriggersAsync(db);
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
         Assert.Equal(expected, await db.Database.GetAppliedMigrationsAsync());
         Assert.Equal(paymentId, (await db.Payments.SingleAsync()).PaymentID);
@@ -138,8 +142,8 @@ public sealed partial class Round5A1PaymentReliabilityTests
         Assert.Equal(20m, (await db.Payments.SingleAsync()).RefundedAmount);
         Assert.Equal(audit, await db.AuditLogs.Select(x => x.Id).ToListAsync());
         Assert.Equal(notifications, await db.Notifications.Select(x => x.NotificationID).ToListAsync());
-        var triggers = await db.Database.SqlQueryRaw<string>("SELECT name AS Value FROM sqlite_master WHERE type='trigger' AND name LIKE 'trg_Appointments_NoOverlap_%'").ToListAsync();
-        Assert.Equal(2, triggers.Count);
+        var triggers = await db.Database.SqlQueryRaw<string>("SELECT name AS Value FROM sqlite_master WHERE type='trigger' AND name LIKE 'trg_Appointments_%NoOverlap_%'").ToListAsync();
+        Assert.Equal(4, triggers.Count); // doctor + patient overlap, insert + update
     }
 
     [Fact]

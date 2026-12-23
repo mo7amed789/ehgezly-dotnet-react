@@ -2,6 +2,10 @@ namespace EhGezly.Api.Models;
 
 // Entities mirror Eh Gezly Database Design Specification V2.1 (22 tables).
 // Lookup tables keep the fixed IDs from the V2.1 seed (filtered indexes depend on them).
+// DateTime columns are UTC instants (legacy names without the Utc suffix are kept to avoid
+// column-rename migration churn; AppDbContext normalizes Kind on save). Decimal money columns
+// are never ordered/compared in SQL (SQLite stores them as TEXT); minor-unit longs are used
+// for settlement math.
 
 public class Gender
 {
@@ -66,6 +70,15 @@ public class User
     public Gender? Gender { get; set; }
     public bool IsActive { get; set; } = true;
     public bool EmailConfirmed { get; set; }
+    public DateTime? EmailVerificationIssuedAtUtc { get; set; }
+    // Auth hardening (fix round): security stamp embedded in JWTs (sst claim) so password/role/
+    // deactivation changes revoke outstanding tokens; lockout counters; normalized unique keys.
+    public string SecurityStamp { get; set; } = Guid.NewGuid().ToString("N");
+    public bool MustChangePassword { get; set; }
+    public int FailedLoginCount { get; set; }
+    public DateTime? LockoutEndUtc { get; set; }
+    public string NormalizedEmail { get; set; } = "";
+    public string NormalizedPhone { get; set; } = "";
     public bool PhoneConfirmed { get; set; }
     public DateTime? PasswordResetIssuedAtUtc { get; set; }
     public DateTime? LastLoginAt { get; set; }
@@ -208,6 +221,9 @@ public class DoctorSession
     public TimeOnly EndTime { get; set; }
     public int? MaxPatients { get; set; }
     public bool IsActive { get; set; } = true;
+    /// <summary>False when the generating schedule/exception no longer offers this session
+    /// (kept for existing bookings/history, closed to new bookings).</summary>
+    public bool IsBookable { get; set; } = true;
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime? UpdatedAt { get; set; }
     public SessionQueue? Queue { get; set; }
@@ -267,6 +283,7 @@ public sealed class QueueEntry
     public int SessionQueueId { get; set; }
     public SessionQueue SessionQueue { get; set; } = null!;
     public int DoctorId { get; set; }
+    public Doctor Doctor { get; set; } = null!;
     public int AppointmentId { get; set; }
     public Appointment Appointment { get; set; } = null!;
     public int TicketNumber { get; set; }
@@ -401,9 +418,11 @@ public sealed class ClinicalNote
     public int? CareCaseId { get; set; }
     public CareCase? CareCase { get; set; }
     public int PatientId { get; set; }
+    public Patient Patient { get; set; } = null!;
     public int ClinicId { get; set; }
     public Clinic Clinic { get; set; } = null!;
     public int DoctorId { get; set; }
+    public Doctor Doctor { get; set; } = null!;
     public int AuthorUserId { get; set; }
     public string Body { get; set; } = "";
     public string Status { get; set; } = ClinicalNoteStates.Draft;
@@ -454,6 +473,7 @@ public sealed class CareFollowUp
     public int ClinicId { get; set; }
     public Clinic Clinic { get; set; } = null!;
     public int DoctorId { get; set; }
+    public Doctor Doctor { get; set; } = null!;
     public int SourceAppointmentId { get; set; }
     public Appointment SourceAppointment { get; set; } = null!;
     public int? BookedAppointmentId { get; set; }
@@ -463,6 +483,8 @@ public sealed class CareFollowUp
     public DateTime? LastMissedAtUtc { get; set; }
     public string? LastMissedKind { get; set; }
     public DateTime DueAtUtc { get; set; }
+    public DateTime? RecommendedDueAtUtc { get; set; }
+    public long Version { get; set; } = 1;
     public string Plan { get; set; } = "";
     public string Status { get; set; } = FollowUpStates.NeedsScheduling;
     public int CreatedByUserId { get; set; }
@@ -507,6 +529,8 @@ public class Appointment
     public int? RescheduledFromAppointmentID { get; set; }
     public Appointment? RescheduledFromAppointment { get; set; }
     public DateTime? HoldExpiresAt { get; set; }   // pending online-payment hold
+    public string? IdempotencyKey { get; set; }
+    public long Version { get; set; } = 1;
     public string? VisitReason { get; set; }
     public string? Notes { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
@@ -518,8 +542,8 @@ public class Appointment
 
 public class Payment
 {
-    public string Purpose { get; set; } = PaymentModels.FullPayment;
     public int PaymentID { get; set; }
+    public string Purpose { get; set; } = PaymentModels.FullPayment;
     public int AppointmentID { get; set; }
     public Appointment Appointment { get; set; } = null!;
     public int PaymentMethodID { get; set; }
@@ -528,6 +552,7 @@ public class Payment
     public PaymentStatus PaymentStatus { get; set; } = null!;
     public decimal Amount { get; set; }
     public decimal RefundedAmount { get; set; }
+    public long Version { get; set; } = 1;
     public DateTime? PaidAt { get; set; }
     public string? TransactionReference { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
@@ -586,6 +611,7 @@ public class NotificationOutbox
     public string EventType { get; set; } = "";
     public string Channel { get; set; } = "Email";
     public int? RecipientUserID { get; set; }
+    public User? RecipientUser { get; set; }
     public string TemplateKey { get; set; } = "";
     public string Language { get; set; } = "ar";
     public string PayloadJson { get; set; } = "{}";
@@ -606,6 +632,7 @@ public class NotificationOutbox
 public class NotificationPreference
 {
     public int UserID { get; set; }
+    public User User { get; set; } = null!;
     public string PreferredLanguage { get; set; } = "ar";
     public bool EmailRemindersEnabled { get; set; } = true;
     public bool EmailUpdatesEnabled { get; set; } = true;

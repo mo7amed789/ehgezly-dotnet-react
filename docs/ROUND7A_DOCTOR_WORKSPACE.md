@@ -1,5 +1,9 @@
 # Round 7A — Doctor Workspace, Clinical Notes & Follow-Up Management
 
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
+
 ## Scope and safety boundaries
 
 Round 7A adds a doctor-only daily workspace, an encounter-authorized patient chart timeline, care cases, draft/finalized clinical notes with append-only addenda, and follow-up recommendations. It does not add production readiness, prescribing, external notifications, automated diagnosis, AI advice, or clinical recommendations. No legal-signature claim is made: notes store the author user ID and UTC timestamps only.

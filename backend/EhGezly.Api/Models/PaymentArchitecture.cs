@@ -91,5 +91,8 @@ public sealed class PaymentRefundRequest
     public string? ProviderRefundReference { get; set; }
     public string? FailureCode { get; set; }
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+    /// <summary>Set immediately before the gateway refund call so recovery can distinguish
+    /// "reserved, never sent" from "sent, outcome unknown".</summary>
+    public DateTime? GatewayRequestSentAtUtc { get; set; }
     public DateTime? CompletedAtUtc { get; set; }
 }

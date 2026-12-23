@@ -159,9 +159,10 @@ public class AppointmentConcurrencyTests
         await InsertAsync(t, date, sid, 8 * 60 + 40, 30); // right before
         await InsertAsync(t, date, sid, 16 * 60, 30);     // elsewhere in the day
 
-        // Same time, different doctor: allowed.
+        // Same time, different doctor AND different patient: allowed (patient overlap
+        // trigger since Round 8 rejects the same patient double-booked across doctors).
         var sid3 = await SessionIdAsync(t, Doctor3, Clinic1, date);
-        await InsertAsync(t, date, sid3, 9 * 60 + 10, 30, doctorId: Doctor3);
+        await InsertAsync(t, date, sid3, 9 * 60 + 10, 30, doctorId: Doctor3, patientId: PatientSonId);
 
         // Non-blocking status (Cancelled) never conflicts.
         await InsertAsync(t, date, sid, 12 * 60, 30, Lookup.Cancelled);
@@ -216,21 +217,21 @@ public class AppointmentConcurrencyTests
 
     private static async Task<int> InsertAsync(
         FileTestDb t, DateOnly date, int sessionId, int startMinutes, int duration,
-        int statusId = Lookup.Confirmed, int doctorId = Doctor1, int clinicId = Clinic1)
+        int statusId = Lookup.Confirmed, int doctorId = Doctor1, int clinicId = Clinic1, int patientId = PatientSelfId)
     {
         await using var db = t.NewContext();
         var appointment = new Appointment
         {
             DoctorID = doctorId,
             ClinicID = clinicId,
-            PatientID = PatientSelfId,
+            PatientID = patientId,
             BookedByUserID = PatientUserId,
             BookingStatusID = statusId,
             AppointmentDate = date,
             AppointmentTime = new TimeOnly(startMinutes / 60, startMinutes % 60),
             DurationMinutes = duration,
             ConsultationPrice = 450m,
-            QueueNumber = 1,
+            QueueNumber = null, // unique (SessionID, QueueNumber) since Round 8
             SessionID = sessionId
         };
         db.Appointments.Add(appointment);

@@ -24,44 +24,45 @@ public class SchedulesController(AppDbContext db) : ControllerBase
             .Include(s => s.DoctorClinic).ThenInclude(dc => dc.Doctor).ThenInclude(d => d.User)
             .Include(s => s.DoctorClinic).ThenInclude(dc => dc.Clinic)
             .AsQueryable();
-        if (User.IsInRole("Doctor"))
+        if (!User.IsInRole("PlatformAdmin"))
         {
-            var myDoctorId = await db.Doctors.Where(d => d.UserID == Uid)
-                .Select(d => (int?)d.DoctorID).FirstOrDefaultAsync();
-            q = q.Where(s => s.DoctorID == myDoctorId);
-        }
-        else if (User.IsInRole("Receptionist"))
-        {
-            var clinicIds = await Mapping.ReceptionistClinicIds(db, Uid);
-            q = q.Where(s => clinicIds.Contains(s.ClinicID));
+            // B-28 union scope.
+            var myDoctorId = User.IsInRole("Doctor")
+                ? await db.Doctors.Where(d => d.UserID == Uid && d.IsActive)
+                    .Select(d => (int?)d.DoctorID).FirstOrDefaultAsync() : null;
+            var clinicIds = User.IsInRole("Receptionist")
+                ? await Mapping.ReceptionistClinicIds(db, Uid) : new List<int>();
+            q = q.Where(s => s.DoctorID == myDoctorId || clinicIds.Contains(s.ClinicID));
         }
         if (doctorId.HasValue) q = q.Where(s => s.DoctorID == doctorId.Value);
         if (clinicId.HasValue) q = q.Where(s => s.ClinicID == clinicId.Value);
 
-        var schedules = await q.OrderBy(s => s.DoctorID).ThenBy(s => s.DayOfWeek).ThenBy(s => s.StartTime)
-            .ToListAsync();
+        var (skip, take) = Pagination.From(HttpContext, defaultTake: 300);
+        Pagination.SetTotal(HttpContext, await q.CountAsync());
+        var schedules = await q.AsNoTracking().OrderBy(s => s.DoctorID).ThenBy(s => s.DayOfWeek).ThenBy(s => s.StartTime)
+            .Skip(skip).Take(take).ToListAsync();
 
         var exQuery = db.DoctorScheduleExceptions
             .Include(e => e.DoctorClinic).ThenInclude(dc => dc.Doctor).ThenInclude(d => d.User)
             .Include(e => e.DoctorClinic).ThenInclude(dc => dc.Clinic)
             .AsQueryable();
-        if (User.IsInRole("Doctor"))
+        if (!User.IsInRole("PlatformAdmin"))
         {
-            var myDoctorId = await db.Doctors.Where(d => d.UserID == Uid)
-                .Select(d => (int?)d.DoctorID).FirstOrDefaultAsync();
-            exQuery = exQuery.Where(e => e.DoctorID == myDoctorId);
-        }
-        else if (User.IsInRole("Receptionist"))
-        {
-            var clinicIds = await Mapping.ReceptionistClinicIds(db, Uid);
-            exQuery = exQuery.Where(e => clinicIds.Contains(e.ClinicID));
+            // B-28 union scope.
+            var myDoctorId = User.IsInRole("Doctor")
+                ? await db.Doctors.Where(d => d.UserID == Uid && d.IsActive)
+                    .Select(d => (int?)d.DoctorID).FirstOrDefaultAsync() : null;
+            var clinicIds = User.IsInRole("Receptionist")
+                ? await Mapping.ReceptionistClinicIds(db, Uid) : new List<int>();
+            exQuery = exQuery.Where(e => e.DoctorID == myDoctorId || clinicIds.Contains(e.ClinicID));
         }
         if (doctorId.HasValue) exQuery = exQuery.Where(e => e.DoctorID == doctorId.Value);
         if (clinicId.HasValue) exQuery = exQuery.Where(e => e.ClinicID == clinicId.Value);
-        var exceptions = await exQuery
-            .Where(e => e.ExceptionDate >= CairoTime.Today)
+        var exceptions = await exQuery.AsNoTracking()
+            .Where(e => e.ExceptionDate >= CairoTime.Today &&
+                        e.ExceptionDate <= CairoTime.Today.AddDays(90))
             .OrderBy(e => e.ExceptionDate).ThenBy(e => e.StartTime)
-            .ToListAsync();
+            .Take(300).ToListAsync();
 
         return Ok(new
         {
@@ -90,7 +91,8 @@ public class SchedulesController(AppDbContext db) : ControllerBase
                 startTime = e.StartTime is null ? null : HhMm(e.StartTime.Value),
                 endTime = e.EndTime is null ? null : HhMm(e.EndTime.Value),
                 isAvailable = e.IsAvailable,
-                reason = e.Reason
+                // Low-11: free-text reason only for admin / the doctor themself.
+                reason = User.IsInRole("PlatformAdmin") || User.IsInRole("Doctor") ? e.Reason : null
             })
         });
     }
@@ -106,7 +108,8 @@ public class AdminSchedulesController(AppDbContext db, AuditService? audit = nul
     private AuditService Audit => _audit ??= AuditService.ForHttp(db, HttpContext);
 
     private static bool TryTime(string? value, out TimeOnly time) =>
-        TimeOnly.TryParseExact(value, "HH:mm", out time) || TimeOnly.TryParse(value, out time);
+        TimeOnly.TryParseExact(value, "HH:mm", System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None, out time);
     private static string HhMm(TimeOnly t) => t.ToString("HH:mm");
 
     private async Task<object> ScheduleView(int id) => await db.DoctorSchedules
@@ -139,7 +142,8 @@ public class AdminSchedulesController(AppDbContext db, AuditService? audit = nul
             return BadRequest(new { error = "الحد الأقصى للمرضى يجب أن يكون أكبر من صفر" });
 
         var assignment = await db.DoctorClinics.FirstOrDefaultAsync(dc =>
-            dc.DoctorID == dto.DoctorID && dc.ClinicID == dto.ClinicID && dc.IsActive);
+            dc.DoctorID == dto.DoctorID && dc.ClinicID == dto.ClinicID && dc.IsActive &&
+            dc.Doctor.IsActive && dc.Doctor.User.IsActive && dc.Clinic.IsActive);
         if (assignment is null)
             return BadRequest(new { error = "الطبيب غير مرتبط بهذه العيادة" });
 
@@ -180,8 +184,8 @@ public class AdminSchedulesController(AppDbContext db, AuditService? audit = nul
                 ["isActive"] = schedule.IsActive,
             });
         await db.SaveChangesAsync();
+        var sync = await SchedulingService.SyncSessionsAsync(db); // B-48 same transaction
         await tx.CommitAsync();
-        var sync = await SchedulingService.SyncSessionsAsync(db);
         return Ok(new { schedule = await ScheduleView(schedule.ScheduleID), sync });
     }
 
@@ -190,6 +194,9 @@ public class AdminSchedulesController(AppDbContext db, AuditService? audit = nul
     {
         var schedule = await db.DoctorSchedules.FirstOrDefaultAsync(s => s.ScheduleID == id);
         if (schedule is null) return NotFound(new { error = "الجدول غير موجود" });
+        // B-48: doctor/clinic are immutable here; reject instead of silently ignoring.
+        if (dto.DoctorID != schedule.DoctorID || dto.ClinicID != schedule.ClinicID)
+            return BadRequest(new { error = "لا يمكن تغيير الطبيب أو العيادة من هذا المسار", code = "schedule_owner_immutable" });
         if (!TryTime(dto.StartTime, out var start) || !TryTime(dto.EndTime, out var end))
             return BadRequest(new { error = "صيغة الوقت غير صالحة (HH:mm)" });
         if (end <= start)
@@ -216,7 +223,7 @@ public class AdminSchedulesController(AppDbContext db, AuditService? audit = nul
         schedule.EndTime = end;
         schedule.SlotDurationMinutes = dto.SlotDurationMinutes;
         schedule.MaxPatients = dto.MaxPatients;
-        schedule.IsActive = dto.IsActive ?? true;
+        schedule.IsActive = dto.IsActive ?? schedule.IsActive; // B-48: null preserves
         schedule.UpdatedAt = DateTime.UtcNow;
         Audit.Record(AuditActions.ScheduleUpdated, "DoctorSchedule", schedule.ScheduleID.ToString(),
             AuditOutcomes.Success,
@@ -234,8 +241,10 @@ public class AdminSchedulesController(AppDbContext db, AuditService? audit = nul
                 ["maxPatients"] = schedule.MaxPatients,
                 ["isActive"] = schedule.IsActive,
             });
+        await using var tx = await db.Database.BeginTransactionAsync();
         await db.SaveChangesAsync();
         var sync = await SchedulingService.SyncSessionsAsync(db);
+        await tx.CommitAsync();
         return Ok(new { schedule = await ScheduleView(schedule.ScheduleID), sync });
     }
 
@@ -258,20 +267,24 @@ public class AdminSchedulesController(AppDbContext db, AuditService? audit = nul
                 ["previousStatus"] = "Active",
                 ["newStatus"] = "Inactive",
             });
+        await using var tx = await db.Database.BeginTransactionAsync();
         await db.SaveChangesAsync();
         var sync = await SchedulingService.SyncSessionsAsync(db);
+        await tx.CommitAsync();
         return Ok(new { ok = true, sync });
     }
 
     [HttpPost("schedule-exceptions")]
     public async Task<IActionResult> AddException(ScheduleExceptionDto dto)
     {
-        if (!DateOnly.TryParse(dto.Date, out var date))
+        if (!DateOnly.TryParseExact(dto.Date, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var date))
             return BadRequest(new { error = "التاريخ غير صالح (yyyy-MM-dd)" });
         if (date < CairoTime.Today)
             return BadRequest(new { error = "لا يمكن إضافة استثناء في تاريخ ماضٍ" });
         var assignment = await db.DoctorClinics.FirstOrDefaultAsync(dc =>
-            dc.DoctorID == dto.DoctorID && dc.ClinicID == dto.ClinicID && dc.IsActive);
+            dc.DoctorID == dto.DoctorID && dc.ClinicID == dto.ClinicID && dc.IsActive &&
+            dc.Doctor.IsActive && dc.Doctor.User.IsActive && dc.Clinic.IsActive);
         if (assignment is null)
             return BadRequest(new { error = "الطبيب غير مرتبط بهذه العيادة" });
 
@@ -292,6 +305,14 @@ public class AdminSchedulesController(AppDbContext db, AuditService? audit = nul
         {
             return BadRequest(new { error = "الوردية الإضافية تحتاج وقت بدء وانتهاء" });
         }
+
+        // B-31: overlapping exceptions for the same doctor/clinic/date are rejected.
+        var exceptionOverlap = await db.DoctorScheduleExceptions.AnyAsync(e =>
+            e.DoctorID == dto.DoctorID && e.ClinicID == dto.ClinicID && e.ExceptionDate == date &&
+            (e.StartTime == null || start == null ||
+             (e.StartTime < end && start < e.EndTime)));
+        if (exceptionOverlap)
+            return Conflict(new { error = "يوجد استثناء متداخل في نفس اليوم", code = "exception_overlap" });
 
         var exception = new DoctorScheduleException
         {
@@ -320,8 +341,8 @@ public class AdminSchedulesController(AppDbContext db, AuditService? audit = nul
                 ["isAvailable"] = exception.IsAvailable,
             });
         await db.SaveChangesAsync();
-        await tx.CommitAsync();
         var sync = await SchedulingService.SyncSessionsAsync(db);
+        await tx.CommitAsync();
         return Ok(new
         {
             exception = new
@@ -355,8 +376,10 @@ public class AdminSchedulesController(AppDbContext db, AuditService? audit = nul
                 ["date"] = exception.ExceptionDate,
                 ["isAvailable"] = exception.IsAvailable,
             });
+        await using var tx = await db.Database.BeginTransactionAsync();
         await db.SaveChangesAsync();
         var sync = await SchedulingService.SyncSessionsAsync(db);
+        await tx.CommitAsync();
         return Ok(new { ok = true, sync });
     }
 

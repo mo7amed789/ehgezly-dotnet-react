@@ -86,6 +86,15 @@ public static class AuditActions
     public const string ScheduleExceptionDeleted = "schedule_exception.deleted";
     public const string SessionsSynced = "sessions.synced";
 
+    public const string ContactMessageRead = "contact_message.read";
+    public const string PiiListViewed = "pii_list.viewed";
+    public const string PaymentListViewed = "payment_list.viewed";
+    public const string AuditLogViewed = "audit_log.viewed";
+    public const string PaymentCheckoutCreated = "payment.checkout_created";
+    public const string PaymentRefundFailed = "payment.refund_failed";
+    public const string PaymentReconciliationRequired = "payment.reconciliation_required";
+    public const string PaymentReconciliationResolved = "payment.reconciliation_resolved";
+    public const string QueueDisplayPairingFailed = "queue.display_pairing_failed";
     public const string HoldExpiryFailed = "background.hold_expiry_failed";
     public const string SessionSyncFailed = "background.session_sync_failed";
 }
@@ -127,8 +136,8 @@ public sealed class AuditService
         "method", "newAppointmentId", "newStatus", "paymentId", "paymentStatus", "previousStatus",
         "refundId", "refundType", "refundedAmount", "removed", "scheduleId", "sessionId",
         "slotDurationMinutes", "startTime", "targetRole", "targetUserId", "trigger", "updated", "ticketNumber",
-        "careCaseId", "clinicalNoteId", "followUpId", "version",
-        "milestoneId", "reopenCount", "previousPriority", "newPriority",
+        "careCaseId", "clinicalNoteId", "followUpId", "version", "count", "patientId",
+        "milestoneId", "reopenCount", "previousPriority", "newPriority", "changedFields",
     };
 
     private static readonly Regex CodePattern = new("^[A-Za-z0-9_.:-]+$", RegexOptions.Compiled);
@@ -145,11 +154,11 @@ public sealed class AuditService
     // the syntax check. Anything outside the set is rejected as free text.
     private static readonly Dictionary<string, HashSet<string>> AllowedCodeValues = new(StringComparer.Ordinal)
     {
-        ["method"] = new(StringComparer.Ordinal) { "password", "demo", "Cash", "Online", "reset_token" },
+        ["method"] = new(StringComparer.Ordinal) { "password", "demo", "Cash", "Online", "reset_token", "change_password" },
         ["trigger"] = new(StringComparer.Ordinal)
-            { "payment_attempt", "manual", "manual_sync", "scheduled", "background_sweep", "hold_expiry" },
+            { "payment_attempt", "manual", "manual_sync", "scheduled", "background_sweep", "hold_expiry", "pay_cash_expired" },
         ["job"] = new(StringComparer.Ordinal) { "hold_expiry_sweep", "session_sync" },
-        ["endpoint"] = new(StringComparer.Ordinal) { "login", "forgot_password", "reset_password", "auth" },
+        ["endpoint"] = new(StringComparer.Ordinal) { "login", "forgot_password", "reset_password", "auth", "register", "demo", "change_password" },
         ["targetRole"] = new(StringComparer.Ordinal)
             { "PlatformAdmin", "Receptionist", "Doctor", "Patient", "None" },
         ["refundType"] = new(StringComparer.Ordinal) { "Full", "Partial" },
@@ -173,20 +182,23 @@ public sealed class AuditService
     private readonly string _correlationId;
     private readonly string? _ipAddress;
     private readonly ILogger? _logger;
+    private readonly TimeProvider? _clock;
 
     public AuditService(
         AppDbContext db,
         ClaimsPrincipal? user,
         string? correlationId = null,
         string? ipAddress = null,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        TimeProvider? clock = null)
     {
+        _clock = clock;
         _db = db;
         _logger = logger;
         _actorUserId = TryUserId(user);
         _actorRole = DeriveRole(user);
         _correlationId = NormalizeCorrelation(correlationId);
-        _ipAddress = Truncate(ipAddress, 64);
+        _ipAddress = System.Net.IPAddress.TryParse(ipAddress, out var parsedIp) ? parsedIp.ToString() : null;
     }
 
     /// <summary>Builds a service bound to the current HTTP request's claims / correlation id / IP.</summary>
@@ -220,7 +232,12 @@ public sealed class AuditService
             throw new ArgumentException($"Invalid audit action '{action}'.", nameof(action));
         if (string.IsNullOrWhiteSpace(entityType) || entityType.Length > 60 || !EntityTypePattern.IsMatch(entityType))
             throw new ArgumentException($"Invalid audit entity type '{entityType}'.", nameof(entityType));
-        if (entityId is not null && (entityId.Length == 0 || entityId.Length > 64 || !CodePattern.IsMatch(entityId)))
+        // B-47: entityId is an id, never a credential fragment (JWT segments match
+        // the code pattern, so reject token-shaped values explicitly).
+        if (entityId is not null && (entityId.Length == 0 || entityId.Length > 64 ||
+            !CodePattern.IsMatch(entityId) ||
+            entityId.Contains("eyJ", StringComparison.OrdinalIgnoreCase) ||
+            entityId.Contains('@')))
             throw new ArgumentException("Invalid audit entity id.", nameof(entityId));
         if (Array.IndexOf(AuditOutcomes.All, outcome) < 0)
             throw new ArgumentException($"Invalid audit outcome '{outcome}'.", nameof(outcome));
@@ -230,7 +247,7 @@ public sealed class AuditService
 
         var entry = new AuditLog
         {
-            OccurredAtUtc = DateTime.UtcNow,
+            OccurredAtUtc = (_clock ?? TimeProvider.System).GetUtcNow().UtcDateTime,
             ActorUserId = actorUserId,
             ActorRole = actorRole,
             Action = action,
@@ -255,6 +272,14 @@ public sealed class AuditService
     {
         try
         {
+            // B-47: persist ONLY this entry. Any other pending change is detached
+            // (callers must not rely on this helper to flush business mutations),
+            // so a rolled-back mutation can never leave a ghost audit row behind.
+            foreach (var pending in _db.ChangeTracker.Entries()
+                         .Where(e => !ReferenceEquals(e.Entity, entry) &&
+                                     e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted)
+                         .ToList())
+                pending.State = EntityState.Detached;
             await _db.SaveChangesAsync(ct);
             return true;
         }
@@ -284,8 +309,8 @@ public sealed class AuditService
 
     private static string JoinRoles(IEnumerable<string> roles)
     {
+        // B-47: only known role names are stored, never caller-supplied strings.
         var ordered = RolePriority.Where(r => roles.Contains(r)).ToList();
-        if (ordered.Count == 0) ordered.AddRange(roles.Where(r => !string.IsNullOrWhiteSpace(r)).Distinct());
         var joined = ordered.Count == 0 ? AnonymousRole : string.Join(",", ordered);
         return joined.Length <= 64 ? joined : joined[..64];
     }
@@ -324,8 +349,23 @@ public sealed class AuditService
         return json;
     }
 
+    private static readonly HashSet<string> ChangedFieldNames = new(StringComparer.Ordinal)
+    {
+        "none", "title", "label", "summary", "ongoingPlan", "priority", "status",
+        "dueAtUtc", "instructions", "milestoneTitle", "targetAtUtc", "description", "targetDate", "linkedAppointmentId",
+    };
+
     private static object NormalizeValue(string key, object value)
     {
+        // B-41: changed-field NAMES only, colon-joined, each from a fixed vocabulary.
+        if (key == "changedFields")
+        {
+            if (value is not string fields || fields.Length > 200 ||
+                fields.Split(':').Any(f => !ChangedFieldNames.Contains(f)))
+                throw new ArgumentException(
+                    "Audit metadata 'changedFields' must be colon-joined field names from the fixed vocabulary.");
+            return fields;
+        }
         if (AllowedCodeValues.ContainsKey(key) || key == "errorCode")
             return value is string code ? ValidateCode(key, code)
                 : throw new ArgumentException($"Audit metadata '{key}' requires a reviewed code.");

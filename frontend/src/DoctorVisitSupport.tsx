@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   api, post,
   type Availability, type CaseDetail, type DoctorFollowUp, type DoctorTimeline,
@@ -15,9 +15,12 @@ import {
 export function useFollowUpPresets(): FollowUpPreset[] {
   const [presets, setPresets] = useState<FollowUpPreset[]>([]);
   useEffect(() => {
-    void api<FollowUpPresetsResponse>('/api/doctor-workspace/follow-ups/presets')
+    const abort = new AbortController();
+    void api<FollowUpPresetsResponse>('/api/doctor-workspace/follow-ups/presets',
+      { signal: abort.signal })
       .then((r) => setPresets(r.presets))
       .catch(() => { /* keep local fallback empty */ });
+    return () => abort.abort();
   }, []);
   return presets;
 }
@@ -29,7 +32,7 @@ export function presetKeyLabel(key: string, t: Dict): string {
     case 'plus2w': return t.preset2w;
     case 'plus1m': return t.preset1m;
     case 'plus3m': return t.preset3m;
-    default: return key;
+    default: return t.unknownStatus;
   }
 }
 
@@ -94,7 +97,7 @@ export function PreVisitBriefCard({ t, lang, patientId, refreshToken }: {
     let active = true;
     setLoading(true); setFailed(false);
     void api<PatientBrief>(`/api/doctor-workspace/patients/${patientId}/brief`)
-      .then((data) => { if (active) setBrief(data); })
+      .then((data) => { if (active && data.patient.id === patientId) setBrief(data); })
       .catch(() => { if (active) { setFailed(true); setBrief(null); } })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
@@ -346,6 +349,7 @@ export function VisitWrapUpPanel({ t, lang, doctorId, clinicId, appointmentId, c
   const [customDate, setCustomDate] = useState('');
   const [nextSlots, setNextSlots] = useState<FollowUpSlot[] | null>(null);
   const [nextSlot, setNextSlot] = useState<FollowUpSlot | null>(null);
+  const [nextFollowUpChoice, setNextFollowUpChoice] = useState<'yes' | 'no'>('yes');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -354,7 +358,7 @@ export function VisitWrapUpPanel({ t, lang, doctorId, clinicId, appointmentId, c
     if (!/^\d+$/.test(caseChoice)) return;
     let active = true;
     void api<CaseDetail>(`/api/doctor-workspace/cases/${caseChoice}`)
-      .then((d) => { if (active) setCaseDetail(d); })
+      .then((d) => { if (active && d.header.caseId === Number(caseChoice)) setCaseDetail(d); })
       .catch(() => { if (active) setCaseDetail(null); });
     return () => { active = false; };
   }, [caseChoice]);
@@ -381,7 +385,6 @@ export function VisitWrapUpPanel({ t, lang, doctorId, clinicId, appointmentId, c
   }
 
   async function submit() {
-    const wantsNext = nextPlan.trim().length > 0 || !!customDate || (!!activePreset && nextPlan.trim().length > 0);
     const payload: WrapUpRequest = {};
     if (caseChoice === 'new') {
       if (!newTitle.trim()) { showToast(t.caseLabelInvalid); return; }
@@ -402,13 +405,11 @@ export function VisitWrapUpPanel({ t, lang, doctorId, clinicId, appointmentId, c
     }
     if (milestoneIds.length > 0) payload.completeMilestoneIds = milestoneIds;
     if (fulfillId) payload.fulfillFollowUpId = Number(fulfillId);
-    if (nextPlan.trim()) {
+    if (nextFollowUpChoice === 'yes' && nextPlan.trim()) {
       if (!nextDueUtc) { showToast(t.followUpInvalid); return; }
       payload.nextFollowUpPlan = nextPlan.trim();
       payload.nextFollowUpDueAtUtc = nextDueUtc;
       if (nextSlot) payload.nextFollowUpBookNow = { sessionId: nextSlot.sessionId, startMinutes: nextSlot.startMinutes };
-    } else if (wantsNext && nextDueUtc && !nextPlan.trim()) {
-      // No plan text: treated as no next follow-up.
     }
     setBusy(true);
     try {
@@ -416,7 +417,7 @@ export function VisitWrapUpPanel({ t, lang, doctorId, clinicId, appointmentId, c
       showToast(t.wrapUpDone);
       setCaseChoice(''); setNewTitle(''); setNewSummary(''); setNewPlan('');
       setMilestoneIds([]); setFulfillId(''); setFinalize(false);
-      setNextPlan(''); setCustomDate(''); setNextSlots(null); setNextSlot(null);
+      setNextPlan(''); setCustomDate(''); setNextSlots(null); setNextSlot(null); setNextFollowUpChoice('yes');
       await Promise.resolve(onDone());
     } catch (e) {
       showToast(caseErrorText(t, e));
@@ -494,28 +495,42 @@ export function VisitWrapUpPanel({ t, lang, doctorId, clinicId, appointmentId, c
       </label>
 
       <h4>{t.wrapUpNextFollowUp}</h4>
-      <div className="row wrap-row">
-        {presets.map((p) => (
-          <button type="button" key={p.key}
-            className={`btn small ${!customDate && presetKey === p.key ? '' : 'outline'}`}
-            onClick={() => { setPresetKey(p.key); setCustomDate(''); }}>
-            {presetKeyLabel(p.key, t)} · {cairoDateLabel(p.date, lang)}
-          </button>
-        ))}
+      <div className="choice-grid wrapup-followup-choice">
+        <button type="button" className={`choice ${nextFollowUpChoice === 'yes' ? 'active' : ''}`}
+          aria-pressed={nextFollowUpChoice === 'yes'} disabled={busy}
+          onClick={() => setNextFollowUpChoice('yes')}>
+          <strong>{t.wrapUpAddFollowUp}</strong><small>{t.wrapUpAddFollowUpHint}</small>
+        </button>
+        <button type="button" className={`choice ${nextFollowUpChoice === 'no' ? 'active' : ''}`}
+          aria-pressed={nextFollowUpChoice === 'no'} disabled={busy}
+          onClick={() => { setNextFollowUpChoice('no'); setNextPlan(''); setCustomDate(''); setNextSlots(null); setNextSlot(null); }}>
+          <strong>{t.wrapUpNoFollowUp}</strong><small>{t.wrapUpNoFollowUpHint}</small>
+        </button>
       </div>
-      <label htmlFor="wrapup-next-custom">{t.followUpCustomDate}
-        <input id="wrapup-next-custom" type="datetime-local" value={customDate}
-          onChange={(e) => setCustomDate(e.target.value)} />
-      </label>
-      <label htmlFor="wrapup-next-plan">{t.followUpNextPlan}
-        <textarea id="wrapup-next-plan" rows={2} maxLength={1000} value={nextPlan} dir="auto"
-          onChange={(e) => setNextPlan(e.target.value)} />
-      </label>
-      <div className="row wrap-row">
-        <button type="button" className="btn small outline" disabled={busy || !nextDueUtc}
-          onClick={() => void previewNext()}>{t.followUpPreviewSlots}</button>
-      </div>
-      <SlotPicker t={t} lang={lang} slots={nextSlots} selected={nextSlot} onSelect={setNextSlot} />
+      {nextFollowUpChoice === 'yes' ? <>
+        <div className="row wrap-row">
+          {presets.map((p) => (
+            <button type="button" key={p.key}
+              className={`btn small ${!customDate && presetKey === p.key ? '' : 'outline'}`}
+              onClick={() => { setPresetKey(p.key); setCustomDate(''); }}>
+              {presetKeyLabel(p.key, t)} · {cairoDateLabel(p.date, lang)}
+            </button>
+          ))}
+        </div>
+        <label htmlFor="wrapup-next-custom">{t.followUpCustomDate}
+          <input id="wrapup-next-custom" type="datetime-local" value={customDate}
+            onChange={(e) => setCustomDate(e.target.value)} />
+        </label>
+        <label htmlFor="wrapup-next-plan">{t.followUpNextPlan}
+          <textarea id="wrapup-next-plan" rows={2} maxLength={1000} value={nextPlan} dir="auto"
+            onChange={(e) => setNextPlan(e.target.value)} />
+        </label>
+        <div className="row wrap-row">
+          <button type="button" className="btn small outline" disabled={busy || !nextDueUtc}
+            onClick={() => void previewNext()}>{t.followUpPreviewSlots}</button>
+        </div>
+        <SlotPicker t={t} lang={lang} slots={nextSlots} selected={nextSlot} onSelect={setNextSlot} />
+      </> : <p className="notice wrapup-no-followup" role="status">{t.wrapUpNoFollowUpSelected}</p>}
       <div className="row wrap-row">
         <button type="button" className="btn" disabled={busy} onClick={() => void submit()}>
           {t.wrapUpSubmit}

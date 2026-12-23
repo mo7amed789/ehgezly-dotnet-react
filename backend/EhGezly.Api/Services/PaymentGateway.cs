@@ -7,7 +7,7 @@ public sealed class PaymentGatewayOptions
     public string Provider { get; set; } = "Simulated";
     public string Currency { get; set; } = "EGP";
     public bool AllowSimulatedOutsideDevelopment { get; set; }
-    public bool OnlineEnabled { get; set; } = true;
+    public bool OnlineEnabled { get; set; }
 
     public void Validate(bool development)
     {

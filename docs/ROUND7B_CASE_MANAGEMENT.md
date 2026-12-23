@@ -1,5 +1,9 @@
 # Round 7B — Longitudinal Case Management, Continuity of Care & Closed-Loop Follow-Ups
 
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
+
 > Development/pilot implementation only. This is not a certified EHR, adds no AI
 > diagnosis/medical advice, no drug ordering, and no external SMS/WhatsApp/email
 > provider. All verification used disposable SQLite databases and synthetic data.

@@ -20,7 +20,7 @@ public sealed class DisplayController(AppDbContext db, QueueDisplayService displ
     // Browser-only exchange: no reusable credential is ever returned to JavaScript.
     [HttpPost("session")]
     [AllowAnonymous]
-    [EnableRateLimiting("auth")]
+    [EnableRateLimiting("display-pair")]
     [Consumes("application/json")]
     public async Task<IActionResult> PairSession([FromBody] DisplayPairRequest request)
     {
@@ -34,8 +34,8 @@ public sealed class DisplayController(AppDbContext db, QueueDisplayService displ
             Response.Headers.CacheControl = "no-store";
             Response.Cookies.Append(QueueDisplayAuthentication.CookieName, paired.Token, new CookieOptions
             {
-                HttpOnly = true, Secure = Request.IsHttps, SameSite = SameSiteMode.Strict,
-                Path = "/", IsEssential = true, Expires = new DateTimeOffset(paired.ExpiresAtUtc, TimeSpan.Zero)
+                HttpOnly = true, Secure = Request.IsHttps || HttpContext.RequestServices?.GetService<IHostEnvironment>()?.IsProduction() == true,
+                SameSite = SameSiteMode.Strict, Path = "/", IsEssential = true, Expires = new DateTimeOffset(paired.ExpiresAtUtc, TimeSpan.Zero)
             });
             return Ok(new { sessionId = paired.SessionId, expiresAtUtc = paired.ExpiresAtUtc });
         }
@@ -50,40 +50,23 @@ public sealed class DisplayController(AppDbContext db, QueueDisplayService displ
             return Unauthorized(new { error = "display_access_denied" });
         var device = await db.QueueDisplayDevices.FindAsync(new object[] { deviceId }, HttpContext.RequestAborted);
         Response.Headers.CacheControl = "no-store";
-        return Ok(new { sessionId, expiresAtUtc = device!.ExpiresAtUtc });
+        if (device is null) return Unauthorized(new { error = "display_access_denied" });
+        return Ok(new { sessionId, expiresAtUtc = device.ExpiresAtUtc });
     }
 
     [HttpDelete("session")]
     [AllowAnonymous]
-    public IActionResult EndSession()
+    public async Task<IActionResult> EndSession()
     {
+        // B-38: revoke server-side; deleting the cookie alone left copied tokens alive.
+        await displays.RevokeByTokenAsync(
+            Request.Cookies[QueueDisplayAuthentication.CookieName], HttpContext.RequestAborted);
         Response.Cookies.Delete(QueueDisplayAuthentication.CookieName, new CookieOptions
         {
             HttpOnly = true, Secure = Request.IsHttps, SameSite = SameSiteMode.Strict, Path = "/"
         });
         Response.Headers.CacheControl = "no-store";
         return NoContent();
-    }
-
-    [HttpPost("pair")]
-    [AllowAnonymous]
-    [EnableRateLimiting("auth")]
-    public async Task<IActionResult> Pair([FromBody] DisplayPairRequest request)
-    {
-        try
-        {
-            var paired = await displays.PairAsync(request?.Code, Audit, HttpContext.RequestAborted);
-            return Ok(new
-            {
-                token = paired.Token,
-                expiresAtUtc = paired.ExpiresAtUtc,
-                sessionId = paired.SessionId
-            });
-        }
-        catch (ApiException ex)
-        {
-            return StatusCode(ex.Status, new { error = ex.Message });
-        }
     }
 
     [HttpGet("snapshot")]

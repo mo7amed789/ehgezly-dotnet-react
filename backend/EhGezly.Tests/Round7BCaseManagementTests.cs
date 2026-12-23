@@ -82,7 +82,8 @@ public sealed class Round7BCaseManagementTests
         var appointment = new Appointment
         {
             DoctorID = doctorId, ClinicID = clinicId, PatientID = patientId, BookedByUserID = bookedBy,
-            BookingStatusID = Lookup.Confirmed, AppointmentDate = date,
+            // CheckedIn = met encounter (clinical writes gated on it since Round 8).
+            BookingStatusID = Lookup.CheckedIn, AppointmentDate = date,
             AppointmentTime = new TimeOnly(startMinutes / 60, startMinutes % 60),
             DurationMinutes = 30, ConsultationPrice = 450m, QueueNumber = maxQueue + 1, SessionID = sessionId
         };
@@ -167,7 +168,7 @@ public sealed class Round7BCaseManagementTests
             Assert.Equal(caseId, item.GetProperty("caseId").GetInt32());
             Assert.Equal(PatientSelfId, item.GetProperty("patientId").GetInt32());
             Assert.Equal("عمر حسن", item.GetProperty("patientName").GetString());
-            Assert.Equal("01000000002", item.GetProperty("patientPhone").GetString());
+            Assert.Equal("***002", item.GetProperty("patientPhone").GetString());
             Assert.Equal(Clinic1, item.GetProperty("clinicId").GetInt32());
             Assert.Equal(Doctor1, item.GetProperty("doctorId").GetInt32());
             Assert.Equal(CaseMarker, item.GetProperty("title").GetString());
@@ -600,7 +601,7 @@ public sealed class Round7BCaseManagementTests
         var visits = Visits(db, clock);
         var cases = Cases(db, clock);
 
-        // Cairo-date quick presets anchored at 00:00 Cairo so any slot that day qualifies.
+        // Cairo-date quick presets due at end of the Cairo day (Round 8: not overdue all due-day).
         var presets = await Result(await visits.Presets());
         Assert.Equal(200, presets.Status);
         Assert.Equal("Africa/Cairo", presets.Body!.Value.GetProperty("timezone").GetString());
@@ -615,7 +616,8 @@ public sealed class Round7BCaseManagementTests
         foreach (var (key, expectedDate) in expectedDates)
         {
             Assert.Equal(expectedDate.ToString("yyyy-MM-dd"), presetRows[key].GetProperty("date").GetString());
-            Assert.Equal(CairoDue(expectedDate, 0, 0), presetRows[key].GetProperty("dueAtUtc").GetDateTimeOffset());
+            Assert.Equal(CairoDue(expectedDate, 23, 59).AddSeconds(59),
+                presetRows[key].GetProperty("dueAtUtc").GetDateTimeOffset());
         }
         Assert.Equal(404, (await Result(await Visits(db, clock, ReceptionUserId).Presets())).Status);
         Assert.Equal(404, (await Result(await Visits(db, clock, AdminUserId).Presets())).Status);
@@ -848,13 +850,13 @@ public sealed class Round7BCaseManagementTests
             .GetProperty("followUps").EnumerateArray().Single(f => f.GetProperty("id").GetInt32() == followUpId)
             .GetProperty("isMissed").GetBoolean());
 
-        // After a no-show the follow-up is MissedAppointment: visible to reception, not to the
-        // patient portal (which exposes only NeedsScheduling/NeedsRescheduling/Scheduled).
+        // After a no-show the follow-up is MissedAppointment. Round 8 (B-35): the patient
+        // CAN see and rebook it (previously reception-only, which stranded the patient).
         var patientMine = await Result(await PatientPortal(db, clock).Mine());
         Assert.Equal(200, patientMine.Status);
-        Assert.DoesNotContain(patientMine.Body!.Value.EnumerateArray(),
+        Assert.Contains(patientMine.Body!.Value.EnumerateArray(),
             f => f.GetProperty("followUpId").GetInt32() == followUpId);
-        Assert.Equal(409, (await Result(await PatientPortal(db, clock).Slots(followUpId, 14))).Status);
+        Assert.Equal(200, (await Result(await PatientPortal(db, clock).Slots(followUpId, 14))).Status);
         var receptionQueue = await Result(await Reception(db, clock).Queue());
         Assert.Equal(200, receptionQueue.Status);
         var queued = Assert.Single(receptionQueue.Body!.Value.EnumerateArray());
@@ -885,7 +887,9 @@ public sealed class Round7BCaseManagementTests
         // Hold-expiry reconciliation flips the linked appointment back to NeedsRescheduling.
         var holdAppt = await db.Appointments.SingleAsync(a => a.AppointmentID == thirdApptId);
         holdAppt.BookingStatusID = Lookup.Pending;
+        holdAppt.CreatedAt = clock.GetUtcNow().UtcDateTime.AddMinutes(-30);
         holdAppt.HoldExpiresAt = clock.GetUtcNow().UtcDateTime.AddMinutes(-1);
+        
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
         var expired = await SchedulingService.ExpireHoldsAsync(db, "hold_expiry", clock);
@@ -939,18 +943,23 @@ public sealed class Round7BCaseManagementTests
             await db.GetService<IMigrator>().MigrateAsync(round7A);
             // Seed base reference/demo rows on the Round 7A schema, then create a pre-existing
             // Round 7A case row (old columns only), a finalized note and an addendum.
-            await Seed.RunAsync(db);
-            var session = await db.DoctorSessions.Where(s => s.DoctorID == 1 && s.ClinicID == 1)
-                .OrderBy(s => s.SessionID).FirstAsync();
-            var appointment = new Appointment
-            {
-                DoctorID = 1, ClinicID = 1, PatientID = 1, BookedByUserID = 2,
-                BookingStatusID = Lookup.Confirmed,
-                AppointmentDate = session.SessionDate, AppointmentTime = new TimeOnly(9, 0),
-                DurationMinutes = 30, ConsultationPrice = 450m, QueueNumber = 1, SessionID = session.SessionID
-            };
-            db.Appointments.Add(appointment);
-            await db.SaveChangesAsync();
+            await TestKit.SeedLegacyDemoRowsAsync(db);
+            // Raw SQL: current DoctorSession model has IsBookable, absent on Round 7A schema.
+            var sessionRow = await db.Database.SqlQueryRaw<LegacySessionRow>(
+                "SELECT SessionID AS SessionID, SessionDate AS SessionDate FROM DoctorSessions " +
+                "WHERE DoctorID = 1 AND ClinicID = 1 ORDER BY SessionID LIMIT 1").SingleAsync();
+            var session = new { SessionID = sessionRow.SessionID, SessionDate = DateOnly.Parse(sessionRow.SessionDate) };
+            // Raw insert: current Appointment model has columns absent on the Round 7A schema.
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO Appointments (DoctorID, ClinicID, PatientID, BookedByUserID, BookingStatusID,
+                  AppointmentDate, AppointmentTime, DurationMinutes, ConsultationPrice, QueueNumber, SessionID, CreatedAt)
+                VALUES (1, 1, 1, 2, {Lookup.Confirmed}, {session.SessionDate.ToString("yyyy-MM-dd")}, '09:00:00',
+                  30, '450.0', 1, {session.SessionID}, '2026-01-01')
+                """);
+            var appointmentId = await db.Database.SqlQueryRaw<int>(
+                "SELECT AppointmentID AS Value FROM Appointments").SingleAsync();
+            var appointment = new { AppointmentID = appointmentId };
+            db.ChangeTracker.Clear();
             await db.Database.ExecuteSqlRawAsync(
                 "INSERT INTO \"CareCases\" (\"PatientId\",\"ClinicId\",\"DoctorId\",\"CreatedByUserId\",\"Label\",\"Status\",\"CreatedAtUtc\",\"UpdatedAtUtc\") " +
                 "VALUES (1, 1, 1, 4, 'legacy-round7a-case', 'Open', '2026-12-22 10:00:00', '2026-12-22 10:00:00')");
@@ -966,10 +975,10 @@ public sealed class Round7BCaseManagementTests
                 "UPDATE \"ClinicalNotes\" SET \"Body\" = 'tamper' WHERE \"Id\" = 1"));
 
             var pending = await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true);
-            Assert.Equal(new[] { "20261223035544_Round7BCaseManagement" }, pending);
+            Assert.Equal("20261223035544_Round7BCaseManagement", pending[0]);
             Assert.Empty(await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true));
             var applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
-            Assert.Equal(8, applied.Count);
+            Assert.Equal(db.Database.GetMigrations().Count(), applied.Count);
             Assert.Contains("20261223035544_Round7BCaseManagement", applied);
         }
 
@@ -1033,7 +1042,9 @@ public sealed class Round7BCaseManagementTests
             CairoDue(date.AddDays(1), 0, 0), "second " + PlanMarker);
 
         // A follow-up at another clinic/doctor is hidden from clinic 1 reception, but visible to its owner.
-        var otherClinicAppt = await InsertAppointmentAsync(db, date, 9 * 60, Doctor2Id, Clinic2Id, PatientSelfId);
+        // 12:00, not 09:00: Round 8 patient-overlap trigger forbids the same patient
+        // holding two overlapping appointments with different doctors.
+        var otherClinicAppt = await InsertAppointmentAsync(db, date, 12 * 60, Doctor2Id, Clinic2Id, PatientSelfId);
         var otherClinicFollowUp = new CareFollowUp
         {
             PatientId = PatientSelfId, ClinicId = Clinic2Id, DoctorId = Doctor2Id,
@@ -1083,7 +1094,7 @@ public sealed class Round7BCaseManagementTests
         Assert.Equal("د. سارة أحمد", row.GetProperty("doctorName").GetString());
         Assert.Equal(PatientSelfId, row.GetProperty("patientId").GetInt32());
         Assert.Equal("عمر حسن", row.GetProperty("patientName").GetString());
-        Assert.Equal("01000000002", row.GetProperty("patientPhone").GetString());
+        Assert.Equal("***002", row.GetProperty("patientPhone").GetString());
         Assert.Equal(FollowUpStates.NeedsScheduling, row.GetProperty("status").GetString());
         Assert.Equal(JsonValueKind.Null, row.GetProperty("linkedAppointmentId").ValueKind);
 
@@ -1727,4 +1738,10 @@ public sealed class Round7BCaseManagementTests
                 owner.Lines.Enqueue(formatter(state, exception) + " " + exception);
         }
     }
+}
+
+public sealed class LegacySessionRow
+{
+    public int SessionID { get; set; }
+    public string SessionDate { get; set; } = "";
 }

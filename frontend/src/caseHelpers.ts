@@ -1,49 +1,10 @@
-import type { Dict, Lang } from './i18n';
+import type { Dict } from './i18n';
+import { errorText } from './errorText';
 
-export function cairoDateTime(iso: string, lang: Lang): string {
-  return new Date(iso).toLocaleString(lang === 'ar' ? 'ar-EG' : 'en-GB', {
-    dateStyle: 'medium', timeStyle: 'short', timeZone: 'Africa/Cairo',
-  });
-}
-
-export function cairoDateLabel(day: string, lang: Lang): string {
-  return new Date(day + 'T12:00:00').toLocaleDateString(lang === 'ar' ? 'ar-EG' : 'en-GB', {
-    weekday: 'short', day: 'numeric', month: 'short',
-  });
-}
-
-export function cairoTime(minutes: number, lang: Lang): string {
-  const h = Math.floor(minutes / 60);
-  const m = String(minutes % 60).padStart(2, '0');
-  const suffix = lang === 'ar' ? (h >= 12 ? 'م' : 'ص') : h >= 12 ? 'PM' : 'AM';
-  return `${h % 12 || 12}:${m} ${suffix}`;
-}
-
-export function cairoParts(iso: string): { date: string; minutes: number } {
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit',
-    day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }).formatToParts(new Date(iso));
-  const get = (type: string) => parts.find((part) => part.type === type)?.value ?? '00';
-  return {
-    date: `${get('year')}-${get('month')}-${get('day')}`,
-    minutes: Number(get('hour')) * 60 + Number(get('minute')),
-  };
-}
-
-export function cairoInputToUtc(value: string): string {
-  const [date, time] = value.split('T');
-  const [year, month, day] = date.split('-').map(Number);
-  const [hour, minute] = time.split(':').map(Number);
-  const wallClockAsUtc = Date.UTC(year, month - 1, day, hour, minute);
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit',
-    day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }).formatToParts(new Date(wallClockAsUtc));
-  const get = (type: string) => Number(parts.find((part) => part.type === type)?.value ?? '0');
-  const renderedWallAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'));
-  return new Date(wallClockAsUtc - (renderedWallAsUtc - wallClockAsUtc)).toISOString();
-}
+// Cairo date/time helpers live in ./time (single source, Low 3); re-exported
+// under their historical names for existing callers.
+export { cairoDateTime, cairoInputToUtc, cairoParts } from './time';
+export { fmtDate as cairoDateLabel, fmtTime as cairoTime } from './time';
 
 export function caseStatusLabel(status: string, t: Dict): string {
   switch (status) {
@@ -52,7 +13,7 @@ export function caseStatusLabel(status: string, t: Dict): string {
     case 'NeedsFollowUp': return t.caseStatusNeedsFollowUp;
     case 'Closed': return t.caseClosed;
     case 'AttentionRequired': return t.wsAttentionRequired;
-    default: return status;
+    default: return t.unknownStatus;
   }
 }
 
@@ -61,7 +22,7 @@ export function casePriorityLabel(priority: string, t: Dict): string {
     case 'Routine': return t.casePriorityRoutine;
     case 'Watch': return t.casePriorityWatch;
     case 'PriorityFollowUp': return t.casePriorityPriorityFollowUp;
-    default: return priority;
+    default: return t.unknownStatus;
   }
 }
 
@@ -86,7 +47,7 @@ export function followUpLabel(status: string, t: Dict): string {
     case 'MissedAppointment': return t.followUpMissedAppointment;
     case 'Completed': return t.followUpCompleted;
     case 'Cancelled': return t.followUpCancelled;
-    default: return status;
+    default: return t.unknownStatus;
   }
 }
 
@@ -115,7 +76,7 @@ export function caseEventLabel(eventType: string, t: Dict): string {
     case 'PriorityChanged': return t.caseEventPriority;
     case 'Closed': return t.caseEventClosed;
     case 'Reopened': return t.caseEventReopened;
-    default: return eventType;
+    default: return t.unknownStatus;
   }
 }
 
@@ -151,5 +112,5 @@ export function caseErrorText(t: Dict, e: unknown): string {
     case_concurrency_conflict: t.caseConflict,
     link_concurrency_conflict: t.caseConflict,
   };
-  return code && map[code] ? map[code] : (e instanceof Error && e.message ? e.message : t.clinicalSaveFailed);
+  return code && map[code] ? map[code] : errorText(t, e, t.clinicalSaveFailed);
 }

@@ -23,6 +23,7 @@ public class HoldExpiryService(
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            if (!config.GetValue("BackgroundJobs", true)) return; // re-read: kill switch applies live
             try
             {
                 using var scope = scopes.CreateScope();
@@ -43,7 +44,8 @@ public class HoldExpiryService(
 
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
+                await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(
+                    config.GetValue("HoldExpiry:IntervalSeconds", 30), 10, 600)), stoppingToken);
             }
             catch (OperationCanceledException)
             {

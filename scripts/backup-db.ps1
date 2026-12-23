@@ -20,7 +20,9 @@
 param(
     [int]$Keep = 0,
     [string]$Source = '',
+    [string]$Db = '',
     [string]$BackupDir = '',
+    [switch]$AllowPlaintext,
     # File-name label. 'ehgezly' backups are retention-managed; any other label (for example
     # 'pre-migration') is treated as a protected manual/pre-upgrade backup and never pruned.
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9-]*$')]
@@ -31,31 +33,94 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $apiDir = Join-Path $repoRoot 'backend\EhGezly.Api'
-$settingsPath = Join-Path $apiDir 'appsettings.json'
-if (-not (Test-Path -LiteralPath $settingsPath)) { throw "appsettings.json not found: $settingsPath" }
-$settings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+# --- Shared DB path resolution (duplicated per script; keep in sync) ---
+# Resolution order: explicit -Db/-Source override > env ConnectionStrings__Default >
+# appsettings.Production.json > appsettings.json (same precedence the API effectively uses
+# in production). The resolved absolute path is always printed before any work happens.
+function ConvertFrom-SqliteConnectionString([string]$conn, [string]$apiDir) {
+    if ([string]::IsNullOrWhiteSpace($conn)) { return $null }
+    # Split on ';' respecting single/double quotes so paths containing ';' survive.
+    $parts = @(); $cur = ''; $quote = $null
+    foreach ($ch in $conn.ToCharArray()) {
+        if ($quote) { $cur += $ch; if ($ch -eq $quote) { $quote = $null } }
+        elseif ($ch -eq '"' -or $ch -eq "'") { $quote = $ch; $cur += $ch }
+        elseif ($ch -eq ';') { $parts += $cur; $cur = '' }
+        else { $cur += $ch }
+    }
+    if ($cur -ne '') { $parts += $cur }
+    foreach ($part in $parts) {
+        if ($part -match '^\s*(Data\s+Source|DataSource|Filename)\s*=\s*(.+?)\s*$') {
+            $raw = $Matches[2].Trim().Trim('"').Trim("'")
+            if ($raw -eq ':memory:' -or $raw -match '^(?i)file:') {
+                throw "Connection string uses an in-memory/URI data source ('$raw'); pass -Db with a real file path."
+            }
+            if ([System.IO.Path]::IsPathRooted($raw)) { return [System.IO.Path]::GetFullPath($raw) }
+            return [System.IO.Path]::GetFullPath((Join-Path $apiDir $raw))
+        }
+    }
+    throw "Connection string does not contain a SQLite Data Source: $conn"
+}
+function Get-EhGezlyConfiguredDbPath([string]$apiDir) {
+    if ($env:ConnectionStrings__Default) {
+        return ConvertFrom-SqliteConnectionString $env:ConnectionStrings__Default $apiDir
+    }
+    foreach ($name in @('appsettings.Production.json', 'appsettings.json')) {
+        $path = Join-Path $apiDir $name
+        if (Test-Path -LiteralPath $path) {
+            $json = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($json.ConnectionStrings -and $json.ConnectionStrings.Default) {
+                return ConvertFrom-SqliteConnectionString ([string]$json.ConnectionStrings.Default) $apiDir
+            }
+        }
+    }
+    throw 'ConnectionStrings:Default not found in environment, appsettings.Production.json, or appsettings.json'
+}
+function Get-CanonicalPath([string]$p) {
+    $full = [System.IO.Path]::GetFullPath($p)
+    if (Test-Path -LiteralPath $full) {
+        try { return (Resolve-Path -LiteralPath $full).Path } catch { return $full }
+    }
+    return $full
+}
+function Test-EhGezlyApiRunning {
+    if (Get-Process -Name 'EhGezly.Api' -ErrorAction SilentlyContinue) { return $true }
+    try {
+        $procs = Get-CimInstance Win32_Process -Filter "Name='dotnet.exe'" -ErrorAction Stop
+        foreach ($proc in $procs) {
+            if ($proc.CommandLine -and $proc.CommandLine -match 'EhGezly\.Api') { return $true }
+        }
+    } catch { }
+    return $false
+}
+
+$settings = $null
+foreach ($name in @('appsettings.Production.json', 'appsettings.json')) {
+    $candidate = Join-Path $apiDir $name
+    if (Test-Path -LiteralPath $candidate) {
+        $settings = Get-Content -LiteralPath $candidate -Raw -Encoding UTF8 | ConvertFrom-Json
+        break
+    }
+}
 
 if ($BackupDir -eq '') { $BackupDir = Join-Path $repoRoot 'backups' }
 New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
 $log = Join-Path $BackupDir 'backup.log'
 $logStamp = (Get-Date).ToString('o')
 
-if ($Keep -le 0) {
+if ($Keep -lt 0) { throw "-Keep must be between 1 and 365 (got $Keep)" }
+if ($Keep -eq 0) {
     $Keep = 14
-    if ($settings.PSObject.Properties.Name -contains 'Backup' -and $settings.Backup -and $settings.Backup.Keep) {
+    if ($settings -and $settings.PSObject.Properties.Name -contains 'Backup' -and $settings.Backup -and $null -ne $settings.Backup.Keep) {
         $Keep = [int]$settings.Backup.Keep
     }
 }
+if ($Keep -lt 1 -or $Keep -gt 365) { throw "Backup retention Keep must be between 1 and 365 (got $Keep); refusing to prune with an invalid value." }
 
-if ($Source -eq '') {
-    $conn = $settings.ConnectionStrings.Default
-    if (-not $conn) { throw 'ConnectionStrings:Default is not set in appsettings.json' }
-    if ($conn -match '(?i)(?:Data\s+Source|DataSource)\s*=\s*([^;]+)') {
-        $raw = $Matches[1].Trim().Trim('"')
-        if ([System.IO.Path]::IsPathRooted($raw)) { $Source = $raw }
-        else { $Source = Join-Path $apiDir $raw }   # relative paths resolve next to the API exe/working dir
-    } else { throw "Connection string does not look like a SQLite file path: $conn" }
-}
+if ($Db -ne '') { $Source = $Db }
+if ($Source -eq '') { $Source = Get-EhGezlyConfiguredDbPath $apiDir }
+elseif (-not [System.IO.Path]::IsPathRooted($Source)) { $Source = [System.IO.Path]::GetFullPath((Join-Path $repoRoot $Source)) }
+$Source = Get-CanonicalPath $Source
+Write-Output "resolved database: $Source"
 
 if (-not (Test-Path -LiteralPath $Source)) {
     $msg = "SQLite source database not found: $Source"
@@ -72,21 +137,23 @@ $node = (Get-Command node -ErrorAction Stop).Source
 $tool = Join-Path $PSScriptRoot 'db-tool.mjs'
 if (-not (Test-Path -LiteralPath $tool)) { throw "db-tool.mjs not found: $tool" }
 
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$dest = Join-Path $BackupDir ("$Label-$stamp.db")
-if (Test-Path -LiteralPath $dest) {
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
-    $dest = Join-Path $BackupDir ("$Label-$stamp.db")
+$encrypt = -not $AllowPlaintext -and -not [string]::IsNullOrEmpty($env:EHGEZLY_BACKUP_PASSPHRASE)
+if (-not $encrypt -and -not $AllowPlaintext) {
+    Write-Warning 'EHGEZLY_BACKUP_PASSPHRASE is not set: writing a PLAINTEXT backup (medical/financial data). Set the passphrase env var to encrypt, or pass -AllowPlaintext to acknowledge.'
 }
+$stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss-fff') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+$dest = Join-Path $BackupDir ("$Label-$stamp.db" + $(if ($encrypt) { '.enc' } else { '' }))
 $leaf = Split-Path -Leaf $dest
 
-if (Get-Process -Name 'EhGezly.Api' -ErrorAction SilentlyContinue) {
+if (Test-EhGezlyApiRunning) {
     Write-Output 'EhGezly.Api is running: using SQLite online backup (consistent in WAL mode, no downtime).'
 }
 
 # ---- 1) Online backup + verification (temp file is published only after it verifies) ----
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-$raw = & $node $tool backup $Source $dest 2>&1 | Out-String
+$toolArgs = @($tool, 'backup', $Source, $dest)
+if ($encrypt) { $toolArgs += '--encrypt' }
+$raw = & $node @toolArgs 2>&1 | Out-String
 $code = $LASTEXITCODE
 $sw.Stop()
 $result = $null
@@ -99,12 +166,14 @@ if ($code -ne 0 -or -not $result -or -not $result.ok) {
 
 # ---- 2) Checksum sidecar for retention consistency and restore verification ----
 $sha = [string]$result.sha256
-Set-Content -LiteralPath ($dest + '.sha256') -Value ("{0}  {1}" -f $sha, $leaf) -Encoding ASCII
+$sidecarTmp = $dest + '.sha256.tmp-' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+Set-Content -LiteralPath $sidecarTmp -Value ("{0}  {1}" -f $sha, $leaf) -Encoding ASCII
+Move-Item -LiteralPath $sidecarTmp -Destination ($dest + '.sha256') -Force
 
 # ---- 3) Retention (only after a verified backup; only managed names inside $BackupDir) ----
 $removed = @()
 $managed = Get-ChildItem -LiteralPath $BackupDir -File |
-    Where-Object { $_.Name -match '^ehgezly-\d{8}-\d{6}(-\d{3})?\.db$' } |
+    Where-Object { $_.Name -match '^ehgezly-\d{8}-\d{6}(-\d{3})?(-[0-9a-f]{6})?\.db(\.enc)?$' } |
     Sort-Object Name -Descending
 if ($managed.Count -gt $Keep) {
     foreach ($f in ($managed | Select-Object -Skip $Keep)) {

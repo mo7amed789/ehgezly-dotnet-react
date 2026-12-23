@@ -30,7 +30,15 @@ if ($conn -notmatch '(?i)(?:Data\s+Source|DataSource)\s*=\s*([^;]+)') {
     throw 'ConnectionStrings__Default must be a SQLite Data Source connection string.'
 }
 $dbRel = $Matches[1].Trim().Trim('"')
-$dbPath = if ([System.IO.Path]::IsPathRooted($dbRel)) { [System.IO.Path]::GetFullPath($dbRel) } else { [System.IO.Path]::GetFullPath($dbRel) }
+# Resolve a relative Data Source against the API content root (repo layout),
+# NOT the caller's CWD — otherwise running from another directory could bypass
+# the live-Development-DB guard below or target an unintended database.
+$contentRoot = Join-Path $repoRoot 'backend\EhGezly.Api'
+$dbPath = if ([System.IO.Path]::IsPathRooted($dbRel)) {
+    [System.IO.Path]::GetFullPath($dbRel)
+} else {
+    [System.IO.Path]::GetFullPath((Join-Path $contentRoot $dbRel))
+}
 $livePath = [System.IO.Path]::GetFullPath((Join-Path $repoRoot 'backend\EhGezly.Api\ehgezly.db'))
 if ($dbPath -ieq $livePath -and -not $AllowLiveDevelopmentDatabase) {
     throw 'Refusing to run admin bootstrap against the live Development database. Use a disposable/production database path.'
@@ -46,7 +54,7 @@ if ([string]::IsNullOrWhiteSpace($Dll)) {
 if ([string]::IsNullOrWhiteSpace($Dll) -or -not (Test-Path -LiteralPath $Dll)) {
     throw 'Published EhGezly.Api.dll not found. Pass -Dll or run a Release build/publish first.'
 }
-$Dll = [System.IO.Path]::GetFullPath($Dll)
+$Dll = if ([System.IO.Path]::IsPathRooted($Dll)) { [System.IO.Path]::GetFullPath($Dll) } else { [System.IO.Path]::GetFullPath((Join-Path $repoRoot $Dll)) }
 
 & dotnet $Dll --bootstrap-admin
 if ($LASTEXITCODE -ne 0) { throw "Admin bootstrap failed with exit code $LASTEXITCODE" }

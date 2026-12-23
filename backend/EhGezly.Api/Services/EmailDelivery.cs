@@ -29,7 +29,7 @@ public sealed class EmailOptions
     public DateTime? ActivationUtc { get; set; }
 }
 
-public sealed record EmailMessage(string To, string Subject, string HtmlBody, string TextBody);
+public sealed record EmailMessage(string To, string Subject, string HtmlBody, string TextBody, string? MessageId = null);
 public sealed record EmailSendResult(bool Sent, string? ErrorCode = null);
 
 public interface IEmailSender
@@ -42,7 +42,14 @@ public sealed class CaptureEmailStore
     private readonly object _gate = new();
     private readonly List<EmailMessage> _messages = [];
     public IReadOnlyList<EmailMessage> Messages { get { lock (_gate) return _messages.ToArray(); } }
-    public void Add(EmailMessage message) { lock (_gate) _messages.Add(message); }
+    public void Add(EmailMessage message)
+    {
+        lock (_gate)
+        {
+            _messages.Add(message);
+            while (_messages.Count > 200) _messages.RemoveAt(0); // bounded capture store
+        }
+    }
 }
 
 public sealed class CaptureEmailSender(CaptureEmailStore store) : IEmailSender
@@ -88,6 +95,8 @@ public sealed class SmtpEmailSender(IOptions<EmailOptions> options, ILogger<Smtp
             BodyEncoding = Encoding.UTF8
         };
         mail.To.Add(new MailAddress(message.To));
+        if (!string.IsNullOrWhiteSpace(message.MessageId))
+            mail.Headers["Message-ID"] = $"<{message.MessageId}>";
         var html = AlternateView.CreateAlternateViewFromString(message.HtmlBody, Encoding.UTF8, "text/html");
         var text = AlternateView.CreateAlternateViewFromString(message.TextBody, Encoding.UTF8, "text/plain");
         mail.AlternateViews.Add(text);
@@ -110,7 +119,11 @@ public sealed class SmtpEmailSender(IOptions<EmailOptions> options, ILogger<Smtp
         catch (SmtpException ex)
         {
             logger.LogWarning("SMTP delivery failed with sanitized status {Status}", ex.StatusCode);
-            var permanent = (int)ex.StatusCode >= 500 && (int)ex.StatusCode <= 599;
+            var code = (int)ex.StatusCode;
+            // 503/552 and 4xx are transient; auth failure is a config problem to
+            // retry after fixing credentials, not a dead letter.
+            if (code == 535) return new EmailSendResult(false, "smtp_auth_failed");
+            var permanent = code is 550 or 551 or 553 or 554;
             return new EmailSendResult(false, permanent ? "smtp_rejected" : "smtp_provider_failure");
         }
         catch (OperationCanceledException)
@@ -155,15 +168,40 @@ public static class EmailTemplateRenderer
                  var text = english
                     ? $"Hello {user.FullName},\n\nUse this link to reset your password. It expires in 30 minutes:\n{url}\n\nIf you did not request this, ignore this message."
                     : $"مرحباً {user.FullName}،\n\nاستخدم هذا الرابط لإعادة تعيين كلمة المرور. تنتهي صلاحيته خلال 30 دقيقة:\n{url}\n\nإذا لم تطلب ذلك، فتجاهل هذه الرسالة.";
-                return (new EmailMessage(user.Email, subject, Html(subject, text, english), text), null);
+                return (new EmailMessage(user.Email, subject, Html(subject, text, english), text,
+                    $"ehgezly-outbox-{item.Id}@ehgezly.local"), null);
+            }
+
+            if (item.TemplateKey == "email_verification")
+            {
+                if (user.EmailConfirmed) return (null, "recipient_unavailable");
+                if (!payload.RootElement.TryGetProperty("issuedAtUtc", out var vIssuedJson) ||
+                    !vIssuedJson.TryGetDateTime(out var vIssuedAt) || user.EmailVerificationIssuedAtUtc is null ||
+                    PasswordResetService.NormalizeIssuedAtUtc(user.EmailVerificationIssuedAtUtc.Value) !=
+                    PasswordResetService.NormalizeIssuedAtUtc(vIssuedAt))
+                    return (null, "reset_superseded");
+                var vToken = resets.CreateEmailVerificationToken(user, vIssuedAt);
+                var vUrl = $"{options.PublicBaseUrl.TrimEnd('/')}/verify-email#token={Uri.EscapeDataString(vToken)}";
+                var vEnglish = item.Language == "en";
+                var vSubject = vEnglish ? "Verify your EhGezly email" : "تأكيد بريدك الإلكتروني في احجزلي";
+                var vText = vEnglish
+                    ? $"Hello {user.FullName},\n\nVerify your email using this link (valid 24 hours):\n{vUrl}"
+                    : $"مرحباً {user.FullName}،\n\nأكّد بريدك الإلكتروني من هذا الرابط (صالح 24 ساعة):\n{vUrl}";
+                return (new EmailMessage(user.Email, vSubject, Html(vSubject, vText, vEnglish), vText,
+                    $"ehgezly-outbox-{item.Id}@ehgezly.local"), null);
             }
 
             var title = payload.RootElement.TryGetProperty("title", out var titleJson) ? titleJson.GetString() : null;
             var body = payload.RootElement.TryGetProperty("body", out var bodyJson) ? bodyJson.GetString() : null;
-            if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(body))
+            if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(body) || body.Length > 20000)
                 return (null, "notification_payload_invalid");
-            var genericText = $"{title}\n\n{body}";
-            return (new EmailMessage(user.Email, title, Html(title, body, item.Language == "en"), genericText), null);
+            // Subject header injection guard: strip CRLF/control, cap length.
+            var cleanSubject = new string(title.Where(c => !char.IsControl(c)).ToArray()).Trim();
+            if (cleanSubject.Length == 0) return (null, "notification_payload_invalid");
+            if (cleanSubject.Length > 200) cleanSubject = cleanSubject[..200];
+            var genericText = $"{cleanSubject}\n\n{body}";
+            return (new EmailMessage(user.Email, cleanSubject, Html(cleanSubject, body, item.Language == "en"), genericText,
+                $"ehgezly-outbox-{item.Id}@ehgezly.local"), null);
         }
         catch (JsonException)
         {
@@ -186,20 +224,22 @@ public sealed class NotificationDeliveryService(
     TimeProvider? clock = null) : BackgroundService
 {
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
-    private DateTime? _lastSuccessUtc;
-    private string? _lastErrorCode;
-    private DateTime? _lastAttemptUtc;
-    private DateTime? _lastIterationUtc;
+    private long _lastSuccessTicks;
+    private volatile string? _lastErrorCode;
+    private long _lastAttemptTicks;
+    private long _lastIterationTicks;
+    private static DateTime? FromTicks(long ticks) =>
+        ticks == 0 ? null : new DateTime(ticks, DateTimeKind.Utc);
     private long _sentCount;
     private long _retryCount;
     private long _attemptCount;
-    public DateTime? LastSuccessUtc => _lastSuccessUtc;
+    public DateTime? LastSuccessUtc => FromTicks(Interlocked.Read(ref _lastSuccessTicks));
     public string? LastErrorCode => _lastErrorCode;
-    public DateTime? LastAttemptUtc => _lastAttemptUtc;
+    public DateTime? LastAttemptUtc => FromTicks(Interlocked.Read(ref _lastAttemptTicks));
     public long AttemptCount => Interlocked.Read(ref _attemptCount);
     public long SentCount => Interlocked.Read(ref _sentCount);
     public long RetryCount => Interlocked.Read(ref _retryCount);
-    public DateTime? LastIterationUtc => _lastIterationUtc;
+    public DateTime? LastIterationUtc => FromTicks(Interlocked.Read(ref _lastIterationTicks));
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -225,22 +265,43 @@ public sealed class NotificationDeliveryService(
     public async Task<int> RunOnceAsync(CancellationToken ct = default)
     {
         if (!configuration.GetValue("BackgroundJobs", true) || !options.Value.Enabled) return 0;
-        var delivered = 0;
+        // Rows created before activation must not sit invisible Pending forever.
+        if (options.Value.ActivationUtc is DateTime activation)
+        {
+            using var sweepScope = scopes.CreateScope();
+            var sweepDb = sweepScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            await sweepDb.NotificationOutbox
+                .Where(x => x.Status == "Pending" && x.CreatedAtUtc < activation)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.Status, "Suppressed")
+                    .SetProperty(x => x.LastErrorCode, "pre_activation"), ct);
+        }
         var batch = Math.Clamp(options.Value.BatchSize, 1, 100);
+        var claims = new List<(long Id, string LeaseId)>();
         for (var i = 0; i < batch && !ct.IsCancellationRequested; i++)
         {
             var claim = await ClaimAsync(ct);
             if (claim is null) break;
-            try { await DispatchAsync(claim.Value.Id, claim.Value.LeaseId, ct); }
-            catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
-            {
-                using var scope = scopes.CreateScope();
-                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-                await CompleteTerminalAsync(db, claim.Value.Id, claim.Value.LeaseId, "DeadLetter", "notification_payload_invalid", ct);
-            }
-            delivered++;
+            claims.Add(claim.Value);
         }
-        _lastIterationUtc = _clock.GetUtcNow().UtcDateTime;
+        using var gate = new SemaphoreSlim(4);
+        await Task.WhenAll(claims.Select(async claim =>
+        {
+            await gate.WaitAsync(ct);
+            try
+            {
+                try { await DispatchAsync(claim.Id, claim.LeaseId, ct); }
+                catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
+                {
+                    using var scope = scopes.CreateScope();
+                    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    await CompleteTerminalAsync(db, claim.Id, claim.LeaseId, "DeadLetter", "notification_payload_invalid", CancellationToken.None);
+                }
+            }
+            finally { gate.Release(); }
+        }));
+        var delivered = claims.Count;
+        Interlocked.Exchange(ref _lastIterationTicks, _clock.GetUtcNow().UtcDateTime.Ticks);
         return delivered;
     }
 
@@ -255,17 +316,22 @@ public sealed class NotificationDeliveryService(
             .Where(x => (x.Status == "Pending" && x.AvailableAtUtc <= now) ||
                         (x.Status == "Processing" && x.LeaseExpiresAtUtc != null && x.LeaseExpiresAtUtc <= now))
             .OrderBy(x => x.AvailableAtUtc).ThenBy(x => x.Id).FirstOrDefaultAsync(ct);
-        if (item is null) return null;
-        if (item.AttemptCount >= Math.Clamp(options.Value.MaxAttempts, 1, 20))
+        // Skip exhausted rows within the batch instead of head-of-line blocking.
+        for (var guard = 0; item is not null &&
+             item.AttemptCount >= Math.Clamp(options.Value.MaxAttempts, 1, 20) && guard < 50; guard++)
         {
             item.Status = "DeadLetter";
             item.LastErrorCode = "attempts_exhausted";
             item.LeaseId = null;
             item.LeaseExpiresAtUtc = null;
             await db.SaveChangesAsync(ct);
-            await tx.CommitAsync(ct);
-            return null;
+            item = await db.NotificationOutbox
+                .Where(x => options.Value.ActivationUtc == null || x.CreatedAtUtc >= options.Value.ActivationUtc)
+                .Where(x => (x.Status == "Pending" && x.AvailableAtUtc <= now) ||
+                            (x.Status == "Processing" && x.LeaseExpiresAtUtc != null && x.LeaseExpiresAtUtc <= now))
+                .OrderBy(x => x.AvailableAtUtc).ThenBy(x => x.Id).FirstOrDefaultAsync(ct);
         }
+        if (item is null) { await tx.CommitAsync(ct); return null; }
         var lease = Guid.NewGuid().ToString("N");
         item.Status = "Processing";
         item.LeaseId = lease;
@@ -285,13 +351,27 @@ public sealed class NotificationDeliveryService(
         var item = await db.NotificationOutbox.FirstOrDefaultAsync(x => x.Id == id, ct);
         if (item is null || item.Status != "Processing" || item.LeaseId != leaseId) return;
         var resets = scope.ServiceProvider.GetRequiredService<PasswordResetService>();
-        var suppressed = await SuppressionReasonAsync(db, item, ct);
+        using var earlyRenewCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var earlyRenew = RenewLeaseAsync(id, leaseId, earlyRenewCts.Token);
+        string? suppressed;
+        (EmailMessage? Message, string? ErrorCode) rendered;
+        try
+        {
+            suppressed = await SuppressionReasonAsync(db, item, ct);
+            rendered = suppressed is null
+                ? await EmailTemplateRenderer.RenderAsync(db, item, resets, options.Value, ct, _clock)
+                : (null, null);
+        }
+        finally
+        {
+            earlyRenewCts.Cancel();
+            try { await earlyRenew; } catch (OperationCanceledException) { }
+        }
         if (suppressed is not null)
         {
             await CompleteTerminalAsync(db, item.Id, leaseId, "Suppressed", suppressed, ct);
             return;
         }
-        var rendered = await EmailTemplateRenderer.RenderAsync(db, item, resets, options.Value, ct, _clock);
         if (rendered.Message is null)
         {
             await CompleteFailureAsync(db, item, leaseId, rendered.ErrorCode ?? "render_failed", permanent: true, ct);
@@ -316,13 +396,15 @@ public sealed class NotificationDeliveryService(
             try { await renewTask; } catch (OperationCanceledException) { }
         }
         Interlocked.Increment(ref _attemptCount);
-        _lastAttemptUtc = _clock.GetUtcNow().UtcDateTime;
+        Interlocked.Exchange(ref _lastAttemptTicks, _clock.GetUtcNow().UtcDateTime.Ticks);
         if (result.Sent)
         {
-            var completed = await CompleteSentAsync(db, id, leaseId, ct);
+            // SMTP already accepted: completion must not be cancelled into a resend.
+            var completed = await CompleteSentAsync(db, id, leaseId, CancellationToken.None);
             if (completed)
             {
-                _lastSuccessUtc = _clock.GetUtcNow().UtcDateTime;
+                Interlocked.Exchange(ref _lastSuccessTicks, _clock.GetUtcNow().UtcDateTime.Ticks);
+                _lastErrorCode = null;
                 Interlocked.Increment(ref _sentCount);
             }
             return;
@@ -335,8 +417,13 @@ public sealed class NotificationDeliveryService(
         string errorCode, bool permanent, CancellationToken ct)
     {
         var max = Math.Clamp(options.Value.MaxAttempts, 1, 20);
-        var terminal = permanent || item.AttemptCount >= max;
-        var delay = new[] { 60, 300, 900, 3600, 21600 }[Math.Min(Math.Max(item.AttemptCount - 1, 0), 4)];
+        // Disabled/unconfigured email is an operator state, not a delivery
+        // failure: pause 15 minutes without consuming an attempt.
+        var configPaused = errorCode is "email_disabled" or "smtp_not_configured" or "smtp_auth_failed";
+        var terminal = !configPaused && (permanent || item.AttemptCount >= max);
+        var baseDelay = configPaused ? 900
+            : new[] { 60, 300, 900, 3600, 21600 }[Math.Min(Math.Max(item.AttemptCount - 1, 0), 4)];
+        var delay = (int)(baseDelay * (0.8 + Random.Shared.NextDouble() * 0.4)); // jitter
         var now = _clock.GetUtcNow().UtcDateTime;
         var query = db.NotificationOutbox.Where(x => x.Id == item.Id && x.Status == "Processing" && x.LeaseId == leaseId);
         int affected;
@@ -350,12 +437,20 @@ public sealed class NotificationDeliveryService(
         }
         else
         {
-            affected = await query.ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.Status, "Pending")
-                .SetProperty(x => x.LastErrorCode, SanitizeErrorCode(errorCode))
-                .SetProperty(x => x.LeaseId, (string?)null)
-                .SetProperty(x => x.LeaseExpiresAtUtc, (DateTime?)null)
-                .SetProperty(x => x.AvailableAtUtc, now.AddSeconds(delay)), ct);
+            affected = configPaused
+                ? await query.ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.Status, "Pending")
+                    .SetProperty(x => x.LastErrorCode, SanitizeErrorCode(errorCode))
+                    .SetProperty(x => x.LeaseId, (string?)null)
+                    .SetProperty(x => x.LeaseExpiresAtUtc, (DateTime?)null)
+                    .SetProperty(x => x.AttemptCount, x => x.AttemptCount > 0 ? x.AttemptCount - 1 : 0)
+                    .SetProperty(x => x.AvailableAtUtc, now.AddSeconds(delay)), ct)
+                : await query.ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.Status, "Pending")
+                    .SetProperty(x => x.LastErrorCode, SanitizeErrorCode(errorCode))
+                    .SetProperty(x => x.LeaseId, (string?)null)
+                    .SetProperty(x => x.LeaseExpiresAtUtc, (DateTime?)null)
+                    .SetProperty(x => x.AvailableAtUtc, now.AddSeconds(delay)), ct);
         }
         if (affected > 0)
         {
@@ -395,6 +490,7 @@ public sealed class NotificationDeliveryService(
                 .SetProperty(x => x.Status, "Pending")
                 .SetProperty(x => x.AvailableAtUtc, _clock.GetUtcNow().UtcDateTime)
                 .SetProperty(x => x.LastErrorCode, "worker_cancelled")
+                .SetProperty(x => x.AttemptCount, x => x.AttemptCount > 0 ? x.AttemptCount - 1 : 0)
                 .SetProperty(x => x.LeaseId, (string?)null)
                 .SetProperty(x => x.LeaseExpiresAtUtc, (DateTime?)null));
     }
@@ -440,7 +536,7 @@ public sealed class NotificationDeliveryService(
             var currentOccurrence = TimeZoneInfo.ConvertTimeToUtc(local, zone);
             var now = _clock.GetUtcNow().UtcDateTime;
             var due = occurrence.AddHours(-offset);
-            if (currentOccurrence != occurrence || now < due || now >= due.AddMinutes(15))
+            if (currentOccurrence != occurrence || now < due || now >= due.AddHours(2) || now >= occurrence)
                 return "reminder_not_eligible";
             var enabled = await db.NotificationPreferences.Where(p => p.UserID == item.RecipientUserID)
                 .Select(p => (bool?)p.EmailRemindersEnabled).FirstOrDefaultAsync(ct) ?? true;
@@ -460,11 +556,12 @@ public sealed class NotificationDeliveryService(
         "email_disabled" or "smtp_not_configured" or "smtp_provider_failure" or "smtp_address_invalid" or
         "recipient_unavailable" or "reset_superseded" or "reset_expired" or "notification_payload_invalid" or
         "reminder_payload_invalid" or "reminder_not_eligible" or "updates_disabled" or "provider_failure" or
-        "worker_cancelled" or "provider_timeout" or "attempts_exhausted" or "smtp_rejected" => code,
+        "worker_cancelled" or "provider_timeout" or "attempts_exhausted" or "smtp_rejected" or
+        "smtp_auth_failed" or "pre_activation" => code,
         _ => "provider_failure"
     };
 
-    private static bool IsPermanent(string code) => code is "email_disabled" or "smtp_not_configured" or
+    private static bool IsPermanent(string code) => code is
         "smtp_address_invalid" or "recipient_unavailable" or "reset_superseded" or "reset_expired" or
         "notification_payload_invalid" or "reminder_payload_invalid" or "reminder_not_eligible" or
         "updates_disabled" or "smtp_rejected";

@@ -1,3 +1,9 @@
+# Disposable restore drill for an encrypted (.db.enc) or plaintext backup.
+# Encrypted artifacts need EHGEZLY_BACKUP_PASSPHRASE in the environment.
+# Drill minimum: an 8-migration backup (through Round 7B) can pass these
+# probes, but the current app refuses it as pending Round 8 until migrated;
+# a production restore target should carry all 9 migrations, restored with
+# its Data Protection keys archive from the same backup run.
 param(
     [Parameter(Mandatory=$true)][string]$Backup,
     [Parameter(Mandatory=$true)][string]$ExpectedSha256,
@@ -19,6 +25,6 @@ if ($result.migrations -contains $round7bMigration) {
         -not $c.historyInserted -or -not $c.milestoneInserted -or -not $c.milestonePending) {
         throw 'Restore drill failed: Round 7B case/milestone probe did not pass on the restored copy.'
     }
-    if ($result.migrations.Count -lt 8) { throw 'Restore drill failed: Round 7B backup must report all 8 migrations.' }
+    if ($result.migrations.Count -lt 8) { throw 'Restore drill failed: Round 7B backup must report at least the 8 migrations through Round 7B.' }
 }
 $result | ConvertTo-Json -Depth 8

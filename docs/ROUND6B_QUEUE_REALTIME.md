@@ -1,5 +1,9 @@
 # Round 6B — SignalR Queue Synchronization
 
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
+
 ## Scope and status
 
 Round 6B adds authenticated, privacy-safe SignalR notifications for queue changes. The Round 6A database remains the source of truth: the hub only distributes versioned snapshots after a successful commit, and clients reconcile through the REST queue endpoints on reconnect or version gaps. Round 6B does **not** add wait-time estimates, full queue dashboards, or a waiting-room display; those remain Round 6C/6D.

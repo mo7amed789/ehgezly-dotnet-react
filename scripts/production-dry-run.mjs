@@ -3,8 +3,18 @@
 // Uses only a new disposable SQLite DB under the OS temp dir and a loopback-only SMTP sink.
 // Never touches backend/EhGezly.Api/ehgezly.db or any external service.
 //
-// Usage: node scripts/production-dry-run.mjs
+// Usage: node scripts/production-dry-run.mjs [--write-doc] [--skip-browser] [--skip-backup]
+//   --write-doc    also overwrite docs/STAGE1_PRODUCTION_DRYRUN.md (default: print only)
+//   --skip-browser skip Playwright checks (also auto-skipped with a clear message
+//                  when Playwright/Chromium is not installed on this platform)
+//   --skip-backup  skip PowerShell backup scripts (also auto-skipped with a clear
+//                  message on non-Windows hosts without pwsh)
+// Test secrets come from EHGEZLY_DRYRUN_* env vars when set, otherwise they are
+// generated per run — no test password/JWT key is hardcoded in this file.
+// Runs on Node >=22.5; supported repo toolchain floor is >=22.13 (24 LTS
+// recommended — pinned eslint/vitest require ^22.13+).
 import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -20,6 +30,15 @@ const releaseDir = path.join(repo, 'release', 'ehgezly-api');
 const dll = path.join(releaseDir, 'EhGezly.Api.dll');
 const apiProj = path.join(repo, 'backend', 'EhGezly.Api', 'EhGezly.Api.csproj');
 const liveDb = path.resolve(repo, 'backend', 'EhGezly.Api', 'ehgezly.db');
+const args = new Set(process.argv.slice(2));
+const WRITE_DOC = args.has('--write-doc');
+const SKIP_BROWSER = args.has('--skip-browser');
+const SKIP_BACKUP = args.has('--skip-backup');
+const IS_WINDOWS = process.platform === 'win32';
+const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 5)) {
+  throw new Error(`Node >=22.5 required (24 LTS recommended); found ${process.versions.node}`);
+}
 const port = 5090;
 const base = `http://127.0.0.1:${port}`;
 if (!fs.existsSync(dll)) throw new Error('Published Release output missing. Run dotnet publish first.');
@@ -34,18 +53,29 @@ assert.notEqual(path.resolve(dbPath), liveDb);
 assert.ok(path.resolve(dbPath).startsWith(path.resolve(tmpRoot)));
 
 const ADMIN_EMAIL = 'admin.stage1@clinic.test';
-const ADMIN_PASSWORD = 'Stage1-Admin!Pass#2026';
 const DOCTOR_EMAIL = 'doctor.stage1@clinic.test';
-const DOCTOR_PASSWORD = 'Doctor-Stage1!Pass#2026';
 const RECEPTION_EMAIL = 'reception.stage1@clinic.test';
-const RECEPTION_PASSWORD = 'Reception-Stage1!Pass#2026';
 const PATIENT_EMAIL = 'patient.stage1@clinic.test';
-const PATIENT_PASSWORD = 'Patient-Stage1!Pass#2026';
-const PATIENT_NEW_PASSWORD = 'Patient-New!Pass#2026';
-const SMTP_PASSWORD = 'Loopback-Smtp!Pass#2026';
-const JWT_KEY = 'Stage1-DryRun-JwtKey-7Hq2!mZ9#xLp4@vRw8$nKc3^tYs6';
-const WRONG_PASSWORD = 'Wrong-Stage1-Password!';
-const RATE_WRONG_PASSWORD = 'RateLimit-Wrong!Pass#2026';
+// Env-supplied or per-run generated secrets (never hardcoded, never printed).
+function drySecret(envName, generate) {
+  const fromEnv = process.env[envName];
+  return fromEnv && fromEnv.length >= 12 ? fromEnv : generate();
+}
+const genPassword = () => `DryRun!${randomBytes(18).toString('base64url')}9a`;
+const ADMIN_PASSWORD = drySecret('EHGEZLY_DRYRUN_ADMIN_PASSWORD', genPassword);
+const DOCTOR_PASSWORD = drySecret('EHGEZLY_DRYRUN_DOCTOR_PASSWORD', genPassword);
+const DOCTOR_NEW_PASSWORD = drySecret('EHGEZLY_DRYRUN_DOCTOR_NEW_PASSWORD', genPassword);
+const RECEPTION_PASSWORD = drySecret('EHGEZLY_DRYRUN_RECEPTION_PASSWORD', genPassword);
+const RECEPTION_NEW_PASSWORD = drySecret('EHGEZLY_DRYRUN_RECEPTION_NEW_PASSWORD', genPassword);
+const PATIENT_PASSWORD = drySecret('EHGEZLY_DRYRUN_PATIENT_PASSWORD', genPassword);
+const PATIENT_NEW_PASSWORD = drySecret('EHGEZLY_DRYRUN_PATIENT_NEW_PASSWORD', genPassword);
+const SMTP_PASSWORD = drySecret('EHGEZLY_DRYRUN_SMTP_PASSWORD', genPassword);
+const JWT_KEY = drySecret('EHGEZLY_DRYRUN_JWT_KEY', () => randomBytes(48).toString('hex'));
+const WRONG_PASSWORD = genPassword();
+const RATE_WRONG_PASSWORD = genPassword();
+const REUSE_PASSWORD = genPassword();
+const RATE_PASSWORD = genPassword();
+const BACKUP_PASSPHRASE = drySecret('EHGEZLY_DRYRUN_BACKUP_PASSPHRASE', genPassword);
 const PHONE_DOCTOR = '01000000011';
 const PHONE_RECEPTION = '01000000012';
 const PHONE_PATIENT = '01000000013';
@@ -253,6 +283,8 @@ async function api(method, route, { token, body, headers = {}, expected = 200, b
   const response = await fetch(`${baseUrl}${route}`, {
     method,
     headers: {
+      'x-auth-mode': 'bearer',
+      'x-ehgezly-client': 'web',
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
       ...(token ? { authorization: `Bearer ${token}` } : {}),
       ...headers,
@@ -307,10 +339,10 @@ async function waitEmail(predicate, label, timeout = 15000) {
 // ---------------------------------------------------------------------------
 // 1) Explicit migrations + Round 7A/7B verification + admin bootstrap CLI
 // ---------------------------------------------------------------------------
-efUpdate(dbPath); // all eight migrations on a new disposable DB
+efUpdate(dbPath); // all nine migrations on a new disposable DB
 const mainInfo = dbTool(['verify', dbPath]);
 assert.equal(mainInfo.ok, true);
-assert.equal(mainInfo.migrations.length, 8);
+assert.equal(mainInfo.migrations.length, 9);
 assert.equal(mainInfo.round7aMigrated, true);
 assert.equal(mainInfo.round7bMigrated, true);
 assert.deepEqual(mainInfo.missingTables, []);
@@ -351,15 +383,15 @@ results.adminBootstrap = { weakPasswordRejected: true, firstRunCreated: true, se
 // ---------------------------------------------------------------------------
 // 2) Production fail-fast matrix (spawn actual published Release host)
 // ---------------------------------------------------------------------------
-efUpdate(pendingDb, '20261222155125_Round7ADoctorWorkspace'); // seven migrations only -> Round 7B pending
+efUpdate(pendingDb, '20261222155125_Round7ADoctorWorkspace'); // seven migrations only -> Round 7B + Round 8 pending
 const failFastCases = [
   ['missing-database', { ConnectionStrings__Default: `Data Source=${missingDb}` }, /does not exist/i],
   ['pending-migrations', { ConnectionStrings__Default: `Data Source=${pendingDb}` }, /pending EF Core migrations/i],
   ['jwt-missing', { Jwt__Key: '' }, /Jwt:Key/i],
   ['jwt-short', { Jwt__Key: 'short-key' }, /Jwt:Key/i],
-  ['jwt-development-default', { Jwt__Key: 'DEV-ONLY-CHANGE-ME-ehgezly-local-development-signing-key-0123456789' }, /Jwt:Key/i],
-  ['jwt-placeholder', { Jwt__Key: 'REPLACE_WITH_SECRET_MANAGER_VALUE_AT_LEAST_32_CHARACTERS' }, /Jwt:Key/i],
-  ['jwt-weak-variety', { Jwt__Key: 'a'.repeat(48) }, /Jwt:Key/i],
+  ['jwt-development-default', { Jwt__Key: 'DEV-ONLY-CHANGE-ME-' + 'x'.repeat(48) }, /Jwt:Key/i],
+  ['jwt-placeholder', { Jwt__Key: 'REPLACE_ME_' + 'y'.repeat(48) }, /Jwt:Key/i],
+  ['jwt-weak-variety', { Jwt__Key: 'a'.repeat(72) }, /Jwt:Key/i],
   ['simulated-online-enabled', { Payments__Provider: 'Simulated', Payments__OnlineEnabled: 'true' }, /simulated provider/i],
   ['demo-mode-true', { DemoMode: 'true' }, /DemoMode=true is not allowed/i],
   ['email-base-url-http', { Email__PublicBaseUrl: 'http://app.example.test' }, /Email:PublicBaseUrl/i],
@@ -380,7 +412,7 @@ for (const [name, overrides, pattern] of failFastCases) {
     const finish = (status, timedOut = false) => {
       if (done) return; done = true;
       clearTimeout(timer);
-      if (status === null) { spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); }
+      if (status === null) { if (IS_WINDOWS) spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); else child.kill('SIGKILL'); }
       resolve({ status, out, timedOut });
     };
     child.stdout.on('data', (d) => { out += d.toString(); });
@@ -404,6 +436,8 @@ const created = {};
 
 // Health, headers, HSTS via trusted loopback proxy, CORS
 const health = await api('GET', '/api/health');
+await api('GET', '/api/health/live');
+await api('GET', '/api/health/ready');
 assert.equal(health.json.status, 'ok'); assert.equal(health.json.db, 'ok');
 const root = await fetch(`${base}/`);
 const rootHeaders = Object.fromEntries(root.headers.entries());
@@ -535,7 +569,7 @@ const profiles = await api('GET', '/api/patients/mine', { token: patientToken })
 assert.equal(profiles.json.length, 1);
 created.patientId = profiles.json[0].id;
 const bookCash = await api('POST', '/api/appointments', { token: patientToken, body: {
-  sessionId: bookingSessionId, startMinutes: bookingStartMinutes, patientId: created.patientId, paymentMethod: 'Cash', visitReason: 'Stage1 cash booking',
+  sessionId: bookingSessionId, startMinutes: bookingStartMinutes, patientId: created.patientId, paymentMethod: 'Cash', visitReason: 'Stage1 cash booking', idempotencyKey: randomUUID(),
 } });
 created.appointmentId = bookCash.json.id;
 assert.ok(created.appointmentId > 0);
@@ -546,16 +580,31 @@ if (lateNightShift) {
   probe.close();
 }
 const onlineBook = await api('POST', '/api/appointments', { token: patientToken, body: {
-  sessionId: bookingSessionId, startMinutes: bookingStartMinutes + 30, patientId: created.patientId, paymentMethod: 'Online',
+  sessionId: bookingSessionId, startMinutes: bookingStartMinutes + 30, patientId: created.patientId, paymentMethod: 'Online', idempotencyKey: randomUUID(),
 }, expected: 503 });
 assert.equal(onlineBook.json.error, 'online_payments_disabled');
 const payOnline = await api('POST', `/api/appointments/${created.appointmentId}/pay-online`, { token: patientToken, body: { idempotencyKey: 'stage1-online-attempt' }, expected: 503 });
 assert.equal(payOnline.json.error, 'online_payments_disabled');
 results.e2e.onlineCheckoutDisabled = { book: onlineBook.status, payOnline: payOnline.status, error: 'online_payments_disabled' };
 
-// Staff logins
-doctorToken = (await api('POST', '/api/auth/login', { body: { email: DOCTOR_EMAIL, password: DOCTOR_PASSWORD } })).json.token;
-receptionToken = (await api('POST', '/api/auth/login', { body: { email: RECEPTION_EMAIL, password: RECEPTION_PASSWORD } })).json.token;
+// Staff logins. Admin-created staff have MustChangePassword=true: the first
+// login may only call /api/me, change-password, and logout until changed.
+async function staffLogin(email, password, newPassword) {
+  const login = await api('POST', '/api/auth/login', { body: { email, password } });
+  let token = login.json.token;
+  let cookie = login.headers.get('set-cookie');
+  if (login.json.user?.mustChangePassword) {
+    const changed = await api('POST', '/api/auth/change-password',
+      { token, body: { currentPassword: password, newPassword } });
+    token = changed.json.token ?? token;
+    cookie = changed.headers.get('set-cookie') ?? cookie;
+  }
+  return { token, cookie };
+}
+const doctorAuth = await staffLogin(DOCTOR_EMAIL, DOCTOR_PASSWORD, DOCTOR_NEW_PASSWORD);
+const receptionAuth = await staffLogin(RECEPTION_EMAIL, RECEPTION_PASSWORD, RECEPTION_NEW_PASSWORD);
+doctorToken = doctorAuth.token;
+receptionToken = receptionAuth.token;
 tokens.doctor = doctorToken; tokens.reception = receptionToken;
 
 // Loopback email receipt for the booking
@@ -580,12 +629,13 @@ created.deviceId = pairing.json.deviceId;
 created.pairingCode = pairing.json.code;
 const paired = await api('POST', '/api/display/pair', { body: { code: pairing.json.code } });
 created.displayToken = paired.json.token;
+const displayCookie = paired.headers.get('set-cookie');
 assert.equal(paired.json.sessionId, created.sessionId);
 const snapBefore = await api('GET', '/api/display/snapshot', { token: created.displayToken });
 assert.equal(snapBefore.json.sessionId, created.sessionId);
 
-const staffHub = await openHub(receptionToken, base);
-const displayHub = await openHub(created.displayToken, base);
+const staffHub = await openHub(receptionToken, base, receptionAuth.cookie);
+const displayHub = await openHub(created.displayToken, base, displayCookie);
 try {
   const staffSub = await staffHub.invoke('SubscribeSession', [created.sessionId]);
   assert.ok(staffSub && typeof staffSub === 'object');
@@ -833,13 +883,13 @@ results.e2e.cashCollection = { paid: true, appointmentId: created.appointmentId 
 // Password reset through loopback SMTP, single-use token
 const forgot = await api('POST', '/api/auth/forgot-password', { body: { email: PATIENT_EMAIL } });
 assert.equal(forgot.json.ok, true);
-const resetEmail = await waitEmail((m) => m.decoded.includes(PATIENT_EMAIL) && m.decoded.includes('reset-password?token='), 'password reset email');
-const resetToken = /reset-password\?token=([A-Za-z0-9_\-.%]+)/.exec(resetEmail.decoded)?.[1];
+const resetEmail = await waitEmail((m) => m.decoded.includes(PATIENT_EMAIL) && m.decoded.includes('reset-password#token='), 'password reset email');
+const resetToken = /reset-password#token=([A-Za-z0-9_\-.%]+)/.exec(resetEmail.decoded)?.[1];
 assert.ok(resetToken && resetToken.length > 30);
-assert.ok(resetEmail.decoded.includes('https://app.example.test/reset-password?token='), 'reset URL must use trusted HTTPS base');
+assert.ok(resetEmail.decoded.includes('https://app.example.test/reset-password#token='), 'reset URL must use trusted HTTPS base');
 const reset = await api('POST', '/api/auth/reset-password', { body: { token: resetToken, newPassword: PATIENT_NEW_PASSWORD } });
 assert.equal(reset.json.ok, true);
-const reuse = await api('POST', '/api/auth/reset-password', { body: { token: resetToken, newPassword: 'Reuse!Pass#2027' }, expected: 400 });
+const reuse = await api('POST', '/api/auth/reset-password', { body: { token: resetToken, newPassword: REUSE_PASSWORD }, expected: 400 });
 assert.equal(reuse.status, 400);
 const oldLogin = await api('POST', '/api/auth/login', { body: { email: PATIENT_EMAIL, password: PATIENT_PASSWORD }, expected: 401 });
 const newLogin = await api('POST', '/api/auth/login', { body: { email: PATIENT_EMAIL, password: PATIENT_NEW_PASSWORD } });
@@ -940,7 +990,7 @@ results.e2e.markerLeakScan = { views: Object.keys(leakViews).length + 1, migrati
 
 // Host log redaction scan (main host) before stopping
 let mainLogText = hostLogs.filter((l) => l.label === 'main').map((l) => l.stdout + l.stderr).join('\n');
-const allSecrets = [...new Set([JWT_KEY, SMTP_PASSWORD, ADMIN_PASSWORD, DOCTOR_PASSWORD, RECEPTION_PASSWORD,
+const allSecrets = [...new Set([JWT_KEY, SMTP_PASSWORD, ADMIN_PASSWORD, DOCTOR_PASSWORD, DOCTOR_NEW_PASSWORD, RECEPTION_PASSWORD, RECEPTION_NEW_PASSWORD, REUSE_PASSWORD, RATE_PASSWORD, BACKUP_PASSPHRASE,
   PATIENT_PASSWORD, PATIENT_NEW_PASSWORD, WRONG_PASSWORD, RATE_WRONG_PASSWORD,
   tokens.admin, tokens.doctor, tokens.reception, tokens.patientOld, tokens.patientNew,
   created.displayToken, created.pairingCode, resetToken, ...MARKERS])].filter(Boolean);
@@ -949,7 +999,7 @@ function assertSafeHostLog(label, text) {
     assert.ok(!text.includes(secret), `${label} log leaked a secret/marker`);
     assert.ok(!text.includes(encodeURIComponent(secret)), `${label} log leaked an encoded secret`);
   }
-  for (const bad of ['access_token=', 'reset-password?token=', 'EHGEZLY_BOOTSTRAP_ADMIN_PASSWORD']) {
+  for (const bad of ['access_token=', 'reset-password#token=', 'EHGEZLY_BOOTSTRAP_ADMIN_PASSWORD']) {
     assert.ok(!text.includes(bad), `${label} log leaked pattern ${bad}`);
   }
   return { leaked: 0, bytes: text.length };
@@ -977,9 +1027,9 @@ try {
   assert.equal(limited.json.error, 'rate_limited');
   const limitedRoutes = [];
   for (const [method, route, body] of [
-    ['POST', '/api/auth/register', { fullName: 'Rate Test', email: 'rate@clinic.test', phone: '01000000099', password: 'Rate!Pass#2026' }],
+    ['POST', '/api/auth/register', { fullName: 'Rate Test', email: 'rate@clinic.test', phone: '01000000099', password: RATE_PASSWORD }],
     ['POST', '/api/auth/forgot-password', { email: PATIENT_EMAIL }],
-    ['POST', '/api/auth/reset-password', { token: 'invalid', newPassword: 'Rate!Pass#2026' }],
+    ['POST', '/api/auth/reset-password', { token: 'invalid', newPassword: RATE_PASSWORD }],
     ['POST', '/api/display/pair', { code: 'ABCD-EFGH' }],
     ['POST', '/api/display/session', { code: 'ABCD-EFGH' }],
   ]) {
@@ -1010,39 +1060,53 @@ results.security.dataProtectionKeyFiles = keyFiles.length;
 // ---------------------------------------------------------------------------
 // 5) Browser CSP / RTL / LTR / overflow / cash-only UI checks (Playwright)
 // ---------------------------------------------------------------------------
-const browserHost = await startHost(productionEnv(dbPath), 'browser');
-try {
-  results.browser = await runBrowserChecks();
-  const browserLogText = hostLogs.filter((l) => l.label === 'browser').map((l) => l.stdout + l.stderr).join('\n');
-  results.logs.browserHost = assertSafeHostLog('browser host', browserLogText);
-} finally {
-  await stopHost(browserHost.child);
+if (SKIP_BROWSER) {
+  results.browser = { skipped: true, reason: '--skip-browser flag supplied' };
+  console.log('SKIP browser checks: --skip-browser flag supplied');
+} else {
+  const browserHost = await startHost(productionEnv(dbPath), 'browser');
+  try {
+    results.browser = await runBrowserChecks();
+    const browserLogText = hostLogs.filter((l) => l.label === 'browser').map((l) => l.stdout + l.stderr).join('\n');
+    results.logs.browserHost = assertSafeHostLog('browser host', browserLogText);
+  } finally {
+    await stopHost(browserHost.child);
+  }
 }
 
 // ---------------------------------------------------------------------------
 // 6) WAL-safe backup, off-host copy, disposable restore drill (disposable paths only)
 // ---------------------------------------------------------------------------
+const powershellCmd = IS_WINDOWS ? 'powershell.exe'
+  : (run('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major']).status === 0 ? 'pwsh' : null);
+if (SKIP_BACKUP || !powershellCmd) {
+  const reason = SKIP_BACKUP ? '--skip-backup flag supplied'
+    : `PowerShell backup scripts require Windows or pwsh; neither available on ${process.platform} — backup/off-host/restore checks SKIPPED, not verified`;
+  results.backup = { skipped: true, reason };
+  console.log(`SKIP backup checks: ${reason}`);
+} else {
+const backupEnv = { ...process.env, EHGEZLY_BACKUP_PASSPHRASE: BACKUP_PASSPHRASE };
 const backupDir = path.join(tmpRoot, 'backups');
 const offhostDir = path.join(tmpRoot, 'offhost');
 fs.mkdirSync(backupDir, { recursive: true }); fs.mkdirSync(offhostDir, { recursive: true });
-const localBackupRun = run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(repo, 'scripts', 'backup-db.ps1'),
-  '-Source', dbPath, '-BackupDir', backupDir, '-Keep', '3'], { cwd: repo, timeout: 60000 });
+const localBackupRun = run(powershellCmd, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(repo, 'scripts', 'backup-db.ps1'),
+  '-Source', dbPath, '-BackupDir', backupDir, '-Keep', '3'], { cwd: repo, timeout: 60000, env: backupEnv });
 assert.equal(localBackupRun.status, 0, `backup-db failed: ${localBackupRun.stdout}${localBackupRun.stderr}`);
-const localBackups = fs.readdirSync(backupDir).filter((f) => f.endsWith('.db'));
+const localBackups = fs.readdirSync(backupDir).filter((f) => f.endsWith('.db') || f.endsWith('.db.enc'));
 assert.equal(localBackups.length, 1);
-const offhostRun = run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(repo, 'scripts', 'backup-offhost.ps1'),
-  '-Database', dbPath, '-OffHostDirectory', offhostDir, '-Node', 'node'], { cwd: repo, timeout: 60000 });
+const offhostRun = run(powershellCmd, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(repo, 'scripts', 'backup-offhost.ps1'),
+  '-Database', dbPath, '-OffHostDirectory', offhostDir, '-Node', 'node'], { cwd: repo, timeout: 60000, env: backupEnv });
 assert.equal(offhostRun.status, 0, `backup-offhost failed: ${offhostRun.stdout}${offhostRun.stderr}`);
 const offhost = JSON.parse(offhostRun.stdout.trim().split(/\r?\n/).filter(Boolean).pop());
 assert.equal(offhost.ok, true);
-const restoreRun = run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(repo, 'scripts', 'restore-drill.ps1'),
-  '-Backup', offhost.offHostFile, '-ExpectedSha256', offhost.sha256, '-Node', 'node'], { cwd: repo, timeout: 60000 });
+const restoreRun = run(powershellCmd, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(repo, 'scripts', 'restore-drill.ps1'),
+  '-Backup', offhost.offHostFile, '-ExpectedSha256', offhost.sha256, '-Node', 'node'], { cwd: repo, timeout: 60000, env: backupEnv });
 assert.equal(restoreRun.status, 0, `restore-drill failed: ${restoreRun.stdout}${restoreRun.stderr}`);
 const drill = JSON.parse(restoreRun.stdout.slice(restoreRun.stdout.indexOf('{')));
 assert.equal(drill.ok, true);
 assert.equal(drill.cleanedUp, true);
 assert.equal(drill.migrationsOk, true);
-assert.equal(drill.migrations.length, 8);
+assert.equal(drill.migrations.length, 9);
 assert.equal(drill.integrity, 'ok');
 assert.equal(drill.foreignKeyViolations, 0);
 assert.equal(drill.round7aImmutability?.noteUpdateRejected, true);
@@ -1060,6 +1124,7 @@ results.backup = {
   round7aImmutability: drill.round7aImmutability, round7bCaseManagement: drill.round7bCaseManagement,
   cleanedUp: drill.cleanedUp,
 };
+}
 
 // ---------------------------------------------------------------------------
 // 7) Stop, verify no listener on port 5090, clean temp files, write summary doc
@@ -1074,25 +1139,33 @@ const portClosed = await new Promise((resolve) => {
 assert.equal(portClosed, true, 'port 5090 still listening after host stop');
 
 results.finishedAt = new Date().toISOString();
-results.cleanup = { port5090Closed: portClosed, hostsStopped: hosts.size === 0, tempRemoved: false, tempRoot: tmpRoot };
-writeDocReport(results);
-run('powershell.exe', ['-NoProfile', '-Command', `Remove-Item -LiteralPath '${tmpRoot}' -Recurse -Force -ErrorAction SilentlyContinue`], { timeout: 30000 });
-results.cleanup.tempRemoved = !fs.existsSync(tmpRoot);
+// Remove the disposable tree BEFORE recording/reporting cleanup, cross-platform,
+// so tempRemoved in the report is the real outcome (not always false).
+try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch { /* recorded below */ }
+results.cleanup = { port5090Closed: portClosed, hostsStopped: hosts.size === 0, tempRemoved: !fs.existsSync(tmpRoot) };
+delete results.tempRoot;
+if (WRITE_DOC) writeDocReport(results);
+else console.log('Docs not overwritten (pass --write-doc to refresh docs/STAGE1_PRODUCTION_DRYRUN.md).');
 console.log(JSON.stringify(results, null, 2));
 
 // ---------------------------------------------------------------------------
 // Helpers: SignalR raw WebSocket, browser, documentation writer
 // ---------------------------------------------------------------------------
-async function openHub(token, baseUrl) {
+async function openHub(token, baseUrl, cookie = null) {
+  // Cookie auth (ehgezly-auth / display session); access_token query strings
+  // are no longer accepted by the hub. Bearer header is the non-browser fallback.
+  const authHeaders = cookie
+    ? { cookie: cookie.split(';')[0] }
+    : { authorization: `Bearer ${token}` };
   const neg = await fetch(`${baseUrl}/hubs/queue/negotiate?negotiateVersion=1`, {
-    method: 'POST', headers: { authorization: `Bearer ${token}` },
+    method: 'POST', headers: authHeaders,
   });
   assert.ok(neg.ok, `SignalR negotiate failed: ${neg.status}`);
   const negJson = await neg.json();
   const id = negJson.connectionToken || negJson.connectionId;
   assert.ok(id, 'negotiate missing connection token');
-  const url = `ws://127.0.0.1:${new URL(baseUrl).port}/hubs/queue?id=${encodeURIComponent(id)}&access_token=${encodeURIComponent(token)}`;
-  const ws = new WebSocket(url);
+  const url = `ws://127.0.0.1:${new URL(baseUrl).port}/hubs/queue?id=${encodeURIComponent(id)}`;
+  const ws = new WebSocket(url, { headers: authHeaders });
   const events = [];
   const pending = new Map();
   let seq = 0;
@@ -1159,21 +1232,48 @@ async function openHub(token, baseUrl) {
 }
 
 async function runBrowserChecks() {
-  let playwright;
-  try {
-    playwright = require(path.join(process.env.APPDATA, 'npm', 'node_modules', '@playwright', 'cli', 'node_modules', 'playwright'));
-  } catch (e) {
-    throw new Error(`Playwright module not found: ${e.message}`);
+  let playwright = null;
+  const moduleCandidates = [
+    process.env.PLAYWRIGHT_MODULE,
+    'playwright',
+    process.env.APPDATA && path.join(process.env.APPDATA, 'npm', 'node_modules', '@playwright', 'cli', 'node_modules', 'playwright'),
+  ].filter(Boolean);
+  for (const candidate of moduleCandidates) {
+    try { playwright = require(candidate); break; } catch { /* try next */ }
   }
-  const playwrightRoot = path.join(process.env.LOCALAPPDATA, 'ms-playwright');
-  const executablePath = fs.existsSync(playwrightRoot)
-    ? fs.readdirSync(playwrightRoot)
+  if (!playwright) {
+    const reason = `Playwright module not found on ${process.platform} (set PLAYWRIGHT_MODULE or install playwright) - browser checks SKIPPED, not verified`;
+    console.log(`SKIP browser checks: ${reason}`);
+    return { skipped: true, reason };
+  }
+  const browserRoots = [
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'ms-playwright'),
+    path.join(os.homedir(), '.cache', 'ms-playwright'),
+    path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright'),
+  ].filter(Boolean);
+  const exeRelatives = [
+    path.join('chrome-win64', 'chrome.exe'),
+    path.join('chrome-linux', 'chrome'),
+    path.join('chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+  ];
+  let executablePath;
+  for (const root of browserRoots) {
+    if (!fs.existsSync(root)) continue;
+    executablePath = fs.readdirSync(root)
       .filter((name) => /^chromium-\d+$/.test(name))
       .sort().reverse()
-      .map((name) => path.join(playwrightRoot, name, 'chrome-win64', 'chrome.exe'))
-      .find((file) => fs.existsSync(file))
-    : undefined;
-  const browser = await playwright.chromium.launch({ headless: true, executablePath, args: ['--no-sandbox'] });
+      .flatMap((name) => exeRelatives.map((rel) => path.join(root, name, rel)))
+      .find((file) => fs.existsSync(file));
+    if (executablePath) break;
+  }
+  let browser;
+  try {
+    browser = await playwright.chromium.launch({ headless: true, executablePath, args: ['--no-sandbox'] });
+  } catch (e) {
+    const reason = `Playwright Chromium launch failed on ${process.platform}: ${String(e.message || e).slice(0, 200)} - browser checks SKIPPED, not verified`;
+    console.log(`SKIP browser checks: ${reason}`);
+    return { skipped: true, reason };
+  }
   const report = {
     consoleErrors: [], pageErrors: [], scenarios: [], expectedUnauthorizedProbes: [],
   };
@@ -1194,8 +1294,9 @@ async function runBrowserChecks() {
     });
     page.on('pageerror', (err) => report.pageErrors.push(`${page.url()}: ${err.message}`));
     if (token) {
-      await page.goto(base + '/', { waitUntil: 'domcontentloaded' });
-      await page.evaluate(([key, value]) => localStorage.setItem(key, value), ['ehgezly-token', token]);
+      // HttpOnly cookie auth: inject the session cookie; tokens are never
+      // stored in localStorage/sessionStorage by the app.
+      await context.addCookies([{ name: 'ehgezly-auth', value: token, url: base }]);
     }
     return { context, page };
   }

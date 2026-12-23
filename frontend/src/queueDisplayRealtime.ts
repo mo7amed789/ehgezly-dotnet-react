@@ -3,6 +3,7 @@ import * as signalR from '@microsoft/signalr';
 import {
   DisplayApiError,
   fetchDisplaySnapshot,
+  parseDisplaySnapshot,
   type QueueDisplaySnapshot,
 } from './api';
 import { decideQueueVersion } from './queueVersion';
@@ -51,7 +52,7 @@ function isDeniedHubError(error: unknown): boolean {
 export function useQueueDisplayRealtime(options: UseQueueDisplayRealtimeOptions): QueueDisplayRealtimeState {
   const { sessionId } = options;
   const callbacksRef = useRef(options);
-  callbacksRef.current = options;
+  useEffect(() => { callbacksRef.current = options; });
   const [status, setStatus] = useState<DisplayConnectionStatus>('Disconnected');
   const [nonce, setNonce] = useState(0);
   const versionRef = useRef<number | null>(null);
@@ -69,7 +70,6 @@ export function useQueueDisplayRealtime(options: UseQueueDisplayRealtimeOptions)
     let stopped = false;
     let accessDenied = false;
     let connection: signalR.HubConnection | null = null;
-    let pollTimer: number | undefined;
 
     const report = (next: DisplayConnectionStatus) => {
       if (stopped) return;
@@ -93,7 +93,11 @@ export function useQueueDisplayRealtime(options: UseQueueDisplayRealtimeOptions)
       callbacksRef.current.onSnapshot(payload);
     };
 
-    const resync = async () => {
+    let resyncInFlight: Promise<void> | null = null;
+    const resync = (): Promise<void> => {
+      // Dedupe concurrent resyncs (gap events + polling + visibility) (M4).
+      if (resyncInFlight) return resyncInFlight;
+      resyncInFlight = (async () => {
       if (stopped || accessDenied) return;
       try {
         const snapshot = await fetchDisplaySnapshot();
@@ -109,14 +113,19 @@ export function useQueueDisplayRealtime(options: UseQueueDisplayRealtimeOptions)
         adoptSnapshot(snapshot);
       } catch (error) {
         if (isAuthFailure(error)) deny();
+      } finally {
+        resyncInFlight = null;
       }
+      })();
+      return resyncInFlight;
     };
     resyncRef.current = () => { void resync(); };
 
     const subscribe = async (conn: signalR.HubConnection) => {
-      if (stopped || accessDenied || conn.state !== signalR.HubConnectionState.Connected) return;
+      if (stopped || accessDenied || conn.state !== 'Connected') return;
       try {
-        const snapshot = await conn.invoke<QueueDisplaySnapshot>('SubscribeDisplay', sessionId);
+        const snapshot = parseDisplaySnapshot(
+          await conn.invoke<unknown>('SubscribeDisplay', sessionId));
         if (stopped || accessDenied) return;
         if (!snapshot || snapshot.sessionId !== sessionId) {
           deny();
@@ -144,9 +153,11 @@ export function useQueueDisplayRealtime(options: UseQueueDisplayRealtimeOptions)
       .build();
     connection = conn;
 
-    conn.on(DISPLAY_EVENT, (payload: QueueDisplaySnapshot) => {
+    conn.on(DISPLAY_EVENT, (raw: unknown) => {
       if (stopped || accessDenied) return;
-      if (!payload || payload.sessionId !== sessionId) return;
+      let payload: QueueDisplaySnapshot;
+      try { payload = parseDisplaySnapshot(raw); } catch { return; }
+      if (payload.sessionId !== sessionId) return;
       const decision = decideQueueVersion(versionRef.current, payload.queueVersion);
       if (decision === 'ignore') return;
       if (decision === 'resync') {
@@ -195,7 +206,9 @@ export function useQueueDisplayRealtime(options: UseQueueDisplayRealtimeOptions)
       await subscribe(conn);
     })();
 
-    pollTimer = window.setInterval(() => { void resync(); }, POLL_MS);
+    const pollTimer = window.setInterval(() => {
+      if (conn.state !== 'Connected') void resync();
+    }, POLL_MS);
     const onVisible = () => { if (document.visibilityState === 'visible') void resync(); };
     document.addEventListener('visibilitychange', onVisible);
     const onOnline = () => { void resync(); };

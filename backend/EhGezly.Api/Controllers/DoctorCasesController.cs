@@ -24,8 +24,10 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
     private Task<int?> DoctorIdAsync() => DoctorScope.DoctorIdAsync(db, Uid);
 
     private static bool IsBusyOrConcurrency(Exception ex) =>
-        ex is DbUpdateConcurrencyException || ex is DbUpdateException ||
-        ex is SqliteException { SqliteErrorCode: 5 or 6 or 517 };
+        DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex);
+
+    private static string? MaskPhone(string? phone) =>
+        string.IsNullOrWhiteSpace(phone) || phone.Length <= 3 ? phone : "***" + phone[^3..];
 
     private async Task<CareCase?> OwnCaseAsync(int doctorId, int caseId) =>
         await DoctorScope.OwnCases(db, doctorId)
@@ -42,7 +44,7 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
 
     [HttpGet("cases")]
     public async Task<IActionResult> ListCases(int? clinicId = null, string? status = null,
-        string? priority = null, string? q = null)
+        string? priority = null, string? q = null, int? skip = null, int? take = null)
     {
         if (status is not null && status != "AttentionRequired" &&
             !CareCaseStates.All.Contains(status, StringComparer.Ordinal))
@@ -89,8 +91,10 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
         }
 
         var total = await query.CountAsync();
+        var (pageSkip, pageTake) = Pagination.From(HttpContext); _ = skip; _ = take;
+        Pagination.SetTotal(HttpContext, total);
         var rows = await query.OrderByDescending(c => c.UpdatedAtUtc).ThenByDescending(c => c.Id)
-            .Take(200).ToListAsync();
+            .Skip(pageSkip).Take(pageTake).ToListAsync();
         var caseIds = rows.Select(c => c.Id).ToList();
         var followUps = await db.CareFollowUps
             .Where(f => f.CareCaseId != null && caseIds.Contains(f.CareCaseId.Value))
@@ -104,17 +108,21 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
             .Where(n => n.CareCaseId != null && caseIds.Contains(n.CareCaseId.Value))
             .Select(n => new { CaseId = n.CareCaseId!.Value, n.Appointment.AppointmentDate }).ToListAsync();
 
+        var followUpsByCase = followUps.GroupBy(f => f.CaseId).ToDictionary(g => g.Key, g => g.ToList());
+        var milestonesByCase = milestones.GroupBy(m => m.CareCaseId).ToDictionary(g => g.Key, g => g.ToList());
+        var linkVisitsByCase = linkVisits.GroupBy(v => v.CareCaseId).ToDictionary(g => g.Key, g => g.ToList());
+        var noteVisitsByCase = noteVisits.GroupBy(v => v.CaseId).ToDictionary(g => g.Key, g => g.ToList());
         var items = rows.Select(c =>
         {
-            var caseFollowUps = followUps.Where(f => f.CaseId == c.Id).ToList();
+            var caseFollowUps = followUpsByCase.GetValueOrDefault(c.Id) ?? new();
             var active = caseFollowUps.Where(f => FollowUpStates.Active.Contains(f.Status, StringComparer.Ordinal)).ToList();
             var next = active.OrderBy(f => f.DueAtUtc).FirstOrDefault();
             var hasMissed = caseFollowUps.Any(f => f.Status is FollowUpStates.NeedsRescheduling or FollowUpStates.MissedAppointment);
             var hasOverdue = active.Any(f => f.DueAtUtc < now);
-            var pending = milestones.Where(m => m.CareCaseId == c.Id && m.Status == MilestoneStates.Pending).ToList();
+            var pending = (milestonesByCase.GetValueOrDefault(c.Id) ?? new()).Where(m => m.Status == MilestoneStates.Pending).ToList();
             var hasOverdueMilestone = pending.Any(m => m.TargetDate < today);
-            var visitDates = linkVisits.Where(v => v.CareCaseId == c.Id).Select(v => v.AppointmentDate)
-                .Concat(noteVisits.Where(v => v.CaseId == c.Id).Select(v => v.AppointmentDate));
+            var visitDates = (linkVisitsByCase.GetValueOrDefault(c.Id) ?? new()).Select(v => v.AppointmentDate)
+                .Concat((noteVisitsByCase.GetValueOrDefault(c.Id) ?? new()).Select(v => v.AppointmentDate));
             if (c.SourceAppointment is not null) visitDates = visitDates.Append(c.SourceAppointment.AppointmentDate);
             var lastVisit = visitDates.OrderByDescending(d => d).FirstOrDefault();
             var needsAttention = CareCaseStates.Active.Contains(c.Status, StringComparer.Ordinal) &&
@@ -122,7 +130,8 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
                  hasMissed || hasOverdue || hasOverdueMilestone);
             return new
             {
-                caseId = c.Id, patientId = c.PatientId, patientName = c.Patient.FullName, patientPhone = c.Patient.Phone,
+                // B-41: phone masked in bulk list; full number only in audited case detail.
+                caseId = c.Id, patientId = c.PatientId, patientName = c.Patient.FullName, patientPhone = MaskPhone(c.Patient.Phone),
                 clinicId = c.ClinicId, clinicName = c.Clinic.Name, doctorId = c.DoctorId, title = c.Label, status = c.Status,
                 priority = c.Priority, version = c.Version,
                 lastVisitDate = lastVisit == default ? null : DoctorScope.Day(lastVisit),
@@ -133,6 +142,9 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
                 closedAtUtc = DoctorScope.Utc(c.ClosedAtUtc)
             };
         }).ToList();
+        var auditEntry = Audit.Record(AuditActions.PiiListViewed, "CareCase", "list", AuditOutcomes.Success,
+            new Dictionary<string, object?> { ["count"] = items.Count, ["doctorId"] = doctorId });
+        await Audit.TrySaveStandaloneAsync(auditEntry);
         return Ok(new { clinics, items, total });
     }
 
@@ -147,24 +159,34 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
         var today = DateOnly.FromDateTime(CairoTime.FromUtc(now));
 
         var milestones = await db.CareCaseMilestones.Where(m => m.CareCaseId == caseId)
-            .OrderBy(m => m.TargetDate).ThenBy(m => m.Id).ToListAsync();
+            .OrderBy(m => m.TargetDate).ThenBy(m => m.Id).Take(200).ToListAsync();
         var encounterLinks = await db.CareCaseEncounterLinks.Where(l => l.CareCaseId == caseId)
-            .Include(l => l.Appointment).OrderBy(l => l.LinkedAtUtc).ToListAsync();
+            .Include(l => l.Appointment).OrderBy(l => l.LinkedAtUtc).Take(200).ToListAsync();
         var notes = await db.ClinicalNotes
             .Where(n => n.PatientId == careCase.PatientId && n.ClinicId == careCase.ClinicId &&
                 n.DoctorId == careCase.DoctorId &&
                 n.Appointment.DoctorClinic.IsActive && n.Appointment.DoctorClinic.Doctor.IsActive &&
                 n.Appointment.DoctorClinic.Clinic.IsActive &&
                 (n.CareCaseId == caseId || db.CareCaseNoteLinks.Any(l => l.CareCaseId == caseId && l.ClinicalNoteId == n.Id)))
-            .Include(n => n.Addenda).OrderBy(n => n.CreatedAtUtc).ToListAsync();
+            .Include(n => n.Addenda).OrderBy(n => n.CreatedAtUtc).Take(200).ToListAsync();
         var followUps = await DoctorScope.OwnFollowUps(db, doctorId.Value)
-            .Where(f => f.CareCaseId == caseId).OrderBy(f => f.DueAtUtc).ToListAsync();
+            .Where(f => f.CareCaseId == caseId).OrderBy(f => f.DueAtUtc).Take(200).ToListAsync();
         var followUpIds = followUps.Select(f => f.Id).ToList();
         var followUpEvents = await db.CareFollowUpEvents.Where(e => followUpIds.Contains(e.CareFollowUpId))
-            .OrderBy(e => e.CreatedAtUtc).ToListAsync();
+            .OrderBy(e => e.CreatedAtUtc).Take(500).ToListAsync();
         var history = await db.CareCaseHistories.Where(h => h.CareCaseId == caseId)
-            .OrderBy(h => h.CreatedAtUtc).ThenBy(h => h.Id).ToListAsync();
+            .OrderBy(h => h.CreatedAtUtc).ThenBy(h => h.Id).Take(500).ToListAsync();
 
+        // B-41: revalidate linked encounters against the case scope before exposing reason.
+        encounterLinks = encounterLinks.Where(l => l.Appointment.PatientID == careCase.PatientId &&
+            l.Appointment.ClinicID == careCase.ClinicId && l.Appointment.DoctorID == careCase.DoctorId).ToList();
+        var auditEntry = Audit.Record(AuditActions.ClinicalChartViewed, "CareCase", caseId.ToString(), AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["doctorId"] = doctorId, ["patientId"] = careCase.PatientId,
+                ["clinicId"] = careCase.ClinicId, ["careCaseId"] = caseId
+            });
+        await Audit.TrySaveStandaloneAsync(auditEntry);
         var timeline = new List<(DateTime AtUtc, int Order, object Item)>();
         foreach (var h in history)
             timeline.Add((DoctorScope.Utc(h.CreatedAtUtc), 0, new
@@ -293,6 +315,12 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
 
         var previousStatus = careCase.Status;
         var previousPriority = careCase.Priority;
+        var changedFields = new List<string>();
+        if (title != careCase.Label) changedFields.Add("title");
+        if (summary is not null && summary != careCase.Summary) changedFields.Add("summary");
+        if (plan is not null && plan != careCase.OngoingPlan) changedFields.Add("ongoingPlan");
+        if ((priority ?? careCase.Priority) != careCase.Priority) changedFields.Add("priority");
+        if ((request.Status ?? careCase.Status) != careCase.Status) changedFields.Add("status");
         var newStatus = request.Status ?? careCase.Status;
         var newPriority = priority ?? careCase.Priority;
         var now = NowUtc;
@@ -325,13 +353,14 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
                     CareCaseId = careCase.Id, EventType = "Updated", FromStatus = previousStatus,
                     ToStatus = newStatus, ActorUserId = Uid, CreatedAtUtc = now
                 });
-            Audit.Record(AuditActions.CareCaseUpdated, "CareCase", careCase.Id.ToString(), AuditOutcomes.Success,
+            var auditEntry = Audit.Record(AuditActions.CareCaseUpdated, "CareCase", careCase.Id.ToString(), AuditOutcomes.Success,
                 new Dictionary<string, object?>
                 {
                     ["careCaseId"] = careCase.Id, ["clinicId"] = careCase.ClinicId,
                     ["previousStatus"] = previousStatus, ["newStatus"] = newStatus,
                     ["previousPriority"] = previousPriority, ["newPriority"] = newPriority,
-                    ["version"] = careCase.Version
+                    ["version"] = careCase.Version,
+                    ["changedFields"] = changedFields.Count == 0 ? "none" : string.Join(":", changedFields)
                 });
             await db.SaveChangesAsync();
             await tx.CommitAsync();
@@ -356,7 +385,9 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
         var careCase = await OwnCaseAsync(doctorId.Value, caseId);
         if (careCase is null) return NotFound(new { error = "case_not_found" });
         if (careCase.Status != CareCaseStates.Closed) return Conflict(new { error = "case_not_closed" });
-        if (request?.Version is long expected && expected != careCase.Version)
+        if (request?.Version is not long expected)
+            return BadRequest(new { error = "case_version_required" });
+        if (expected != careCase.Version)
             return Conflict(new { error = "case_version_conflict" });
         var now = NowUtc;
         await using var tx = await db.Database.BeginTransactionAsync();
@@ -377,7 +408,7 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
                 ToStatus = CareCaseStates.Open, Outcome = string.IsNullOrWhiteSpace(reason) ? null : reason,
                 ActorUserId = Uid, CreatedAtUtc = now
             });
-            Audit.Record(AuditActions.CareCaseReopened, "CareCase", careCase.Id.ToString(), AuditOutcomes.Success,
+            var auditEntry = Audit.Record(AuditActions.CareCaseReopened, "CareCase", careCase.Id.ToString(), AuditOutcomes.Success,
                 new Dictionary<string, object?>
                 {
                     ["careCaseId"] = careCase.Id, ["clinicId"] = careCase.ClinicId,
@@ -406,6 +437,9 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
         if (string.IsNullOrWhiteSpace(title) || title.Length > 200) return BadRequest(new { error = "milestone_title_invalid" });
         var description = request.Description?.Trim();
         if (description is { Length: > 1000 }) return BadRequest(new { error = "milestone_description_too_long" });
+        var today0 = DateOnly.FromDateTime(CairoTime.FromUtc(NowUtc));
+        if (request.TargetDate < today0.AddYears(-1) || request.TargetDate > today0.AddYears(2))
+            return BadRequest(new { error = "milestone_target_date_invalid" });
         var doctorId = await DoctorIdAsync();
         if (doctorId is null) return NotFound(new { error = "case_not_found" });
         var careCase = await OwnCaseAsync(doctorId.Value, caseId);
@@ -427,7 +461,7 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
         {
             db.CareCaseMilestones.Add(milestone);
             await db.SaveChangesAsync();
-            Audit.Record(AuditActions.CareCaseMilestoneCreated, "CareCaseMilestone", milestone.Id.ToString(),
+            var auditEntry = Audit.Record(AuditActions.CareCaseMilestoneCreated, "CareCaseMilestone", milestone.Id.ToString(),
                 AuditOutcomes.Success,
                 new Dictionary<string, object?>
                 {
@@ -455,6 +489,12 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
             return BadRequest(new { error = "milestone_title_invalid" });
         if (request.Description is { Length: > 1000 })
             return BadRequest(new { error = "milestone_description_too_long" });
+        if (request.TargetDate is DateOnly td)
+        {
+            var today0 = DateOnly.FromDateTime(CairoTime.FromUtc(NowUtc));
+            if (td < today0.AddYears(-1) || td > today0.AddYears(2))
+                return BadRequest(new { error = "milestone_target_date_invalid" });
+        }
         var doctorId = await DoctorIdAsync();
         if (doctorId is null) return NotFound(new { error = "milestone_not_found" });
         var careCase = await OwnCaseAsync(doctorId.Value, caseId);
@@ -494,14 +534,26 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
             }
         }
         milestone.UpdatedAtUtc = now;
-        Audit.Record(AuditActions.CareCaseMilestoneChanged, "CareCaseMilestone", milestone.Id.ToString(),
+        var changed = new List<string>();
+        if (request.Title is not null) changed.Add("title");
+        if (request.Description is not null) changed.Add("description");
+        if (request.TargetDate is not null) changed.Add("targetDate");
+        if (request.LinkedAppointmentId is not null) changed.Add("linkedAppointmentId");
+        if (request.Status is not null && request.Status != previousStatus) changed.Add("status");
+        var auditEntry = Audit.Record(AuditActions.CareCaseMilestoneChanged, "CareCaseMilestone", milestone.Id.ToString(),
             AuditOutcomes.Success,
             new Dictionary<string, object?>
             {
                 ["milestoneId"] = milestone.Id, ["careCaseId"] = caseId, ["clinicId"] = careCase.ClinicId,
-                ["previousStatus"] = previousStatus, ["newStatus"] = milestone.Status
+                ["previousStatus"] = previousStatus, ["newStatus"] = milestone.Status,
+                ["changedFields"] = changed.Count == 0 ? "none" : string.Join(":", changed)
             });
-        await db.SaveChangesAsync();
+        try { await db.SaveChangesAsync(); }
+        catch (Exception ex) when (IsBusyOrConcurrency(ex))
+        {
+            db.ChangeTracker.Clear();
+            return Conflict(new { error = "milestone_concurrency_conflict" });
+        }
         var today = DateOnly.FromDateTime(CairoTime.FromUtc(now));
         return Ok(DoctorScope.MilestoneDto(milestone, today));
     }
@@ -524,7 +576,7 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
         {
             CareCaseId = caseId, AppointmentId = appointment.AppointmentID, LinkedByUserId = Uid, LinkedAtUtc = now
         });
-        Audit.Record(AuditActions.CareCaseLinked, "CareCase", caseId.ToString(), AuditOutcomes.Success,
+        var auditEntry = Audit.Record(AuditActions.CareCaseLinked, "CareCase", caseId.ToString(), AuditOutcomes.Success,
             new Dictionary<string, object?>
             {
                 ["careCaseId"] = caseId, ["appointmentId"] = appointment.AppointmentID, ["clinicId"] = careCase.ClinicId
@@ -560,7 +612,7 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
         {
             CareCaseId = caseId, ClinicalNoteId = note.Id, LinkedByUserId = Uid, LinkedAtUtc = NowUtc
         });
-        Audit.Record(AuditActions.CareCaseLinked, "CareCase", caseId.ToString(), AuditOutcomes.Success,
+        var auditEntry = Audit.Record(AuditActions.CareCaseLinked, "CareCase", caseId.ToString(), AuditOutcomes.Success,
             new Dictionary<string, object?>
             {
                 ["careCaseId"] = caseId, ["clinicalNoteId"] = note.Id, ["clinicId"] = careCase.ClinicId
@@ -584,13 +636,16 @@ public sealed class DoctorCasesController(AppDbContext db, TimeProvider clock, A
             f.Id == request.FollowUpId && f.PatientId == careCase.PatientId &&
             f.ClinicId == careCase.ClinicId && f.DoctorId == careCase.DoctorId);
         if (followUp is null) return NotFound(new { error = "follow_up_not_found" });
+        if (careCase.Status == CareCaseStates.Closed) return Conflict(new { error = "case_closed" });
+        if (followUp.Status is FollowUpStates.Completed or FollowUpStates.Cancelled)
+            return Conflict(new { error = "follow_up_terminal" });
         if (followUp.CareCaseId == caseId)
             return Ok(new { linked = true, alreadyLinked = true, followUpId = followUp.Id });
         if (followUp.CareCaseId is not null) return Conflict(new { error = "follow_up_linked_elsewhere" });
         if (careCase.Status == CareCaseStates.Closed) return Conflict(new { error = "case_closed" });
         followUp.CareCaseId = caseId;
         followUp.UpdatedAtUtc = NowUtc;
-        Audit.Record(AuditActions.CareCaseLinked, "CareCase", caseId.ToString(), AuditOutcomes.Success,
+        var auditEntry = Audit.Record(AuditActions.CareCaseLinked, "CareCase", caseId.ToString(), AuditOutcomes.Success,
             new Dictionary<string, object?>
             {
                 ["careCaseId"] = caseId, ["followUpId"] = followUp.Id, ["clinicId"] = careCase.ClinicId

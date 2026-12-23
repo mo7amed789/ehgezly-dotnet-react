@@ -1,12 +1,35 @@
-# Placeholder Caddy template. Replace app.example.invalid and point Caddy at the loopback API.
-# Caddy terminates TLS, supports WebSockets for SignalR (/hubs/queue) automatically, and must be
-# the only public listener. Configure the API with ForwardedHeaders__KnownProxies__0=127.0.0.1.
-# Access-log redaction: query values for access_token/token/code are removed before logging.
+# Placeholder Caddy template. Replace app.example.invalid with the real domain.
+# Caddy terminates TLS (automatic HTTPS once DNS points here), supports WebSockets
+# for SignalR (/hubs/queue) automatically, and must be the only public listener.
+#
+# Upstream: defaults to 127.0.0.1:5080 for a host install (API on loopback,
+# ForwardedHeaders__KnownProxies__0=127.0.0.1). The compose example sets
+# EHGEZLY_UPSTREAM=api:5080 and trusts the compose subnet via KnownNetworks.
+#
+# trusted_proxies: ONLY if Caddy itself sits behind a CDN/load balancer, add a
+# global options block to the MAIN Caddyfile, e.g.
+#   {
+#       servers {
+#           trusted_proxies static <cdn-or-lb-cidr-ranges>
+#       }
+#   }
+# and keep the API trusting only Caddy. Never trust all proxies: spoofed
+# X-Forwarded-For would break rate limits, audit IPs, and HSTS decisions.
+# Note: ASP.NET ForwardedHeaders reads X-Forwarded-For/Proto (which Caddy sets
+# itself); X-Real-IP below is for log correlation only and is not trusted by the API.
+#
+# Access-log redaction: Authorization/Cookie headers and access_token/token/code
+# query values are removed before logging (defense in depth — auth is cookie-based
+# and SignalR no longer accepts access_token query strings).
 #
 # Global options belong in the main Caddyfile; this site block can be imported from it.
 app.example.invalid {
 	encode zstd gzip
 
+	# Access log: in the compose example /var/log/caddy is the caddy-logs
+	# volume (survives recreation; Caddy rolls 10mb x 5 / 720h below). On a
+	# host install, create /var/log/caddy writable by the caddy user first,
+	# or Caddy fails to start; host forwarding/retention is an operator task.
 	log {
 		output file /var/log/caddy/ehgezly-access.log {
 			roll_size 10mb
@@ -31,16 +54,25 @@ app.example.invalid {
 		max_size 2MB
 	}
 
+	# The API emits the Content-Security-Policy; do NOT add a second CSP here —
+	# browsers enforce the intersection of multiple CSP headers and a stale copy
+	# would break the app. Frame protection is repeated as defense in depth.
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		-Server
 	}
 
-	reverse_proxy 127.0.0.1:5080 {
+	reverse_proxy {$EHGEZLY_UPSTREAM:127.0.0.1:5080} {
 		# Caddy sets X-Forwarded-For / X-Forwarded-Proto itself; do not pass untrusted client values.
 		header_up X-Real-IP {remote_host}
+		# Long-lived SignalR connections: do not cut idle WebSockets/long-polling early.
+		transport http {
+			read_timeout 3600s
+			write_timeout 3600s
+		}
 	}
 }

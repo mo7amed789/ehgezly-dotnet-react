@@ -1,5 +1,9 @@
 # EhGezly Round 4.1 Verification
 
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
+
 Round 4.1 was verified with disposable SQLite databases, the real EF migrations, the real hosted
 notification worker, deterministic capture senders, controlled clocks, and private loopback Kestrel
 hosts. No real or local SMTP server was used.

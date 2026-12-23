@@ -23,6 +23,7 @@ public sealed class QueueHub(
     TimeProvider clock,
     ILogger<QueueHub> logger,
     QueueDisplayConnections displayConnections,
+    QueueConnectionRegistry registry,
     IOptions<QueueDisplayOptions> displayOptions) : Hub
 {
     public override async Task OnConnectedAsync()
@@ -53,6 +54,7 @@ public sealed class QueueHub(
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
         displayConnections.Remove(Context.ConnectionId);
+        registry.RemoveConnection(Context.ConnectionId);
         await base.OnDisconnectedAsync(exception);
     }
 
@@ -74,13 +76,18 @@ public sealed class QueueHub(
 
         // Reuse the queue engine (same rules as REST); creates the queue row on first access.
         await new QueueService(db, clock).GetOrCreateAsync(sessionId);
+        if (registry.CountForConnection(Context.ConnectionId) >= 20)
+            throw new HubException("queue_subscription_limit");
         await Groups.AddToGroupAsync(Context.ConnectionId, QueueGroups.Staff(sessionId));
+        registry.Add(new QueueConnectionRegistry.Subscription(
+            Context.ConnectionId, uid, "staff", sessionId, null));
         return await QueueRealtimePayloads.BuildStaffSnapshotAsync(db, sessionId)
             ?? throw new HubException("queue_not_found");
     }
 
     public async Task UnsubscribeSession(int sessionId)
     {
+        registry.Remove(Context.ConnectionId, "staff", sessionId);
         await Groups.RemoveFromGroupAsync(Context.ConnectionId, QueueGroups.Staff(sessionId));
     }
 
@@ -95,7 +102,14 @@ public sealed class QueueHub(
         if (!await QueueRealtimePayloads.PatientOwnsAppointmentAsync(db, appointmentId, uid))
             throw new HubException("queue_subscription_forbidden");
 
+        if (registry.CountForConnection(Context.ConnectionId) >= 20)
+            throw new HubException("queue_subscription_limit");
+        var sessionId = await db.Appointments.AsNoTracking()
+            .Where(a => a.AppointmentID == appointmentId).Select(a => a.SessionID)
+            .SingleOrDefaultAsync(Context.ConnectionAborted);
         await Groups.AddToGroupAsync(Context.ConnectionId, QueueGroups.Patient(appointmentId));
+        registry.Add(new QueueConnectionRegistry.Subscription(
+            Context.ConnectionId, uid, "patient", sessionId, appointmentId));
         var payload = await QueueRealtimePayloads.BuildPatientEntryPayloadAsync(db, appointmentId, uid);
         // Subscribing before check-in is allowed; the patient then receives the check-in update.
         return payload ?? new
@@ -114,6 +128,7 @@ public sealed class QueueHub(
 
     public async Task UnsubscribeAppointment(int appointmentId)
     {
+        registry.Remove(Context.ConnectionId, "patient", appointmentId);
         await Groups.RemoveFromGroupAsync(Context.ConnectionId, QueueGroups.Patient(appointmentId));
     }
 
@@ -157,9 +172,13 @@ public sealed class QueueHub(
         var idText = Context.User?.FindFirstValue(ClaimTypes.NameIdentifier) ?? Context.UserIdentifier;
         var uid = int.TryParse(idText, out var value) ? value : 0;
         if (uid <= 0) return null;
-        var active = await db.Users.AsNoTracking()
-            .Where(x => x.UserID == uid).Select(x => x.IsActive).SingleOrDefaultAsync();
-        return active ? uid : null;
+        var row = await db.Users.AsNoTracking()
+            .Where(x => x.UserID == uid).Select(x => new { x.IsActive, x.SecurityStamp })
+            .SingleOrDefaultAsync();
+        // B-02/B-08: stamp rotation revokes hub access too.
+        var stamp = Context.User?.FindFirstValue("sst");
+        return row is { IsActive: true } && stamp is not null &&
+               string.Equals(stamp, row.SecurityStamp, StringComparison.Ordinal) ? uid : null;
     }
 
     private async Task<int> RequireActiveUserIdAsync()
@@ -178,8 +197,10 @@ public sealed class QueueHub(
     {
         var user = Context.User!;
         if (user.IsInRole("PlatformAdmin")) return true;
-        if (user.IsInRole("Doctor"))
-            return session.DoctorClinic.Doctor.UserID == uid;
+        // B-28 union scope.
+        if (user.IsInRole("Doctor") && session.DoctorClinic.Doctor.UserID == uid &&
+            session.DoctorClinic.Doctor.IsActive && session.DoctorClinic.IsActive)
+            return true;
         if (user.IsInRole("Receptionist"))
         {
             var clinicIds = await Mapping.ReceptionistClinicIds(db, uid);

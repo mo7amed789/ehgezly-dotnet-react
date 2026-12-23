@@ -67,7 +67,8 @@ public sealed class Round5APaymentTests
         Assert.Equal(2, payments.Count);
         Assert.Contains(payments, x => x.Purpose == PaymentModels.BookingDeposit && x.Amount == 50m);
         Assert.Contains(payments, x => x.Purpose == PaymentModels.ClinicBalance && x.Amount == 450m);
-        Assert.Equal(409, (await Result(await receptionist.PayCash(id))).Status);
+        // Round 8 (B-33): paying an already-settled appointment is an idempotent replay.
+        Assert.Equal(200, (await Result(await receptionist.PayCash(id))).Status);
     }
 
     [Fact]
@@ -117,7 +118,7 @@ public sealed class Round5APaymentTests
         Assert.Equal(200, bookStatus);
         var id = body!.Value.GetProperty("id").GetInt32();
         var controller = Appointments(db, PatientUserId, "Patient");
-        Assert.Equal(200, (await Result(await controller.PayOnline(id, new Dtos.PayOnlineDto { IdempotencyKey = "event-1" }))).Status);
+        Assert.Equal(200, (await Result(await controller.PayOnline(id, new Dtos.PayOnlineDto { IdempotencyKey = "event-key-1" }))).Status);
         var eventRow = await db.PaymentProviderEvents.SingleAsync();
         var payments = await db.Payments.CountAsync(x => x.AppointmentID == id && x.PaymentStatusID == Lookup.PayPaid);
         var notificationCount = await db.Notifications.CountAsync(x => x.RelatedAppointmentID == id);
@@ -132,7 +133,8 @@ public sealed class Round5APaymentTests
             eventRow.MerchantReference, eventRow.ProviderOrderReference, "Succeeded", eventRow.AmountMinor + 1, eventRow.Currency);
         var rejected = await new PaymentReconciliationService(db, TimeProvider.System)
             .ApplyAsync(mismatch, new AuditService(db, null));
-        Assert.Equal("Rejected", rejected.ProcessingStatus);
+        // Round 8 (B-15): captured-but-unmatched funds need reconciliation, not silent rejection.
+        Assert.Equal("RequiresReconciliation", rejected.ProcessingStatus);
         Assert.Equal("amount_mismatch", rejected.FailureCode);
     }
 

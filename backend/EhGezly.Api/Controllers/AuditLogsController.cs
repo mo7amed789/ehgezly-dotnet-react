@@ -17,7 +17,7 @@ namespace EhGezly.Api.Controllers;
 [ApiController]
 [Route("api/admin/audit-logs")]
 [Authorize(Roles = "PlatformAdmin")]
-public class AuditLogsController(AppDbContext db) : ControllerBase
+public class AuditLogsController(AppDbContext db, AuditService? audit = null) : ControllerBase
 {
     public const int DefaultPageSize = 25;
     public const int MaxPageSize = 100;
@@ -86,6 +86,12 @@ public class AuditLogsController(AppDbContext db) : ControllerBase
             : await q.OrderByDescending(x => x.OccurredAtUtc).ThenByDescending(x => x.Id)
                 .Skip((int)skip).Take(size).ToListAsync();
 
+        // B-47: reading the audit trail is itself audited.
+        var auditSvc = audit ?? AuditService.ForHttp(db, HttpContext);
+        var auditEntry = auditSvc.Record(AuditActions.AuditLogViewed, "AuditLog", "list", AuditOutcomes.Success,
+            new Dictionary<string, object?> { ["count"] = rows.Count });
+        await auditSvc.TrySaveStandaloneAsync(auditEntry);
+        Pagination.SetTotal(HttpContext, total);
         return Ok(new
         {
             page = currentPage,
@@ -130,17 +136,57 @@ public class AuditLogsController(AppDbContext db) : ControllerBase
         details = ParseDetails(x.DetailsJson),
     };
 
-    private static JsonElement? ParseDetails(string? json)
+    // B-47: re-sanitize on read — legacy rows may contain keys/values that would
+    // not pass today's write allowlist. Only known-safe keys and scalar values pass.
+    private static readonly HashSet<string> SafeDetailKeys = new(StringComparer.Ordinal)
+    {
+        "accountFound", "adopted", "added", "amount", "appointmentId", "clinicId", "date",
+        "dayOfWeek", "doctorId", "endTime", "endpoint", "entityId", "errorCode", "exceptionId",
+        "addendumId", "expiredCount", "isActive", "isAvailable", "isVisible", "job", "kept",
+        "maxPatients", "method", "newAppointmentId", "newStatus", "paymentId", "paymentStatus",
+        "previousStatus", "refundId", "refundType", "refundedAmount", "removed", "scheduleId",
+        "sessionId", "slotDurationMinutes", "startTime", "targetRole", "targetUserId", "trigger",
+        "updated", "ticketNumber", "careCaseId", "clinicalNoteId", "followUpId", "version",
+        "count", "patientId", "milestoneId", "reopenCount", "previousPriority", "newPriority",
+        "changedFields"
+    };
+
+    private static object? ParseDetails(string? json)
     {
         if (string.IsNullOrWhiteSpace(json)) return null;
         try
         {
             using var doc = JsonDocument.Parse(json);
-            return doc.RootElement.Clone();
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            var safe = new Dictionary<string, object?>();
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (!SafeDetailKeys.Contains(prop.Name)) continue;
+                safe[prop.Name] = prop.Value.ValueKind switch
+                {
+                    JsonValueKind.Number when prop.Value.TryGetInt64(out var n) => n,
+                    JsonValueKind.Number => prop.Value.GetDecimal(),
+                    JsonValueKind.True => true,
+                    JsonValueKind.False => false,
+                    JsonValueKind.Null => null,
+                    JsonValueKind.String => SanitizeValue(prop.Value.GetString()),
+                    _ => null
+                };
+            }
+            return safe;
         }
         catch (JsonException)
         {
             return null;
         }
+    }
+
+    private static string? SanitizeValue(string? value)
+    {
+        if (value is null) return null;
+        if (value.Length > 80 || value.Contains('@') || value.Contains("eyJ", StringComparison.Ordinal) ||
+            value.Any(char.IsControl))
+            return "[redacted]";
+        return value;
     }
 }

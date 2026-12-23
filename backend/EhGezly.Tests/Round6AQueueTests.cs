@@ -196,7 +196,7 @@ public sealed class Round6AQueueTests
         var wrongOwner = TestKit.As(new QueuesController(db, TimeProvider.System), AdminUserId + 99, "Patient");
         Assert.Equal(404, (await Result(await wrongOwner.Mine(appointment))).Status);
         var unrelatedDoctor = TestKit.As(new QueuesController(db, TimeProvider.System), DoctorUserId + 99, "Doctor");
-        Assert.Equal(403, (await Result(await unrelatedDoctor.Get(session))).Status);
+        Assert.Equal(404, (await Result(await unrelatedDoctor.Get(session))).Status); // existence-hiding since Round 8
         Assert.Equal(ClinicQueueStates.Waiting, entry.Status);
     }
 
@@ -384,7 +384,7 @@ public sealed class Round6AQueueTests
         Assert.Equal(12, laterEstimate.GetProperty("minWaitMinutes").GetInt32());
         Assert.Equal(17, laterEstimate.GetProperty("expectedWaitMinutes").GetInt32());
         Assert.Equal(22, laterEstimate.GetProperty("maxWaitMinutes").GetInt32());
-        Assert.Equal("high", laterEstimate.GetProperty("confidence").GetString());
+        Assert.Equal("medium", laterEstimate.GetProperty("confidence").GetString()); // high needs >=50 samples since Round 8 (B-49)
         Assert.Equal(await QueueVersion(db, session), laterEstimate.GetProperty("queueVersion").GetInt64());
         Assert.Equal(now.UtcDateTime, laterEstimate.GetProperty("generatedAtUtc").GetDateTime());
 
@@ -580,9 +580,10 @@ public sealed class Round6AQueueTests
                 WHEN NEW.Action = 'queue.ticket_issued'
                 BEGIN SELECT RAISE(ABORT, 'injected queue audit failure'); END;
                 """);
-            var error = await Assert.ThrowsAsync<ApiException>(() =>
+            // Audit trigger abort is a constraint failure, not a concurrency conflict:
+            // it surfaces as DbUpdateException and the whole check-in rolls back.
+            await Assert.ThrowsAsync<DbUpdateException>(() =>
                 new QueueService(db, new FixedClock(instant)).CheckInAsync(appointmentId, Audit(db)));
-            Assert.Equal("queue_concurrency_conflict", error.Message);
             Assert.Equal(Lookup.Confirmed, await db.Appointments.Where(x => x.AppointmentID == appointmentId)
                 .Select(x => x.BookingStatusID).SingleAsync());
             Assert.Equal(0, await db.QueueEntries.CountAsync());

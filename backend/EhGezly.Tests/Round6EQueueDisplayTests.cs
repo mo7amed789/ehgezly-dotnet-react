@@ -44,7 +44,8 @@ public sealed class Round6EQueueDisplayTests
             var session = new DoctorSession
             {
                 DoctorID = Doctor1, ClinicID = Clinic1, SessionDate = CairoTime.Today,
-                StartTime = start ?? new TimeOnly(9, 0), EndTime = end ?? new TimeOnly(21, 0),
+                // 09:01 avoids the seeded 09:00 slot (unique session-slot index, Round 8).
+                StartTime = start ?? new TimeOnly(9, 1), EndTime = end ?? new TimeOnly(21, 0),
                 MaxPatients = 30, IsActive = true
             };
             db.DoctorSessions.Add(session);
@@ -803,7 +804,7 @@ public sealed class Round6EQueueDisplayTests
                 await migrator.MigrateAsync("20261221200522_Round6AClinicQueues");
                 Assert.Equal(new[] { "20261221200522_Round6AClinicQueues" },
                     (await db.Database.GetAppliedMigrationsAsync()).TakeLast(1).ToArray());
-                await Seed.RunAsync(db);
+                await TestKit.SeedLegacyDemoRowsAsync(db);
                 var sessionId = await db.DoctorSessions.OrderBy(x => x.SessionID).Select(x => x.SessionID).FirstAsync();
                 // Raw SQL against the Round 6A schema (the current EF model already has the new column).
                 await db.Database.ExecuteSqlInterpolatedAsync($"""
@@ -815,8 +816,9 @@ public sealed class Round6EQueueDisplayTests
 
             await using (var db = new AppDbContext(options))
             {
+                var upgraded = await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true);
                 Assert.Equal(new[] { "20261222111050_Round6EDisplayAuth", "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement" },
-                    await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true));
+                    upgraded.Take(3).ToArray());
                 var queue = await db.SessionQueues.AsNoTracking().SingleAsync();
                 Assert.Equal(3, queue.Version);
                 Assert.Equal(4, queue.NextTicketNumber);

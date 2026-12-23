@@ -22,9 +22,7 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
     private AuditService Audit => audit ?? AuditService.ForHttp(db, HttpContext);
     private DateTime NowUtc => clock.GetUtcNow().UtcDateTime;
     private Task<int?> DoctorIdAsync() => DoctorScope.DoctorIdAsync(db, Uid);
-    private static bool IsBusyOrConcurrency(Exception ex) =>
-        ex is DbUpdateConcurrencyException || ex is DbUpdateException ||
-        ex is SqliteException { SqliteErrorCode: 5 or 6 or 517 };
+    private static bool IsBusyOrConcurrency(Exception ex) => DbErrors.IsTransientConflict(ex);
     private static DateTimeOffset UtcOffset(DateTime value) =>
         new(DateTime.SpecifyKind(value, DateTimeKind.Utc));
 
@@ -33,8 +31,9 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
     {
         var doctorId = await DoctorIdAsync();
         if (doctorId is null) return NotFound(new { error = "patient_not_found" });
-        var hasEncounter = await DoctorScope.OwnAppointments(db, doctorId.Value).AnyAsync(a => a.PatientID == patientId);
-        if (!hasEncounter) return NotFound(new { error = "patient_not_found" });
+        // B-11: brief requires a met encounter; content limited to met clinics.
+        var metClinicIds = await DoctorScope.MetClinicIdsAsync(db, doctorId.Value, patientId);
+        if (metClinicIds.Count == 0) return NotFound(new { error = "patient_not_found" });
         var patient = await db.Patients.Where(p => p.PatientID == patientId && p.IsActive)
             .Select(p => new { id = p.PatientID, name = p.FullName }).SingleOrDefaultAsync();
         if (patient is null) return NotFound(new { error = "patient_not_found" });
@@ -42,20 +41,20 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
         var now = NowUtc;
         var today = DateOnly.FromDateTime(CairoTime.FromUtc(now));
         var cases = await DoctorScope.OwnCases(db, doctorId.Value)
-            .Where(c => c.PatientId == patientId).Include(c => c.Clinic)
-            .OrderByDescending(c => c.UpdatedAtUtc).ToListAsync();
+            .Where(c => c.PatientId == patientId && metClinicIds.Contains(c.ClinicId)).Include(c => c.Clinic)
+            .OrderByDescending(c => c.UpdatedAtUtc).Take(100).ToListAsync();
         var activeCases = cases.Where(c => CareCaseStates.Active.Contains(c.Status, StringComparer.Ordinal)).ToList();
         var activeCaseIds = activeCases.Select(c => c.Id).ToList();
         var milestones = await db.CareCaseMilestones
             .Where(m => activeCaseIds.Contains(m.CareCaseId) && m.Status == MilestoneStates.Pending)
-            .OrderBy(m => m.TargetDate).ThenBy(m => m.Id).ToListAsync();
+            .OrderBy(m => m.TargetDate).ThenBy(m => m.Id).Take(200).ToListAsync();
         var followUps = await DoctorScope.OwnFollowUps(db, doctorId.Value)
-            .Where(f => f.PatientId == patientId &&
+            .Where(f => f.PatientId == patientId && metClinicIds.Contains(f.ClinicId) &&
                 (f.Status == FollowUpStates.NeedsScheduling || f.Status == FollowUpStates.NeedsRescheduling ||
                  f.Status == FollowUpStates.MissedAppointment || f.Status == FollowUpStates.Scheduled))
-            .OrderBy(f => f.DueAtUtc).ToListAsync();
+            .OrderBy(f => f.DueAtUtc).Take(100).ToListAsync();
         var lastNote = await db.ClinicalNotes
-            .Where(n => n.PatientId == patientId && n.DoctorId == doctorId &&
+            .Where(n => n.PatientId == patientId && n.DoctorId == doctorId && metClinicIds.Contains(n.ClinicId) &&
                 n.Status == ClinicalNoteStates.Finalized && n.Appointment.DoctorClinic.IsActive &&
                 n.Appointment.DoctorClinic.Doctor.IsActive && n.Appointment.DoctorClinic.Clinic.IsActive)
             .OrderByDescending(n => n.FinalizedAtUtc).ThenByDescending(n => n.Id)
@@ -64,7 +63,12 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
         var caseTitles = activeCases.ToDictionary(c => c.Id, c => c.Label);
 
         Audit.Record(AuditActions.ClinicalChartViewed, "PatientChart", patientId.ToString(), AuditOutcomes.Success,
-            new Dictionary<string, object?> { ["doctorId"] = doctorId });
+            new Dictionary<string, object?>
+            {
+                ["doctorId"] = doctorId, ["patientId"] = patientId,
+                ["clinicId"] = metClinicIds.Count == 1 ? metClinicIds[0] : 0,
+                ["count"] = metClinicIds.Count
+            });
         await db.SaveChangesAsync();
 
         return Ok(new
@@ -127,7 +131,8 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
             presets = defs.Select(d => new
             {
                 key = d.Key, date = DoctorScope.Day(d.Date),
-                dueAtUtc = UtcOffset(CairoTime.ToUtc(d.Date, TimeOnly.MinValue))
+                // Due at end of the Cairo day so it is not overdue all due-day.
+                dueAtUtc = UtcOffset(CairoTime.ToUtc(d.Date, new TimeOnly(23, 59, 59)))
             }).ToList()
         });
     }
@@ -147,7 +152,7 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
         return Ok(new
         {
             followUpId = followUp.Id, doctorId = followUp.DoctorId, clinicId = followUp.ClinicId,
-            recommendedAtUtc = DoctorScope.Utc(followUp.DueAtUtc),
+            recommendedAtUtc = DoctorScope.Utc(followUp.RecommendedDueAtUtc ?? followUp.DueAtUtc),
             slots = slots.Select(s => new
             {
                 sessionId = s.SessionId, date = DoctorScope.Day(s.Date), startMinutes = s.StartMinutes,
@@ -169,6 +174,7 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
         {
             if (request!.NextDueAtUtc is null || string.IsNullOrWhiteSpace(nextPlan) ||
                 request.NextDueAtUtc.Value.Offset != TimeSpan.Zero || request.NextDueAtUtc.Value <= UtcOffset(nowCheck) ||
+                request.NextDueAtUtc.Value > UtcOffset(nowCheck.AddYears(2)) ||
                 nextPlan.Length > 1000)
                 return BadRequest(new { error = "follow_up_invalid" });
             nextDueUtc = request.NextDueAtUtc.Value.UtcDateTime;
@@ -190,7 +196,27 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
         await using var tx = await db.Database.BeginTransactionAsync();
         try
         {
+            // B-40: re-read inside the transaction; stale pre-reads decide nothing.
+            db.ChangeTracker.Clear();
+            followUp = await DoctorScope.OwnFollowUps(db, doctorId.Value)
+                .SingleOrDefaultAsync(f => f.Id == followUpId);
+            if (followUp is null) throw new ApiException(404, "follow_up_not_found");
+            if (followUp.Status is FollowUpStates.Completed or FollowUpStates.Cancelled)
+                throw new ApiException(409, "follow_up_terminal");
+            if (followUp.BookedAppointmentId != bookedId)
+                throw new ApiException(409, "follow_up_changed");
+            var booked = await DoctorScope.OwnAppointments(db, doctorId.Value)
+                .Where(a => a.AppointmentID == bookedId)
+                .Select(a => new { a.BookingStatusID, a.PatientID, a.ClinicID, a.DoctorID })
+                .SingleOrDefaultAsync();
+            if (booked is null || booked.PatientID != followUp.PatientId ||
+                booked.ClinicID != followUp.ClinicId || booked.DoctorID != followUp.DoctorId)
+                throw new ApiException(404, "follow_up_not_found");
+            if (booked.BookingStatusID != Lookup.Completed)
+                throw new ApiException(409, "complete_appointment_first");
             var previous = followUp.Status;
+            db.Entry(followUp).Property(f => f.Version).OriginalValue = followUp.Version;
+            followUp.Version++;
             followUp.Status = FollowUpStates.Completed;
             followUp.UpdatedAtUtc = now;
             db.CareFollowUpEvents.Add(new CareFollowUpEvent
@@ -209,10 +235,15 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
             CareFollowUp? next = null;
             if (wantsNext)
             {
+                // Next follow-up inherits the case only while it is still active.
+                var inheritCaseId = followUp.CareCaseId is int cid &&
+                    await db.CareCases.AnyAsync(c => c.Id == cid && CareCaseStates.Active.Contains(c.Status))
+                    ? followUp.CareCaseId : null;
                 next = new CareFollowUp
                 {
-                    CareCaseId = followUp.CareCaseId, PatientId = followUp.PatientId, ClinicId = followUp.ClinicId,
+                    CareCaseId = inheritCaseId, PatientId = followUp.PatientId, ClinicId = followUp.ClinicId,
                     DoctorId = followUp.DoctorId, SourceAppointmentId = bookedId, DueAtUtc = nextDueUtc,
+                    RecommendedDueAtUtc = nextDueUtc,
                     Plan = nextPlan!, Status = FollowUpStates.NeedsScheduling, CreatedByUserId = Uid,
                     CreatedAtUtc = now, UpdatedAtUtc = now
                 };
@@ -261,6 +292,10 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
         var appointment = await DoctorScope.OwnAppointments(db, doctorId.Value)
             .SingleOrDefaultAsync(a => a.AppointmentID == appointmentId);
         if (appointment is null) return NotFound(new { error = "encounter_not_found" });
+        if (!DoctorScope.EncounterWritable(appointment))
+            return Conflict(new { error = "encounter_not_writable" });
+        if ((request.CompleteMilestoneIds?.Length ?? 0) > 100)
+            return BadRequest(new { error = "milestone_ids_too_many" });
 
         var newTitle = request.NewCaseTitle?.Trim();
         var hasNewCase = !string.IsNullOrWhiteSpace(newTitle);
@@ -284,7 +319,8 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
         {
             if (request.NextFollowUpDueAtUtc is null || string.IsNullOrWhiteSpace(nextPlan) ||
                 request.NextFollowUpDueAtUtc.Value.Offset != TimeSpan.Zero ||
-                request.NextFollowUpDueAtUtc.Value <= UtcOffset(nowCheck) || nextPlan.Length > 1000)
+                request.NextFollowUpDueAtUtc.Value <= UtcOffset(nowCheck) ||
+                request.NextFollowUpDueAtUtc.Value > UtcOffset(nowCheck.AddYears(2)) || nextPlan.Length > 1000)
                 return BadRequest(new { error = "follow_up_invalid" });
         }
 
@@ -335,9 +371,18 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
                 {
                     CareCaseId = careCase.Id, AppointmentId = appointmentId, LinkedByUserId = Uid, LinkedAtUtc = now
                 });
+                Audit.Record(AuditActions.CareCaseLinked, "CareCase", careCase.Id.ToString(), AuditOutcomes.Success,
+                    new Dictionary<string, object?>
+                    {
+                        ["careCaseId"] = careCase.Id, ["appointmentId"] = appointmentId,
+                        ["clinicId"] = careCase.ClinicId
+                    });
             }
 
             ClinicalNote? note = await db.ClinicalNotes.SingleOrDefaultAsync(n => n.AppointmentId == appointmentId);
+            if (note is not null && (note.DoctorId != doctorId || note.PatientId != appointment.PatientID ||
+                    note.ClinicId != appointment.ClinicID))
+                throw new ApiException(404, "encounter_not_found");
             if (request.NoteBody is not null)
             {
                 if (note is null)
@@ -426,12 +471,17 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
             }
 
             var completedMilestones = new List<int>();
-            foreach (var milestoneId in (request.CompleteMilestoneIds ?? Array.Empty<int>()).Distinct())
+            var milestoneIds = (request.CompleteMilestoneIds ?? Array.Empty<int>()).Distinct().ToList();
+            var milestoneRows = milestoneIds.Count == 0 || careCase is null
+                ? new List<CareCaseMilestone>()
+                : await db.CareCaseMilestones
+                    .Where(m => milestoneIds.Contains(m.Id) && m.CareCaseId == careCase.Id).ToListAsync();
+            var milestoneById = milestoneRows.ToDictionary(m => m.Id);
+            foreach (var milestoneId in milestoneIds)
             {
                 if (careCase is null) throw new ApiException(400, "case_required");
-                var milestone = await db.CareCaseMilestones.SingleOrDefaultAsync(m =>
-                    m.Id == milestoneId && m.CareCaseId == careCase.Id);
-                if (milestone is null) throw new ApiException(404, "milestone_not_found");
+                if (!milestoneById.TryGetValue(milestoneId, out var milestone))
+                    throw new ApiException(404, "milestone_not_found");
                 if (milestone.Status == MilestoneStates.Cancelled) throw new ApiException(409, "milestone_terminal");
                 if (milestone.Status == MilestoneStates.Completed) continue;
                 milestone.Status = MilestoneStates.Completed;
@@ -462,6 +512,8 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
                 if (appointment.BookingStatusID != Lookup.Completed)
                     throw new ApiException(409, "complete_appointment_first");
                 var previous = followUp.Status;
+                db.Entry(followUp).Property(f => f.Version).OriginalValue = followUp.Version;
+                followUp.Version++;
                 followUp.Status = FollowUpStates.Completed;
                 followUp.UpdatedAtUtc = now;
                 db.CareFollowUpEvents.Add(new CareFollowUpEvent
@@ -487,7 +539,8 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
                 {
                     CareCaseId = careCase?.Id, PatientId = appointment.PatientID, ClinicId = appointment.ClinicID,
                     DoctorId = appointment.DoctorID, SourceAppointmentId = appointmentId,
-                    DueAtUtc = request.NextFollowUpDueAtUtc!.Value.UtcDateTime, Plan = nextPlan!,
+                    DueAtUtc = request.NextFollowUpDueAtUtc!.Value.UtcDateTime,
+                    RecommendedDueAtUtc = request.NextFollowUpDueAtUtc!.Value.UtcDateTime, Plan = nextPlan!,
                     Status = FollowUpStates.NeedsScheduling, CreatedByUserId = Uid,
                     CreatedAtUtc = now, UpdatedAtUtc = now
                 };

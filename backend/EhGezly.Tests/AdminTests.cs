@@ -54,7 +54,7 @@ public class AdminTests
         var dto = new ReceptionistDto
         {
             FullName = "سلمى استقبال", Email = "salma@ehgezly.test", Phone = "01011112222",
-            Password = "Salma@12345", ClinicID = Clinic1
+            Password = "Xq7!mZ9#vLp4@wR8", ClinicID = Clinic1
         };
         var (created, body) = await Result(await ctrl.AddReceptionist(dto));
         Assert.Equal(200, created);
@@ -63,34 +63,36 @@ public class AdminTests
         // Duplicate email or phone is rejected.
         Assert.Equal(409, (await Result(await ctrl.AddReceptionist(new ReceptionistDto
         {
-            FullName = "أخرى", Email = "salma@ehgezly.test", Phone = "01011113333", ClinicID = Clinic1
+            FullName = "أخرى", Email = "salma@ehgezly.test", Phone = "01011113333", Password = "Xq7!mZ9#vLp4@wR8", ClinicID = Clinic1
         }))).Status);
         Assert.Equal(409, (await Result(await ctrl.AddReceptionist(new ReceptionistDto
         {
-            FullName = "أخرى", Email = "other@ehgezly.test", Phone = "01011112222", ClinicID = Clinic1
+            FullName = "أخرى", Email = "other@ehgezly.test", Phone = "01011112222", Password = "Xq7!mZ9#vLp4@wR8", ClinicID = Clinic1
         }))).Status);
         // Inactive/unknown clinic rejected.
         Assert.Equal(400, (await Result(await ctrl.AddReceptionist(new ReceptionistDto
         {
-            FullName = "أخرى", Email = "third@ehgezly.test", Phone = "01011114444", ClinicID = 999
+            FullName = "أخرى", Email = "third@ehgezly.test", Phone = "01011114444", Password = "Xq7!mZ9#vLp4@wR8", ClinicID = 999
         }))).Status);
 
         // New receptionist can log in and gets the Receptionist role.
         var (login, loginBody) = await Result(await Auth(db).Login(new LoginDto
         {
-            Email = "salma@ehgezly.test", Password = "Salma@12345"
+            Email = "salma@ehgezly.test", Password = "Xq7!mZ9#vLp4@wR8"
         }));
         Assert.Equal(200, login);
         Assert.Contains("Receptionist", loginBody!.Value.GetProperty("user").GetProperty("roles")
             .EnumerateArray().Select(r => r.GetString()));
 
-        // Deactivating flips both the receptionist row and its user account.
+        // Round 8 (B-10): deactivating flips the receptionist ROLE only; the user
+        // account stays active (account activation is SetUserActive's separate job,
+        // so a multi-role user is not locked out by one role toggle).
         var (deact, _) = await Result(await ctrl.SetReceptionistActive(id, new ActiveDto { IsActive = false }));
         Assert.Equal(200, deact);
         db.ChangeTracker.Clear();
         var row = await db.Receptionists.Include(r => r.User).AsNoTracking().FirstAsync(r => r.ReceptionistID == id);
         Assert.False(row.IsActive);
-        Assert.False(row.User.IsActive);
+        Assert.True(row.User.IsActive);
 
         var (list, listBody) = await Result(await ctrl.Receptionists());
         Assert.Equal(200, list);
@@ -163,7 +165,7 @@ public class AdminTests
         var (st, body) = await Result(await Admin(db).AddDoctor(new DoctorDto
         {
             FullName = "د. كريم جديد", Email = "karim@ehgezly.test", Phone = "01022223333",
-            Password = "Karim@12345", SpecializationID = 1, Subtitle = "استشاري",
+            Password = "Xq7!mZ9#vLp4@wR8", SpecializationID = 1, Subtitle = "استشاري",
             ClinicID = Clinic1, Price = 500, DurationMinutes = 45
         }));
         Assert.Equal(200, st);

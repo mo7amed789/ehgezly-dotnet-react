@@ -28,21 +28,31 @@ public class BackupToolTests
 
     private sealed record ToolResult(int ExitCode, JsonElement Json, string Raw);
 
-    private static ToolResult RunTool(params string[] args)
+    private static ToolResult RunTool(params string[] args) => RunToolEnv(null, args);
+
+    private static ToolResult RunToolEnv(string? passphrase, params string[] args)
     {
-        var psi = new ProcessStartInfo("node")
+        var psi = new ProcessStartInfo("node") // Node >= 22.5 required (24 LTS recommended)
         {
             WorkingDirectory = RepoRoot,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false
         };
+        if (passphrase is not null) psi.Environment["EHGEZLY_BACKUP_PASSPHRASE"] = passphrase;
         psi.ArgumentList.Add(Tool);
         foreach (var a in args) psi.ArgumentList.Add(a);
         using var p = Process.Start(psi)!;
-        var stdout = p.StandardOutput.ReadToEnd();
-        var stderr = p.StandardError.ReadToEnd();
-        p.WaitForExit(30000);
+        // Drain both pipes concurrently: sequential reads can deadlock on a full pipe buffer.
+        var stdoutTask = p.StandardOutput.ReadToEndAsync();
+        var stderrTask = p.StandardError.ReadToEndAsync();
+        if (!p.WaitForExit(30000))
+        {
+            try { p.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            throw new InvalidOperationException("db-tool did not exit within 30s");
+        }
+        var stdout = stdoutTask.GetAwaiter().GetResult();
+        var stderr = stderrTask.GetAwaiter().GetResult();
         var line = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries).LastOrDefault()?.Trim()
             ?? throw new InvalidOperationException($"no output from db-tool: {stderr}");
         return new ToolResult(p.ExitCode, JsonDocument.Parse(line).RootElement.Clone(), line);
@@ -76,7 +86,7 @@ public class BackupToolTests
         try
         {
             var bk = RunTool("backup", t.Path, backup);
-            Assert.Equal(0, bk.ExitCode);
+            Assert.True(bk.ExitCode == 0, bk.Raw);
             Assert.True(bk.Json.GetProperty("ok").GetBoolean());
             Assert.Equal("ok", bk.Json.GetProperty("integrity").GetString());
             Assert.Equal(0, bk.Json.GetProperty("foreignKeyViolations").GetInt32());
@@ -93,7 +103,7 @@ public class BackupToolTests
 
             // Restore test on a disposable copy passes and proves the overlap trigger still works.
             var restore = RunTool("restore-test", backup, "--sha256", bk.Json.GetProperty("sha256").GetString()!);
-            Assert.Equal(0, restore.ExitCode);
+            Assert.True(restore.ExitCode == 0, restore.Raw);
             Assert.True(restore.Json.GetProperty("ok").GetBoolean());
             Assert.True(restore.Json.GetProperty("checksumMatched").GetBoolean());
             Assert.True(restore.Json.GetProperty("cleanedUp").GetBoolean());
@@ -124,7 +134,7 @@ public class BackupToolTests
         try
         {
             var bk = RunTool("backup", t.Path, backup);
-            Assert.Equal(0, bk.ExitCode);
+            Assert.True(bk.ExitCode == 0, bk.Raw);
             var sha = bk.Json.GetProperty("sha256").GetString()!;
 
             // Checksum mismatch (good-looking file, wrong expected hash) is rejected by restore-test.
@@ -140,7 +150,13 @@ public class BackupToolTests
             var v = RunTool("verify", truncated);
             Assert.Equal(1, v.ExitCode);
             Assert.False(v.Json.GetProperty("ok").GetBoolean());
-            var r = RunTool("restore-test", truncated);
+            // Checksum is required: omitting it is an explicit failure, not a silent pass.
+            var noSha = RunTool("restore-test", backup);
+            Assert.Equal(1, noSha.ExitCode);
+            Assert.Equal("checksum_required", noSha.Json.GetProperty("error").GetString());
+            var r = RunTool("restore-test", truncated, "--sha256",
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                    await File.ReadAllBytesAsync(truncated))).ToLowerInvariant());
             Assert.Equal(1, r.ExitCode);
             Assert.False(r.Json.GetProperty("ok").GetBoolean());
             Assert.False(r.Json.GetProperty("tablesOk").GetBoolean());
@@ -161,6 +177,43 @@ public class BackupToolTests
             SqliteConnection.ClearAllPools();
             foreach (var suffix in new[] { "", "-wal", "-shm", ".partial" })
                 try { File.Delete(backup + suffix); } catch { /* best effort */ }
+        }
+    }
+
+    [Fact]
+    public void EncryptedBackup_RoundTrips_AndWrongPassphraseFails()
+    {
+        using var t = new FileTestDb();
+        var backup = Path.Combine(Path.GetTempPath(), $"ehgezly-bk-{Guid.NewGuid():N}.db.enc");
+        try
+        {
+            var bk = RunToolEnv("test-passphrase-for-backup-encryption", "backup", t.Path, backup, "--encrypt");
+            Assert.True(bk.ExitCode == 0, bk.Raw);
+            Assert.True(bk.Json.GetProperty("ok").GetBoolean());
+            Assert.True(bk.Json.GetProperty("encrypted").GetBoolean());
+            var sha = bk.Json.GetProperty("sha256").GetString()!;
+            // Ciphertext must not contain the SQLite header.
+            var head = File.ReadAllBytes(backup).Take(16).ToArray();
+            Assert.NotEqual("SQLite format 3\0", System.Text.Encoding.ASCII.GetString(head));
+
+            var verify = RunToolEnv("test-passphrase-for-backup-encryption", "verify", backup, "--sha256", sha);
+            Assert.True(verify.ExitCode == 0, verify.Raw);
+            Assert.True(verify.Json.GetProperty("ok").GetBoolean());
+
+            var restore = RunToolEnv("test-passphrase-for-backup-encryption",
+                "restore-test", backup, "--sha256", sha);
+            Assert.True(restore.ExitCode == 0, restore.Raw);
+            Assert.True(restore.Json.GetProperty("ok").GetBoolean());
+            Assert.True(restore.Json.GetProperty("encrypted").GetBoolean());
+
+            var wrong = RunToolEnv("wrong-passphrase", "verify", backup, "--sha256", sha);
+            Assert.Equal(1, wrong.ExitCode);
+            Assert.False(wrong.Json.GetProperty("ok").GetBoolean());
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            try { File.Delete(backup); } catch { /* best effort */ }
         }
     }
 

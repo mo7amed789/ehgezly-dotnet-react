@@ -68,6 +68,16 @@ public sealed class QueueWaitEstimateService(AppDbContext db,
             .Where(x => x.Status is ClinicQueueStates.Called or ClinicQueueStates.InConsultation)
             .ToList();
 
+        // B-49: index map + active-work sums computed once (was O(n^2)).
+        var waitingIndex = orderedWaiting.Select((x, i) => (x.Id, i)).ToDictionary(x => x.Id, x => x.i);
+        double ActiveSum(double estimate) => activeEntries.Sum(active =>
+            ActiveWorkMinutes(active, estimate,
+                active.ConsultationStartedAtUtc is { } started
+                    ? Math.Max(0, (now - DateTime.SpecifyKind(started, DateTimeKind.Utc)).TotalMinutes) : 0));
+        var activeMinTotal = ActiveSum(statistics.P20);
+        var activeExpectedTotal = ActiveSum(statistics.Median);
+        var activeMaxTotal = ActiveSum(statistics.P80);
+
         var result = new Dictionary<int, QueueWaitEstimate>(entries.Count);
         foreach (var entry in entries)
         {
@@ -75,7 +85,7 @@ public sealed class QueueWaitEstimateService(AppDbContext db,
             var activeAhead = 0;
             if (entry.Status == ClinicQueueStates.Waiting)
             {
-                waitingAhead = Math.Max(0, orderedWaiting.FindIndex(x => x.Id == entry.Id));
+                waitingAhead = waitingIndex.GetValueOrDefault(entry.Id);
                 activeAhead = activeEntries.Count;
             }
             var ahead = waitingAhead + activeAhead;
@@ -84,16 +94,7 @@ public sealed class QueueWaitEstimateService(AppDbContext db,
             var confidence = statistics.Confidence;
             if (queue.Status == ClinicQueueStates.Open && entry.Status == ClinicQueueStates.Waiting)
             {
-                double activeMin = 0, activeExpected = 0, activeMax = 0;
-                foreach (var active in activeEntries)
-                {
-                    var activeElapsed = active.ConsultationStartedAtUtc is { } started
-                        ? Math.Max(0, (now - DateTime.SpecifyKind(started, DateTimeKind.Utc)).TotalMinutes)
-                        : 0;
-                    activeMin += ActiveWorkMinutes(active, statistics.P20, activeElapsed);
-                    activeExpected += ActiveWorkMinutes(active, statistics.Median, activeElapsed);
-                    activeMax += ActiveWorkMinutes(active, statistics.P80, activeElapsed);
-                }
+                double activeMin = activeMinTotal, activeExpected = activeExpectedTotal, activeMax = activeMaxTotal;
                 // Each active patient is in activeAhead exactly once; waitingAhead excludes
                 // them so active work is never charged twice against a waiting patient.
                 min = RoundAndCap(activeMin + waitingAhead * statistics.P20);
@@ -120,16 +121,18 @@ public sealed class QueueWaitEstimateService(AppDbContext db,
         var samples = await db.QueueEntries.AsNoTracking()
             .Where(x => x.DoctorId == doctorId && x.Status == ClinicQueueStates.Completed &&
                 x.ConsultationStartedAtUtc != null && x.ConsultationCompletedAtUtc != null &&
-                x.ConsultationCompletedAtUtc >= cutoff &&
+                x.ConsultationCompletedAtUtc >= cutoff && x.ConsultationCompletedAtUtc <= now &&
                 x.SessionQueue.DoctorSession.ClinicID == clinicId)
             .OrderByDescending(x => x.ConsultationCompletedAtUtc)
-            .Take(_options.MaxSamples)
+            // Low-11: fetch extra so outlier filtering does not starve the sample.
+            .Take(Math.Min(5000, _options.MaxSamples * 3))
             .Select(x => new { Started = x.ConsultationStartedAtUtc, Completed = x.ConsultationCompletedAtUtc })
             .ToListAsync(ct);
 
         return samples.Select(x => (x.Completed!.Value - x.Started!.Value).TotalMinutes)
             .Where(minutes => double.IsFinite(minutes) && minutes >= _options.MinConsultationMinutes &&
                               minutes <= _options.MaxConsultationMinutes)
+            .Take(_options.MaxSamples)
             .OrderBy(x => x).ToList();
     }
 
@@ -146,7 +149,12 @@ public sealed class QueueWaitEstimateService(AppDbContext db,
         var median = sorted.Count % 2 == 0
             ? Math.Round((sorted[middle - 1] + sorted[middle]) / 2d, MidpointRounding.AwayFromZero)
             : sorted[middle];
-        return new EstimateStatistics(NearestRank(sorted, .20), median, NearestRank(sorted, .80), "high");
+        var p20 = NearestRank(sorted, .20);
+        var p80 = NearestRank(sorted, .80);
+        // Low-11: "high" needs enough samples AND a tight spread, not count alone.
+        var confidence = sorted.Count >= 50 && median > 0 && (p80 - p20) / median <= 0.5
+            ? "high" : "medium";
+        return new EstimateStatistics(p20, median, p80, confidence);
     }
 
     private static double NearestRank(IReadOnlyList<double> sorted, double percentile)

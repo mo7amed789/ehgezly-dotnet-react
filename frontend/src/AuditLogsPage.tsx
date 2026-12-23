@@ -126,7 +126,7 @@ export function AuditLogsPage({ t, lang }: { t: Dict; lang: Lang }) {
     <div className="card table-wrap" aria-busy={loading}>
       {loading ? <div className="empty" role="status">{t.loading}</div>
         : error ? <div className="empty" role="alert"><p>{t.auditError}</p>
-          <button className="btn" onClick={() => setRevision((r) => r + 1)}>{t.auditRetry}</button></div>
+          <button type="button" className="btn" onClick={() => setRevision((r) => r + 1)}>{t.auditRetry}</button></div>
           : !data?.items.length ? <div className="empty" role="status">{t.auditEmpty}</div>
             : <table><thead><tr><th>{t.auditTimestamp}</th><th>{t.auditActor}</th><th>{t.auditAction}</th>
               <th>{t.auditEntity}</th><th>{t.auditOutcome}</th><th>{t.details}</th></tr></thead>
@@ -135,17 +135,17 @@ export function AuditLogsPage({ t, lang }: { t: Dict; lang: Lang }) {
                 <td>{actions[row.action]?.[lang] ?? row.action}</td>
                 <td>{entities[row.entityType]?.[lang] ?? row.entityType} <bdi>{row.entityId ?? '—'}</bdi></td>
                 <td><span className={`badge audit-${row.outcome}`}>{outcome(row.outcome)}</span></td>
-                <td><button className="btn secondary small" onClick={() => setSelected(row)}>{t.details} #{row.id}</button></td>
+                <td><button type="button" className="btn secondary small" onClick={() => setSelected(row)}>{t.details} #{row.id}</button></td>
               </tr>)}</tbody></table>}
     </div>
     {data && <nav className="between audit-pagination" aria-label={t.auditPage}>
       <span>{t.auditTotal}: {data.total} · {t.auditPage} {page} / {Math.max(1, data.totalPages)}</span>
-      <div className="row"><button className="btn secondary" disabled={page <= 1 || loading} onClick={() => setPage((p) => p - 1)}>{t.auditPrevious}</button>
-        <button className="btn secondary" disabled={page >= data.totalPages || loading} onClick={() => setPage((p) => p + 1)}>{t.auditNext}</button></div>
+      <div className="row"><button type="button" className="btn secondary" disabled={page <= 1 || loading} onClick={() => setPage((p) => p - 1)}>{t.auditPrevious}</button>
+        <button type="button" className="btn secondary" disabled={page >= data.totalPages || loading} onClick={() => setPage((p) => p + 1)}>{t.auditNext}</button></div>
     </nav>}
     <dialog ref={dialog} className="modal audit-dialog" aria-labelledby="audit-detail-title" onClose={() => setSelected(null)}>
       {selected && <><div className="between"><h2 id="audit-detail-title">{t.details} #{selected.id}</h2>
-        <button className="btn secondary" onClick={() => dialog.current?.close()}>{t.close}</button></div>
+        <button type="button" className="btn secondary" onClick={() => dialog.current?.close()}>{t.close}</button></div>
         <dl className="audit-details">
           <dt>{t.auditTimestamp}</dt><dd><time dateTime={selected.occurredAtUtc}>{time(selected.occurredAtUtc)}</time></dd>
           <dt>{t.auditActor}</dt><dd>{actor(selected)}</dd>

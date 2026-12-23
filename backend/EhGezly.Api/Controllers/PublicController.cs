@@ -2,6 +2,7 @@ using EhGezly.Api.Data;
 using EhGezly.Api.Dtos;
 using EhGezly.Api.Models;
 using EhGezly.Api.Services;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
@@ -11,10 +12,11 @@ namespace EhGezly.Api.Controllers;
 
 [ApiController]
 [Route("api/public")]
+[AllowAnonymous]
 public class PublicController(AppDbContext db, IConfiguration? configuration = null) : ControllerBase
 {
     private bool OnlinePaymentsEnabled => configuration?.GetValue<bool?>("Payments:OnlineEnabled") ??
-        (HttpContext?.RequestServices?.GetService<IHostEnvironment>()?.IsDevelopment() ?? true);
+        (HttpContext?.RequestServices?.GetService<IHostEnvironment>()?.IsDevelopment() ?? false); // B-42 fail closed
 
     [HttpGet("capabilities")]
     public IActionResult Capabilities() => Ok(new
@@ -23,15 +25,25 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
     });
 
     [HttpGet("specializations")]
-    public async Task<IActionResult> Specializations() => Ok(await db.Specializations
-        .Where(s => s.IsActive).OrderBy(s => s.Name)
-        .Select(s => new { id = s.SpecializationID, name = s.Name }).ToListAsync());
+    public async Task<IActionResult> Specializations()
+    {
+        var (skip, take) = Pagination.From(HttpContext);
+        var q = db.Specializations.AsNoTracking().Where(s => s.IsActive);
+        Pagination.SetTotal(HttpContext, await q.CountAsync());
+        return Ok(await q.OrderBy(s => s.Name).Skip(skip).Take(take)
+            .Select(s => new { id = s.SpecializationID, name = s.Name }).ToListAsync());
+    }
 
     [HttpGet("clinics")]
-    public async Task<IActionResult> Clinics() => Ok(await db.Clinics
-        .Where(c => c.IsActive).OrderBy(c => c.Name)
-        .Select(c => new { id = c.ClinicID, name = c.Name, address = c.Address, phone = c.Phone })
-        .ToListAsync());
+    public async Task<IActionResult> Clinics()
+    {
+        var (skip, take) = Pagination.From(HttpContext);
+        var q = db.Clinics.AsNoTracking().Where(c => c.IsActive);
+        Pagination.SetTotal(HttpContext, await q.CountAsync());
+        return Ok(await q.OrderBy(c => c.Name).Skip(skip).Take(take)
+            .Select(c => new { id = c.ClinicID, name = c.Name, address = c.Address, phone = c.Phone })
+            .ToListAsync());
+    }
 
     /// Doctor directory: one card per doctor-clinic assignment (price/duration live there).
     [HttpGet("doctors")]
@@ -42,22 +54,26 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
             .Include(dc => dc.Doctor).ThenInclude(d => d.User)
             .Include(dc => dc.Doctor).ThenInclude(d => d.Specialization)
             .Include(dc => dc.Clinic)
-            .Where(dc => dc.IsActive && dc.Doctor.IsActive && dc.Clinic.IsActive);
+            .Where(dc => dc.IsActive && dc.Doctor.IsActive && dc.Doctor.User.IsActive && dc.Clinic.IsActive);
         if (specializationId.HasValue)
             q = q.Where(dc => dc.Doctor.SpecializationID == specializationId.Value);
         if (clinicId.HasValue)
             q = q.Where(dc => dc.ClinicID == clinicId.Value);
         if (!string.IsNullOrWhiteSpace(search))
         {
-            var term = search.Trim();
+            var term = search.Trim()[..Math.Min(100, search.Trim().Length)];
             q = q.Where(dc => dc.Doctor.User.FullName.Contains(term)
                            || dc.Doctor.Specialization.Name.Contains(term)
                            || dc.Clinic.Name.Contains(term)
                            || dc.Clinic.Address.Contains(term));
         }
-        var assignments = await q.OrderBy(dc => dc.DoctorID).ToListAsync();
-
-        var ratings = await db.Reviews.Where(r => r.IsVisible)
+        var (skip, take) = Pagination.From(HttpContext);
+        Pagination.SetTotal(HttpContext, await q.CountAsync());
+        var assignments = await q.AsNoTracking().OrderBy(dc => dc.DoctorID).ThenBy(dc => dc.ClinicID)
+            .Skip(skip).Take(take).ToListAsync();
+        var pageDoctorIds = assignments.Select(a => a.DoctorID).Distinct().ToList();
+        var ratings = await db.Reviews.AsNoTracking()
+            .Where(r => r.IsVisible && pageDoctorIds.Contains(r.Appointment.DoctorID))
             .GroupBy(r => r.Appointment.DoctorID)
             .Select(g => new { DoctorID = g.Key, Avg = g.Average(r => (double)r.Rating), Count = g.Count() })
             .ToDictionaryAsync(x => x.DoctorID);
@@ -89,9 +105,16 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
             .FirstOrDefaultAsync(d => d.DoctorID == id && d.IsActive && d.User.IsActive);
         if (doctor is null) return NotFound(new { error = "الطبيب غير موجود" });
 
-        var reviews = await db.Reviews
+        // B-23: aggregate + breakdown in SQL; only the latest 20 reviews load.
+        var reviewStats = await db.Reviews.AsNoTracking()
+            .Where(r => r.Appointment.DoctorID == id && r.IsVisible)
+            .GroupBy(r => (int)r.Rating)
+            .Select(g => new { Stars = g.Key, Count = g.Count() }).ToListAsync();
+        var reviewCount = reviewStats.Sum(x => x.Count);
+        var reviews = await db.Reviews.AsNoTracking()
             .Where(r => r.Appointment.DoctorID == id && r.IsVisible)
             .OrderByDescending(r => r.CreatedAt)
+            .Take(20)
             .Select(r => new
             {
                 rating = (int)r.Rating, r.Comment, r.CreatedAt,
@@ -115,12 +138,13 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
             achievement = doctor.Achievement,
             practiceStartDate = doctor.PracticeStartDate?.ToString("yyyy-MM-dd"),
             photoUrl = doctor.PhotoUrl,
-            rating = reviews.Count > 0 ? Math.Round(reviews.Average(r => (double)r.rating), 1) : (double?)null,
-            reviewCount = reviews.Count,
+            rating = reviewCount > 0
+                ? Math.Round(reviewStats.Sum(x => (double)x.Stars * x.Count) / reviewCount, 1) : (double?)null,
+            reviewCount,
             ratingBreakdown = Enumerable.Range(1, 5).Reverse().Select(star => new
             {
                 stars = star,
-                count = reviews.Count(r => r.rating == star)
+                count = reviewStats.FirstOrDefault(x => x.Stars == star)?.Count ?? 0
             }),
             clinics = doctor.DoctorClinics
                 .Where(dc => dc.IsActive && dc.Clinic.IsActive)
@@ -134,7 +158,7 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
                     price = dc.ConsultationPrice,
                     durationMinutes = dc.ConsultationDurationMinutes
                 }),
-            reviews = reviews.Take(20).Select(r => new
+            reviews = reviews.Select(r => new
             {
                 rating = r.rating,
                 comment = r.Comment,
@@ -168,7 +192,7 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
         var schedules = await db.DoctorSchedules
             .Include(s => s.DoctorClinic).ThenInclude(dc => dc.Doctor).ThenInclude(d => d.User)
             .Where(s => s.ClinicID == id && s.IsActive
-                        && s.DoctorClinic.IsActive && s.DoctorClinic.Doctor.IsActive)
+                        && s.DoctorClinic.IsActive && s.DoctorClinic.Doctor.IsActive && s.DoctorClinic.Doctor.User.IsActive && s.DoctorClinic.Clinic.IsActive)
             .OrderBy(s => s.DayOfWeek).ThenBy(s => s.StartTime)
             .ToListAsync();
 
@@ -228,8 +252,9 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
     public async Task<IActionResult> Availability(
         [FromQuery] int doctorId, [FromQuery] int clinicId)
     {
-        var assignment = await db.DoctorClinics
-            .FirstOrDefaultAsync(dc => dc.DoctorID == doctorId && dc.ClinicID == clinicId && dc.IsActive);
+        var assignment = await db.DoctorClinics.AsNoTracking()
+            .FirstOrDefaultAsync(dc => dc.DoctorID == doctorId && dc.ClinicID == clinicId && dc.IsActive &&
+                dc.Doctor.IsActive && dc.Doctor.User.IsActive && dc.Clinic.IsActive);
         if (assignment is null) return NotFound(new { error = "الطبيب غير مرتبط بهذه العيادة" });
         var policy = await db.ClinicPaymentPolicies.AsNoTracking()
             .SingleOrDefaultAsync(p => p.ClinicID == clinicId && p.IsActive);
@@ -237,13 +262,14 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
             ? Money.Major(policy.FixedDepositMinor) : assignment.ConsultationPrice;
 
         var today = CairoTime.Today;
-        var sessions = await db.DoctorSessions
+        var until = today.AddDays(30);
+        var sessions = await db.DoctorSessions.AsNoTracking()
             .Where(s => s.DoctorID == doctorId && s.ClinicID == clinicId
-                        && s.IsActive && s.SessionDate >= today)
+                        && s.IsActive && s.IsBookable && s.SessionDate >= today && s.SessionDate <= until)
             .OrderBy(s => s.SessionDate).ThenBy(s => s.StartTime)
-            .ToListAsync();
+            .Take(200).ToListAsync();
         var sessionIds = sessions.Select(s => s.SessionID).ToList();
-        var busy = await db.Appointments
+        var busy = await db.Appointments.AsNoTracking()
             .Where(a => sessionIds.Contains(a.SessionID)
                         && Lookup.Occupying.Contains(a.BookingStatusID))
             .Select(a => new { a.SessionID, a.AppointmentTime, a.DurationMinutes })

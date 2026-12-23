@@ -15,7 +15,7 @@ const checks = [];
 const suffix = Date.now();
 async function call(method, route, body, token, expected = 200) {
   const response = await fetch(`${base}${route}`, {
-    method, headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    method, headers: { 'content-type': 'application/json', 'x-auth-mode': 'bearer', 'x-ehgezly-client': 'web', ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await response.text();
