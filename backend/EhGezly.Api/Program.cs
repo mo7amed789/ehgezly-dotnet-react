@@ -561,6 +561,10 @@ if (isDevelopment)
     app.UseSwagger();
     app.UseSwaggerUI();
 }
+// Static frontend must be anonymous: FallbackPolicy would 401 every asset otherwise.
+app.UseWhen(ctx => !ctx.Request.Path.StartsWithSegments("/api") &&
+                   !ctx.Request.Path.StartsWithSegments("/hubs"),
+    branch => { branch.UseDefaultFiles(); branch.UseStaticFiles(); });
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
@@ -646,9 +650,6 @@ app.MapGet("/api/admin/notification-delivery", async (AppDbContext db, Notificat
 
 // Serve the built React app from wwwroot (after `npm run build` copies dist there),
 // so a single `dotnet run` serves API + frontend. /api misses stay JSON 404s.
-app.UseWhen(ctx => !ctx.Request.Path.StartsWithSegments("/api") &&
-                   !ctx.Request.Path.StartsWithSegments("/hubs"),
-    branch => { branch.UseDefaultFiles(); branch.UseStaticFiles(); });
 app.MapControllers();
 app.MapHub<QueueHub>("/hubs/queue");
 app.MapFallback(async context =>
