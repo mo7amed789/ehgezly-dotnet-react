@@ -1,0 +1,17 @@
+# Security headers for the static frontend on Cloudflare Pages.
+# Mirrors the headers the ASP.NET Core backend sets when it serves wwwroot
+# itself, so protection does not depend on which host serves the page.
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'
+
+# Vite emits content-hashed asset filenames: safe to cache forever.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+# The HTML shell must always be revalidated so new deploys take effect.
+/index.html
+  Cache-Control: no-cache

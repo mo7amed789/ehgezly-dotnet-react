@@ -146,14 +146,16 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
     {
         var doctorId = await DoctorIdAsync();
         if (doctorId is null) return NotFound(new { error = "patient_not_found" });
-        // An encounter with this doctor through an active assignment is the authorization grant.
-        // Role, clinic membership, or a guessed patient id alone never grants chart access.
-        // B-11: grant = actually met the patient; content limited to met clinics.
-        var metClinicIds = await DoctorScope.MetClinicIdsAsync(db, doctorId.Value, patientId);
-        if (metClinicIds.Count == 0) return NotFound(new { error = "patient_not_found" });
+        // Chart read grant (B-11 revised): met the patient before, or a standing
+        // Confirmed booking with this doctor today/later (pre-visit review).
+        // Role, clinic membership, or a guessed patient id alone never grants access.
+        var cairoToday = DateOnly.FromDateTime(CairoTime.FromUtc(NowUtc));
+        var chartClinicIds = await DoctorScope.ChartClinicIdsAsync(db, doctorId.Value, patientId, cairoToday);
+        if (chartClinicIds.Count == 0) return NotFound(new { error = "patient_not_found" });
         var encounterRows = await OwnAppointments(doctorId.Value)
-            .Where(a => a.PatientID == patientId && metClinicIds.Contains(a.ClinicID) &&
-                        DoctorScope.MetStatuses.Contains(a.BookingStatusID))
+            .Where(a => a.PatientID == patientId && chartClinicIds.Contains(a.ClinicID) &&
+                        (DoctorScope.MetStatuses.Contains(a.BookingStatusID) ||
+                         (a.BookingStatusID == Lookup.Confirmed && a.AppointmentDate >= cairoToday)))
             .Include(a => a.DoctorClinic).ThenInclude(dc => dc.Clinic)
             .OrderByDescending(a => a.AppointmentDate).ThenByDescending(a => a.AppointmentTime)
             .Take(100).ToListAsync();
@@ -173,18 +175,18 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
         // Notes, cases and follow-ups belong to the treating doctor only. Another doctor who
         // also saw this patient gets their own records, not this doctor's clinical content.
         var notes = await db.ClinicalNotes.Where(n => n.PatientId == patientId && n.DoctorId == doctorId &&
-                metClinicIds.Contains(n.ClinicId) &&
+                chartClinicIds.Contains(n.ClinicId) &&
                 n.Appointment.DoctorClinic.IsActive && n.Appointment.DoctorClinic.Doctor.IsActive &&
                 n.Appointment.DoctorClinic.Clinic.IsActive)
             .Include(n => n.Addenda).OrderByDescending(n => n.CreatedAtUtc).Take(100).ToListAsync();
         var caseRows = await db.CareCases.Where(c => c.PatientId == patientId && c.DoctorId == doctorId &&
-                metClinicIds.Contains(c.ClinicId) &&
+                chartClinicIds.Contains(c.ClinicId) &&
                 c.Clinic.IsActive && c.Patient.IsActive &&
                 db.DoctorClinics.Any(dc => dc.DoctorID == c.DoctorId && dc.ClinicID == c.ClinicId &&
                     dc.IsActive && dc.Doctor.IsActive))
             .OrderByDescending(c => c.UpdatedAtUtc).Take(100).ToListAsync();
         var followUpRows = await db.CareFollowUps.Where(f => f.PatientId == patientId && f.DoctorId == doctorId &&
-                metClinicIds.Contains(f.ClinicId) &&
+                chartClinicIds.Contains(f.ClinicId) &&
                 f.Clinic.IsActive && f.Patient.IsActive &&
                 db.DoctorClinics.Any(dc => dc.DoctorID == f.DoctorId && dc.ClinicID == f.ClinicId &&
                     dc.IsActive && dc.Doctor.IsActive))
@@ -195,8 +197,8 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
             new Dictionary<string, object?>
             {
                 ["doctorId"] = doctorId, ["patientId"] = patientId,
-                ["clinicId"] = metClinicIds.Count == 1 ? metClinicIds[0] : 0,
-                ["count"] = metClinicIds.Count
+                ["clinicId"] = chartClinicIds.Count == 1 ? chartClinicIds[0] : 0,
+                ["count"] = chartClinicIds.Count
             });
         await db.SaveChangesAsync();
 

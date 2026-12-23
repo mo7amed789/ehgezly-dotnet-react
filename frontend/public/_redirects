@@ -1,0 +1,3 @@
+# SPA fallback for Cloudflare Pages: unknown paths serve the React app.
+# /api/* and /hubs/* are handled by Pages Functions before this rule applies.
+/*    /index.html   200

@@ -32,7 +32,10 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
   );
 }
 
-export function Brand({ t }: { t: Dict }) {
+export function Brand({ t, wordmark = false }: { t: Dict; wordmark?: boolean }) {
+  if (wordmark) {
+    return <div className="brand-wordmark">{t.brand}</div>;
+  }
   return (
     <div className="brand">
       <div className="logo"><Icon name="heart" size={23} /></div>
@@ -44,7 +47,7 @@ export function Brand({ t }: { t: Dict }) {
 export function Stars({ value }: { value: number }) {
   const rounded = Math.round(value);
   return (
-    <span className="stars" aria-label={`${value} / 5`}>
+    <span className="stars" role="img" aria-label={`${value} / 5`}>
       {'★'.repeat(Math.max(0, Math.min(5, rounded)))}
       <span className="stars-off">{'★'.repeat(Math.max(0, 5 - rounded))}</span>
     </span>

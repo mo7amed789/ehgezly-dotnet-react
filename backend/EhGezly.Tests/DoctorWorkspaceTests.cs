@@ -49,8 +49,9 @@ public sealed class DoctorWorkspaceTests
             new BookDto { SessionID = sessionId, StartMinutes = startMinutes, PatientID = patientId }));
         Assert.Equal(200, status);
         var id = json!.Value.GetProperty("id").GetInt32();
-        // Clinical file/writes require a met encounter since Round 8 (B-11/B-40):
-        // simulate check-in so workspace flows operate on a real encounter.
+        // Clinical writes require a met encounter (B-40); chart reading also
+        // allows a standing Confirmed booking (B-11 revised). Simulate check-in
+        // so workspace write flows operate on a real encounter.
         var appt = await db.Appointments.FirstAsync(a => a.AppointmentID == id);
         appt.BookingStatusID = Lookup.CheckedIn;
         await db.SaveChangesAsync();
@@ -162,6 +163,70 @@ public sealed class DoctorWorkspaceTests
         Assert.Single(t1.Body.Value.GetProperty("cases").EnumerateArray());
         Assert.Single(t1.Body.Value.GetProperty("followUps").EnumerateArray());
         Assert.Equal(NoteMarker, t1.Body!.Value.GetProperty("notes")[0].GetProperty("body").GetString());
+    }
+
+    [Fact]
+    public async Task ChartRead_ConfirmedBookingGrantsReview_ButWritesStillNeedCheckIn()
+    {
+        using var test = new TestDb();
+        var db = test.Db;
+        var date = CairoTime.Today.AddDays(1);
+        var sessionId = await SessionId(db, date);
+        var (bookStatus, bookJson) = await Result(await Appointments(db, PatientUserId, "Patient").Book(
+            new BookDto { SessionID = sessionId, StartMinutes = 9 * 60, PatientID = PatientSelfId }));
+        Assert.Equal(200, bookStatus);
+        var appointmentId = bookJson!.Value.GetProperty("id").GetInt32();
+        Clear(db);
+        Assert.Equal(Lookup.Confirmed,
+            await db.Appointments.Where(a => a.AppointmentID == appointmentId)
+                .Select(a => a.BookingStatusID).SingleAsync());
+
+        // The booked doctor can review the chart and pre-visit brief before check-in,
+        // and the upcoming confirmed booking shows in the timeline encounters.
+        var doctor1 = Doctor(db);
+        var timeline = await Result(await doctor1.Timeline(PatientSelfId));
+        Assert.Equal(200, timeline.Status);
+        var encounter = timeline.Body!.Value.GetProperty("encounters").EnumerateArray()
+            .Single(x => x.GetProperty("appointmentId").GetInt32() == appointmentId);
+        Assert.Equal("Confirmed", encounter.GetProperty("status").GetString());
+        var brief = await Result(await As(new DoctorVisitController(db, TimeProvider.System),
+            DoctorUserId, "Doctor").Brief(PatientSelfId));
+        Assert.Equal(200, brief.Status);
+
+        // Writing a clinical note before check-in stays rejected (B-40).
+        Clear(db);
+        var write = await Result(await doctor1.SaveDraft(appointmentId,
+            new ClinicalNoteDraftRequest(NoteMarker, 0)));
+        Assert.Equal(409, write.Status);
+        Assert.Equal("encounter_not_writable", write.Body!.Value.GetProperty("error").GetString());
+
+        // Another doctor with no booking/encounter with this patient stays rejected.
+        Clear(db);
+        Assert.Equal(404, (await Result(await Doctor(db, null, Doctor2UserId).Timeline(PatientSelfId))).Status);
+        Assert.Equal(404, (await Result(await As(new DoctorVisitController(db, TimeProvider.System),
+            Doctor2UserId, "Doctor").Brief(PatientSelfId))).Status);
+    }
+
+    [Fact]
+    public async Task ChartRead_PastConfirmedNoShowAloneGrantsNothing()
+    {
+        using var test = new TestDb();
+        var db = test.Db;
+        var date = CairoTime.Today.AddDays(1);
+        var sessionId = await SessionId(db, date);
+        var (bookStatus, bookJson) = await Result(await Appointments(db, PatientUserId, "Patient").Book(
+            new BookDto { SessionID = sessionId, StartMinutes = 9 * 60, PatientID = PatientSelfId }));
+        Assert.Equal(200, bookStatus);
+        var appointmentId = bookJson!.Value.GetProperty("id").GetInt32();
+        // The appointment day passed while still Confirmed (patient never showed).
+        var appt = await db.Appointments.FirstAsync(a => a.AppointmentID == appointmentId);
+        appt.AppointmentDate = CairoTime.Today.AddDays(-1);
+        await db.SaveChangesAsync();
+        Clear(db);
+
+        Assert.Equal(404, (await Result(await Doctor(db).Timeline(PatientSelfId))).Status);
+        Assert.Equal(404, (await Result(await As(new DoctorVisitController(db, TimeProvider.System),
+            DoctorUserId, "Doctor").Brief(PatientSelfId))).Status);
     }
 
     [Fact]

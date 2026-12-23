@@ -98,6 +98,7 @@ export default function App() {
   const [modal, setModal] = useState<{ title: string; body: React.ReactNode } | null>(null);
   const [resetTokenFromUrl, setResetTokenFromUrl] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [pendingBooking, setPendingBooking] = useState<DoctorCard | null>(null);
   const [bootError, setBootError] = useState(false);
   const toastTimer = useRef<number | undefined>(undefined);
   const userRef = useRef<UserInfo | null>(null);
@@ -119,7 +120,7 @@ export default function App() {
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(''), 3800);
+    toastTimer.current = window.setTimeout(() => setToast(''), 6000);
   }, []);
 
   const setLang = useCallback((next: Lang) => {
@@ -305,11 +306,23 @@ export default function App() {
 
   const ctx = useMemo<Ctx>(() => ({
     t, lang, user, role, doctors, clinics, specs, appointments, patients,
-    notifications, sessions, reports, onlinePaymentsEnabled, showToast, setModal,
+    notifications, sessions, reports, onlinePaymentsEnabled, showToast, setModal, setPendingBooking,
     refresh, go, afterAuth, setLang, switchRole,
   }), [t, lang, user, role, doctors, clinics, specs, appointments, patients,
-    notifications, sessions, reports, onlinePaymentsEnabled, showToast, refresh,
+    notifications, sessions, reports, onlinePaymentsEnabled, showToast, refresh, setPendingBooking,
     go, afterAuth, setLang, switchRole]);
+
+  // A guest who tapped "book" before signing in lands back on the same
+  // doctor's booking form instead of having to search again.
+  useEffect(() => {
+    if (!user || !pendingBooking || modal || user.mustChangePassword) return;
+    if (!user.roles.includes('Patient')) { setPendingBooking(null); return; }
+    const doctor = pendingBooking;
+    setPendingBooking(null);
+    showToast(`${t.continueBooking} ${doctor.doctorName}`);
+    setModal({ title: t.bookAppointment, body: <BookingForm ctx={ctx} doctor={doctor} /> });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, pendingBooking, modal]);
 
   if (loading) {
     return <div className="empty loading-screen"><h3>{t.loading}</h3></div>;
@@ -348,7 +361,7 @@ export default function App() {
           {shownModal.body}
         </Modal>
       )}
-      {toast && <div id="toast" role="status">{toast}</div>}
+      {toast && <div id="toast" role="alert">{toast}</div>}
     </>
   );
 }
@@ -380,7 +393,7 @@ function ChangePasswordScreen({ ctx, signOut }: { ctx: Ctx; signOut: () => void 
   return (
     <main className="public-main stack">
       <section className="card stack change-password-card">
-        <Brand t={t} />
+        <Brand t={t} wordmark />
         <h1>{t.changePasswordTitle}</h1>
         <p className="muted">{t.mustChangePasswordHint}</p>
         <form onSubmit={submit}>
@@ -416,6 +429,7 @@ interface Ctx {
   notifications: AppNotification[]; sessions: SessionRow[]; reports: Reports | null;
   onlinePaymentsEnabled: boolean;
   showToast: (m: string) => void;
+  setPendingBooking: (d: DoctorCard | null) => void;
   setModal: (m: { title: string; body: React.ReactNode } | null) => void;
   refresh: () => Promise<void>;
   go: (p: Page) => void;
@@ -482,7 +496,7 @@ function PublicPage({ ctx, toggleLang }: { ctx: Ctx; toggleLang: () => void }) {
   return (
     <>
       <header className="public-header">
-        <a className="brand-link" href="#/" aria-label={t.brand}><Brand t={t} /></a>
+        <a className="brand-link" href="#/" aria-label={t.brand}><Brand t={t} wordmark /></a>
         <div className="row">
           <button type="button" className="desktop link" onClick={scrollToDirectory}>{t.findDoctor}</button>
           <button type="button" className="btn outline small" onClick={toggleLang}>{t.langToggle}</button>
@@ -541,7 +555,7 @@ function PublicPage({ ctx, toggleLang }: { ctx: Ctx; toggleLang: () => void }) {
         )}
       </main>
       <footer className="public-footer">
-        <div className="row justify-center"><Brand t={t} /></div>
+        <div className="row justify-center"><Brand t={t} wordmark /></div>
         <div className="muted">{t.tagline}</div>
         <div className="row justify-center">
           <a href="#/about">{t.about}</a>
@@ -909,12 +923,14 @@ function AuthForm({ ctx, register }: { ctx: Ctx; register: boolean }) {
   const { t } = ctx;
   const [form, setForm] = useState({ fullName: '', email: '', phone: '', password: '' });
   const [busy, setBusy] = useState(false);
+  const [showPwd, setShowPwd] = useState(false);
+  const [error, setError] = useState('');
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement>) =>
     setForm({ ...form, [k]: e.target.value });
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (busy) return;
-    setBusy(true);
+    setBusy(true); setError('');
     try {
       const data = register
         ? await post<AuthResponse>('/api/auth/register', form,
@@ -925,7 +941,7 @@ function AuthForm({ ctx, register }: { ctx: Ctx; register: boolean }) {
       await ctx.afterAuth(parseAuthResponse(data));
       ctx.showToast(t.welcomeBack);
     } catch (err) {
-      ctx.showToast(errorText(t, err));
+      setError(errorText(t, err));
     } finally {
       setBusy(false);
     }
@@ -937,18 +953,27 @@ function AuthForm({ ctx, register }: { ctx: Ctx; register: boolean }) {
           <div><label htmlFor="auth-name">{t.fullName}</label>
             <input id="auth-name" required autoComplete="name" value={form.fullName} onChange={set('fullName')} /></div>
           <div><label htmlFor="auth-phone">{t.phone}</label>
-            <input id="auth-phone" required type="tel" autoComplete="tel" value={form.phone} onChange={set('phone')} /></div>
+            <input id="auth-phone" required type="tel" inputMode="tel" autoComplete="tel" value={form.phone} onChange={set('phone')} placeholder="01xxxxxxxxx" dir="ltr" className="align-start" /></div>
         </>
       )}
       <div><label htmlFor="auth-email">{t.email}</label>
         <input id="auth-email" required type="email" autoComplete="email" value={form.email} onChange={set('email')}
           placeholder="you@example.com" dir="ltr" className="align-start" /></div>
       <div><label htmlFor="auth-password">{t.password}</label>
-        <input id="auth-password" required type="password" value={form.password} onChange={set('password')}
-          autoComplete={register ? 'new-password' : 'current-password'}
-          minLength={register ? 12 : undefined} maxLength={256}
-          placeholder={register ? t.passwordHint : t.password} /></div>
-      <button type="submit" className="btn" disabled={busy}>{register ? t.createAccount : t.signIn}</button>
+        <div className="password-field">
+          <input id="auth-password" required type={showPwd ? 'text' : 'password'} value={form.password} onChange={set('password')}
+            autoComplete={register ? 'new-password' : 'current-password'}
+            minLength={register ? 12 : undefined} maxLength={256}
+            aria-describedby={register ? 'auth-password-hint' : undefined} />
+          <button type="button" className="password-toggle" aria-pressed={showPwd}
+            onClick={() => setShowPwd(!showPwd)}>{showPwd ? t.hidePassword : t.showPassword}</button>
+        </div>
+        {register && <small id="auth-password-hint" className="field-hint">{t.passwordHint}</small>}
+      </div>
+      {error && <p className="field-error" role="alert">{error}</p>}
+      <button type="submit" className="btn" disabled={busy}>
+        {busy ? (register ? t.creatingAccount : t.signingIn) : (register ? t.createAccount : t.signIn)}
+      </button>
       <button type="button" className="link" onClick={() => openAuth(ctx, !register)}>
         {register ? t.alreadyRegistered : t.newHere}
       </button>
@@ -1078,6 +1103,13 @@ function Directory({ ctx, initialQuery = '', initialSpecId = '' }: {
           {ctx.clinics.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
         </select>
       </div>
+      <div className="results-bar">
+        <strong>{visible.length} {t.doctors}</strong>
+        {(search || specId || clinicId) && (
+          <button type="button" className="btn outline small"
+            onClick={() => { setSearch(''); setSpecId(''); setClinicId(''); }}>{t.clearFilters}</button>
+        )}
+      </div>
       {visible.length === 0 ? (
         <div className="card empty">
           <Icon name="search" size={42} />
@@ -1140,7 +1172,7 @@ function DoctorCardView({ ctx, d }: { ctx: Ctx; d: DoctorCard }) {
 }
 
 function openBooking(ctx: Ctx, d: DoctorCard, rescheduleFrom?: Appointment) {
-  if (!ctx.user) { openAuth(ctx, false); return; }
+  if (!ctx.user) { ctx.setPendingBooking(d); openAuth(ctx, false); return; }
   ctx.setModal({
     title: rescheduleFrom ? ctx.t.reschedule
       : ctx.role === 'Receptionist' ? ctx.t.walkIn : ctx.t.bookAppointment,
@@ -1160,6 +1192,8 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
   const [visitReason, setVisitReason] = useState('');
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   // One idempotency key per form instance, reused on retry (H6).
   const [idempotencyKey] = useState(() => newKey('book'));
   const walkInMode = ctx.role === 'Receptionist';
@@ -1169,6 +1203,7 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
   const showToast = ctx.showToast;
   useEffect(() => {
     const abort = new AbortController();
+    setLoadError(false);
     api<Availability>(`/api/public/availability?doctorId=${doctor.doctorId}&clinicId=${doctor.clinicId}`,
       { signal: abort.signal })
       .then((a) => {
@@ -1190,16 +1225,21 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
       })
       .catch((e) => {
         if (e instanceof DOMException && e.name === 'AbortError') return;
-        showToast(errorText(t, e));
+        setLoadError(true);
       });
     return () => abort.abort();
-  }, [doctor.doctorId, doctor.clinicId, showToast, t]);
+  }, [doctor.doctorId, doctor.clinicId, showToast, t, reloadKey]);
 
   useEffect(() => {
     if (ctx.patients.length && !patientId) setPatientId(String(ctx.patients[0].id));
   }, [ctx.patients, patientId]);
 
-  if (!avail) return <p className="muted">{t.loading}</p>;
+  if (!avail) return loadError ? (
+    <div className="empty">
+      <p className="field-error" role="alert">{t.loadFailed}</p>
+      <button type="button" className="btn" onClick={() => setReloadKey((k) => k + 1)}>{t.retry}</button>
+    </div>
+  ) : <p className="muted" role="status">{t.loading}</p>;
   const days = [...new Set(avail.sessions.map((s) => s.date))];
   const duration = avail.durationMinutes;
   const slots: { sessionId: number; start: number }[] = [];
@@ -1243,8 +1283,31 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
         openPayOnline(ctx, created);
         return;
       }
-      ctx.showToast(t.bookedOk);
-      ctx.go('appointments');
+      if (created) {
+        ctx.setModal({
+          title: t.bookingDoneTitle,
+          body: (
+            <div className="stack" style={{ textAlign: 'center' }}>
+              <div className="success-mark" aria-hidden="true">✓</div>
+              <div>
+                <h2>{created.doctorName}</h2>
+                <p className="muted">{created.clinicName}</p>
+                <p><strong>{fmtDate(created.date, lang)} · {fmtTime(created.startMinutes, lang)}</strong></p>
+                {created.queueNumber !== null && (
+                  <p>{t.queueNumberLabel}: <strong>{created.queueNumber}</strong></p>
+                )}
+                <p className="muted">{t.payAtClinic} · {money(created.price, t)}</p>
+              </div>
+              <button type="button" className="btn" onClick={() => { ctx.setModal(null); ctx.go('appointments'); }}>
+                {t.viewMyBookings}
+              </button>
+            </div>
+          ),
+        });
+      } else {
+        ctx.showToast(t.bookedOk);
+        ctx.go('appointments');
+      }
     } catch (err) {
       ctx.showToast(errorText(t, err));
     } finally {
@@ -1258,7 +1321,6 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
     if (step === 1 && !slot) { ctx.showToast(t.chooseTime); return; }
     if (step === 2 && walkInMode && (!walkIn.name.trim() || !walkIn.phone.trim())) { ctx.showToast(t.patientName); return; }
     if (step === 2 && !walkInMode && !rescheduleFrom && !patientId) { ctx.showToast(t.whoFor); return; }
-    if (step === 2 && ctx.role === 'Patient' && !rescheduleFrom && !visitReason.trim()) { ctx.showToast(t.visitReasonRequired); return; }
     setStep((current) => current < 3 ? (current + 1) as 1 | 2 | 3 : current);
   }
 
@@ -1277,9 +1339,12 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
       <div className="booking-stepper" aria-label={t.bookAppointment}>
         {stepTitles.map((title, index) => {
           const number = index + 1;
-          return <div className={`booking-step ${step === number ? 'active' : ''} ${step > number ? 'done' : ''}`} key={title}>
+          return <button type="button" disabled={number >= step}
+            className={`booking-step ${step === number ? 'active' : ''} ${step > number ? 'done' : ''}`} key={title}
+            aria-current={step === number ? 'step' : undefined}
+            onClick={() => { if (number < step) setStep(number as 1 | 2 | 3); }}>
             <span>{step > number ? '✓' : number}</span><small>{title}</small>
-          </div>;
+          </button>;
         })}
       </div>
 
@@ -1291,10 +1356,23 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
             {days.map((day) => {
               const dt = new Date(day + 'T12:00:00');
               const loc = lang === 'ar' ? 'ar-EG' : 'en-GB';
-              return <button type="button" key={day} className={`day ${day === date ? 'active' : ''}`}
+              const hasSlots = avail.sessions.filter((x) => x.date === day).some((sess) => {
+                if (sess.capacity !== null && sess.bookedCount >= sess.capacity) return false;
+                for (let m = sess.startMinutes; m + duration <= sess.endMinutes; m += duration) {
+                  if (sess.date === avail.today && m <= avail.nowMinutes) continue;
+                  if (sess.busy.some((b) => b.startMinutes < m + duration
+                    && b.startMinutes + b.durationMinutes > m)) continue;
+                  return true;
+                }
+                return false;
+              });
+              return <button type="button" key={day} disabled={!hasSlots}
+                aria-pressed={day === date}
+                className={`day ${day === date ? 'active' : ''}`}
                 onClick={() => { setDate(day); setSlot(null); }}>
                 {dt.toLocaleDateString(loc, { weekday: 'short' })}<b>{dt.toLocaleDateString(loc, { day: 'numeric' })}</b>
                 {dt.toLocaleDateString(loc, { month: 'short' })}
+                {!hasSlots && <span className="day-full">{t.fullDay}</span>}
               </button>;
             })}
           </div>
@@ -1303,6 +1381,7 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
           <span className="field-label">{t.availableTimes}</span>
           {slots.length === 0 ? <p className="muted">{t.noTimes}</p> : <div className="slots booking-slots">
             {slots.map((s) => <button type="button" key={`${s.sessionId}-${s.start}`}
+              aria-pressed={slot?.sessionId === s.sessionId && slot?.start === s.start}
               className={`slot ${slot?.sessionId === s.sessionId && slot?.start === s.start ? 'active' : ''}`}
               onClick={() => setSlot(s)}>{fmtTime(s.start, lang)}</button>)}
           </div>}
@@ -1321,8 +1400,8 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
           </select>
         </div>}
         {ctx.role === 'Patient' && !rescheduleFrom && <div className="booking-reason-field">
-          <label htmlFor="booking-visit-reason">{t.visitReasonLabel}</label>
-          <textarea id="booking-visit-reason" required maxLength={500} rows={4} value={visitReason} dir="auto"
+          <label htmlFor="booking-visit-reason">{t.visitReasonLabel} <small className="muted">({t.optional})</small></label>
+          <textarea id="booking-visit-reason" maxLength={500} rows={3} value={visitReason} dir="auto"
             placeholder={t.visitReasonPlaceholder} onChange={(e) => setVisitReason(e.target.value)} />
           <small className="muted">{t.visitReasonHint}</small>
         </div>}
@@ -1354,7 +1433,8 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
 
       <div className="booking-flow-footer">
         {step > 1 ? <button type="button" className="btn outline" onClick={() => setStep((current) => (current - 1) as 1 | 2 | 3)}>{t.bookingBack}</button> : <span className="booking-secure-note">{t.bookingSecureHint}</span>}
-        {step < 3 ? <button type="button" className="btn" onClick={nextStep}>{t.bookingContinue}</button>
+        {step < 3 ? <button type="button" className="btn" disabled={step === 1 && !slot} onClick={nextStep}>
+            {step === 1 && !slot ? t.chooseTime : t.bookingContinue}</button>
           : <button type="submit" className="btn" disabled={busy}>{rescheduleFrom ? t.reschedule : onlinePayAllowed && payMethod === 'Online' ? t.payNow : t.confirmBooking}</button>}
       </div>
     </form>
@@ -1383,8 +1463,12 @@ function Portal({ ctx, page, sidebarOpen, setSidebarOpen, signOut, toggleLang }:
 
   return (
     <div className="shell">
+      {sidebarOpen && (
+        <button type="button" className="sidebar-backdrop" aria-label={t.close}
+          onClick={() => setSidebarOpen(false)} />
+      )}
       <aside className={sidebarOpen ? 'open' : ''}>
-        <Brand t={t} />
+        <Brand t={t} wordmark />
         <div className="nav-label">{roleLabel}</div>
         {user && user.roles.length > 1 && (
           <div className="role-switcher">
@@ -1421,7 +1505,7 @@ function Portal({ ctx, page, sidebarOpen, setSidebarOpen, signOut, toggleLang }:
       <div className="workspace">
         <header className="topbar">
           <div className="row">
-            <button type="button" className="mobile" aria-label={t.menuLabel}
+            <button type="button" className="mobile icon-btn" aria-label={t.menuLabel}
               aria-expanded={sidebarOpen}
               onClick={() => setSidebarOpen(!sidebarOpen)}>
               <Icon name="menu" size={23} />
@@ -1429,7 +1513,7 @@ function Portal({ ctx, page, sidebarOpen, setSidebarOpen, signOut, toggleLang }:
             <strong>{pageTitle}</strong>
           </div>
           <div className="row">
-            <button type="button" aria-label={t.notifications} onClick={() => ctx.go('notifications')}>
+            <button type="button" className="icon-btn" aria-label={t.notifications} onClick={() => ctx.go('notifications')}>
               <Icon name="bell" />
               {unread > 0 && <span className="badge">{unread}</span>}
             </button>
@@ -1446,6 +1530,15 @@ function Portal({ ctx, page, sidebarOpen, setSidebarOpen, signOut, toggleLang }:
         </main>
         <footer>{t.footer}</footer>
       </div>
+      <nav className="bottom-nav" aria-label={roleLabel}>
+        {menu.slice(0, 5).map(([p, icon, label]) => (
+          <button type="button" key={p} className={page === p ? 'active' : ''}
+            aria-current={page === p ? 'page' : undefined}
+            onClick={() => ctx.go(p)}>
+            <Icon name={icon} />{t[label]}
+          </button>
+        ))}
+      </nav>
     </div>
   );
 }
@@ -2516,12 +2609,19 @@ async function act(ctx: Ctx, fn: () => Promise<unknown>, okMsg?: string) {
 function AppointmentActions({ ctx, a }: { ctx: Ctx; a: Appointment }) {
   const { t, role } = ctx;
   const today = cairoToday();
+  const [busy, setBusy] = useState(false);
   const buttons: React.ReactNode[] = [];
   const transition = (label: string, status: string, style = '') => (
-    <button type="button" key={status + label} className={`btn small ${style}`}
+    <button type="button" key={status + label} className={`btn small ${style}`} disabled={busy}
       onClick={() => {
-        if (status === 'Cancelled' && !window.confirm(t.confirmCancel)) return;
-        void act(ctx, () => post(`/api/appointments/${a.id}/status`, { status }));
+        if (busy) return;
+        if (status === 'Cancelled'
+          && !window.confirm(`${t.confirmCancel}\n${a.patientName} · ${a.doctorName}`)) return;
+        if (status === 'NoShow'
+          && !window.confirm(`${t.confirmNoShow}\n${a.patientName}`)) return;
+        setBusy(true);
+        void act(ctx, () => post(`/api/appointments/${a.id}/status`, { status }))
+          .finally(() => setBusy(false));
       }}>{label}</button>
   );
 

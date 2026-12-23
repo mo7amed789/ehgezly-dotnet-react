@@ -1,9 +1,19 @@
+// Apply the persisted UI language before first render (no RTL/LTR flash).
+// Inline scripts are blocked by the app CSP, so this lives in the bundle.
+try {
+  const lang = localStorage.getItem('ehgezly-lang') === 'en' ? 'en' : 'ar';
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+} catch { /* defaults stay Arabic RTL */ }
+
 import React, { Suspense, lazy } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource/cairo/400.css';
+import '@fontsource/cairo/600.css';
 import '@fontsource/cairo/700.css';
 import '@fontsource/cairo/800.css';
 import '@fontsource/inter/400.css';
+import '@fontsource/inter/600.css';
 import '@fontsource/inter/700.css';
 import '@fontsource/inter/800.css';
 import './styles.css';

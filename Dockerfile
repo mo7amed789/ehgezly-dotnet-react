@@ -61,7 +61,31 @@ ENV ASPNETCORE_ENVIRONMENT=Production \
     DemoMode=false \
     DOTNET_EnableDiagnostics=0
 COPY --from=api-build --chown=$APP_UID:$APP_UID /app/publish ./
-RUN mkdir -p /var/lib/ehgezly/data-protection-keys \
+# Litestream (pinned version + sha256 from the official release checksums.txt,
+# verified 2026-12-23) streams the SQLite WAL to Backblaze B2 on ephemeral-disk
+# hosts (Render Free). It only activates when the LITESTREAM_* B2 variables are
+# set; without them the entrypoint runs the API directly, as before. curl is
+# needed by the entrypoint's small SigV4 client for the Data Protection keys
+# archive. Refresh version AND both checksums together when updating.
+ARG TARGETARCH
+ARG LITESTREAM_VERSION=0.5.21
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "${TARGETARCH:-amd64}" in \
+         amd64) ls_arch=x86_64; ls_sha=c6bf22d41d4d33a1b7bdcab72babba74f412d20b3404ac4079dd32902c914cb6 ;; \
+         arm64) ls_arch=arm64;  ls_sha=9633042e7586712b44412c8e4326175cb27ffd23f44696a2cea82100685be066 ;; \
+         *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL -o /tmp/litestream.tar.gz \
+         "https://github.com/benbjohnson/litestream/releases/download/v${LITESTREAM_VERSION}/litestream-${LITESTREAM_VERSION}-linux-${ls_arch}.tar.gz" \
+    && echo "${ls_sha}  /tmp/litestream.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/litestream.tar.gz -C /usr/local/bin litestream \
+    && rm -f /tmp/litestream.tar.gz \
+    && litestream version
+COPY deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
+    && mkdir -p /var/lib/ehgezly/data-protection-keys \
     && chown -R "$APP_UID":"$APP_UID" /var/lib/ehgezly
 USER $APP_UID
 EXPOSE 5080
@@ -69,8 +93,8 @@ VOLUME ["/var/lib/ehgezly"]
 # Liveness/readiness are documented in docs/OBSERVABILITY.md. The image
 # HEALTHCHECK probes /api/health/live ONLY (process up, DB-independent), so a
 # corrupt/full DB cannot restart-loop the container; /api/health/ready is the
-# readiness/alert signal and /api/health is the combined manual check. The
-# aspnet image has no curl/wget, so use a bash TCP probe requiring HTTP 200.
+# readiness/alert signal and /api/health is the combined manual check. Bash
+# TCP probe requiring HTTP 200, on $PORT when the host injects one (Render).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-  CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/5080 && printf "GET /api/health/live HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && head -n 1 <&3 | grep -q " 200 "'
-ENTRYPOINT ["dotnet", "EhGezly.Api.dll"]
+  CMD bash -c 'p="${PORT:-5080}"; exec 3<>/dev/tcp/127.0.0.1/$p && printf "GET /api/health/live HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && head -n 1 <&3 | grep -q " 200 "'
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

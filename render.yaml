@@ -1,0 +1,71 @@
+# Render Blueprint — Ehgezly backend, FREE plan (Docker, single instance).
+# No persistent disk on free: the filesystem is ephemeral and the service
+# sleeps after ~15 minutes idle. Durability comes from Litestream streaming
+# the SQLite WAL to Backblaze B2 (see deploy/docker-entrypoint.sh); the DB and
+# Data Protection keys are restored from B2 on every cold start.
+# No secrets in this file: values marked sync:false are entered in the Render
+# dashboard only. See DEPLOY_CLOUDFLARE_AR.md (free deployment section).
+services:
+  - type: web
+    name: ehgezly-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: frankfurt
+    numInstances: 1
+    healthCheckPath: /api/health/live
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      # PORT is injected by Render; the entrypoint binds ASPNETCORE_URLS to it.
+      - key: DemoMode
+        value: "false"
+      - key: Database__Provider
+        value: Sqlite
+      - key: ConnectionStrings__Default
+        value: Data Source=/var/lib/ehgezly/ehgezly.db
+      - key: DataProtection__KeysDirectory
+        value: /var/lib/ehgezly/data-protection-keys
+      - key: Database__MigrateOnStartup
+        value: "true"
+      # Workstation GC keeps memory in check on the 512MB free instance.
+      - key: DOTNET_gcServer
+        value: "0"
+      - key: Cors__AllowedOrigins__0
+        value: https://ehgezly.pages.dev
+      - key: Email__PublicBaseUrl
+        value: https://ehgezly.pages.dev
+      # Litestream -> Backblaze B2 (bucket/endpoint/keys from the B2 console).
+      - key: LITESTREAM_PATH
+        value: ehgezly/db
+      - key: LITESTREAM_BUCKET
+        sync: false
+      - key: LITESTREAM_ENDPOINT
+        sync: false
+      - key: LITESTREAM_REGION
+        sync: false
+      - key: LITESTREAM_ACCESS_KEY_ID
+        sync: false
+      - key: LITESTREAM_SECRET_ACCESS_KEY
+        sync: false
+      # Secrets / site-specific values — set in dashboard, never commit.
+      - key: Jwt__Key
+        sync: false
+      - key: PasswordReset__Key
+        sync: false
+      # The Render hostname, e.g. ehgezly-api.onrender.com (no scheme).
+      - key: AllowedHosts
+        sync: false
+      # First PlatformAdmin, once: set Enabled=true plus the four
+      # EHGEZLY_BOOTSTRAP_ADMIN_* values, deploy, log in, then set
+      # Enabled=false and delete the bootstrap values.
+      - key: AdminBootstrap__Enabled
+        value: "false"
+      - key: EHGEZLY_BOOTSTRAP_ADMIN_EMAIL
+        sync: false
+      - key: EHGEZLY_BOOTSTRAP_ADMIN_PASSWORD
+        sync: false
+      - key: EHGEZLY_BOOTSTRAP_ADMIN_NAME
+        sync: false
+      - key: EHGEZLY_BOOTSTRAP_ADMIN_PHONE
+        sync: false

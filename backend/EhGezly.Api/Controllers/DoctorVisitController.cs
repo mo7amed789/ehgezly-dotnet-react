@@ -31,9 +31,12 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
     {
         var doctorId = await DoctorIdAsync();
         if (doctorId is null) return NotFound(new { error = "patient_not_found" });
-        // B-11: brief requires a met encounter; content limited to met clinics.
-        var metClinicIds = await DoctorScope.MetClinicIdsAsync(db, doctorId.Value, patientId);
-        if (metClinicIds.Count == 0) return NotFound(new { error = "patient_not_found" });
+        // B-11 (revised): pre-visit brief is read-only; grant = met before or a
+        // standing Confirmed booking with this doctor today/later. Content stays
+        // limited to this doctor's own records at the granted clinics.
+        var cairoToday = DateOnly.FromDateTime(CairoTime.FromUtc(NowUtc));
+        var chartClinicIds = await DoctorScope.ChartClinicIdsAsync(db, doctorId.Value, patientId, cairoToday);
+        if (chartClinicIds.Count == 0) return NotFound(new { error = "patient_not_found" });
         var patient = await db.Patients.Where(p => p.PatientID == patientId && p.IsActive)
             .Select(p => new { id = p.PatientID, name = p.FullName }).SingleOrDefaultAsync();
         if (patient is null) return NotFound(new { error = "patient_not_found" });
@@ -41,7 +44,7 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
         var now = NowUtc;
         var today = DateOnly.FromDateTime(CairoTime.FromUtc(now));
         var cases = await DoctorScope.OwnCases(db, doctorId.Value)
-            .Where(c => c.PatientId == patientId && metClinicIds.Contains(c.ClinicId)).Include(c => c.Clinic)
+            .Where(c => c.PatientId == patientId && chartClinicIds.Contains(c.ClinicId)).Include(c => c.Clinic)
             .OrderByDescending(c => c.UpdatedAtUtc).Take(100).ToListAsync();
         var activeCases = cases.Where(c => CareCaseStates.Active.Contains(c.Status, StringComparer.Ordinal)).ToList();
         var activeCaseIds = activeCases.Select(c => c.Id).ToList();
@@ -49,12 +52,12 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
             .Where(m => activeCaseIds.Contains(m.CareCaseId) && m.Status == MilestoneStates.Pending)
             .OrderBy(m => m.TargetDate).ThenBy(m => m.Id).Take(200).ToListAsync();
         var followUps = await DoctorScope.OwnFollowUps(db, doctorId.Value)
-            .Where(f => f.PatientId == patientId && metClinicIds.Contains(f.ClinicId) &&
+            .Where(f => f.PatientId == patientId && chartClinicIds.Contains(f.ClinicId) &&
                 (f.Status == FollowUpStates.NeedsScheduling || f.Status == FollowUpStates.NeedsRescheduling ||
                  f.Status == FollowUpStates.MissedAppointment || f.Status == FollowUpStates.Scheduled))
             .OrderBy(f => f.DueAtUtc).Take(100).ToListAsync();
         var lastNote = await db.ClinicalNotes
-            .Where(n => n.PatientId == patientId && n.DoctorId == doctorId && metClinicIds.Contains(n.ClinicId) &&
+            .Where(n => n.PatientId == patientId && n.DoctorId == doctorId && chartClinicIds.Contains(n.ClinicId) &&
                 n.Status == ClinicalNoteStates.Finalized && n.Appointment.DoctorClinic.IsActive &&
                 n.Appointment.DoctorClinic.Doctor.IsActive && n.Appointment.DoctorClinic.Clinic.IsActive)
             .OrderByDescending(n => n.FinalizedAtUtc).ThenByDescending(n => n.Id)
@@ -66,8 +69,8 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
             new Dictionary<string, object?>
             {
                 ["doctorId"] = doctorId, ["patientId"] = patientId,
-                ["clinicId"] = metClinicIds.Count == 1 ? metClinicIds[0] : 0,
-                ["count"] = metClinicIds.Count
+                ["clinicId"] = chartClinicIds.Count == 1 ? chartClinicIds[0] : 0,
+                ["count"] = chartClinicIds.Count
             });
         await db.SaveChangesAsync();
 

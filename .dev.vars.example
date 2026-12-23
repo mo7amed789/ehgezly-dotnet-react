@@ -1,0 +1,3 @@
+# Local `wrangler pages dev` variables — copy to .dev.vars (git-ignored).
+# Names only in this template; never commit real values.
+BACKEND_ORIGIN=http://localhost:5080

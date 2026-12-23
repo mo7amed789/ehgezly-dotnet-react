@@ -55,6 +55,10 @@ deploy/backup.env
 # rule; do not add new copies or ship it as the product)
 preview-ehgezly.html
 
+# Cloudflare Pages local state / filled dev vars (template stays tracked)
+.wrangler/
+.dev.vars
+
 # Logs / temp
 **/*.log
 tmp/

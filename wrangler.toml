@@ -1,0 +1,18 @@
+# Cloudflare Pages — Ehgezly frontend only.
+# The .NET 10 + SQLite backend does NOT run on Pages; it runs on a container
+# host / server, and functions/api + functions/hubs proxy to it via the
+# BACKEND_ORIGIN environment variable (set in the Cloudflare dashboard or
+# .dev.vars locally — never commit a real value here).
+# Full guide: DEPLOY_CLOUDFLARE_AR.md
+
+name = "ehgezly"
+compatibility_date = "2026-12-23"
+
+# `npm run build` in frontend/ writes the Vite output into the API wwwroot
+# (see frontend/vite.config.ts), which doubles as the Pages output directory.
+pages_build_output_dir = "backend/EhGezly.Api/wwwroot"
+
+[vars]
+# Intentionally empty: set BACKEND_ORIGIN (e.g. https://api.your-domain.example)
+# in Pages > Settings > Environment variables. The proxy returns 503 until set.
+BACKEND_ORIGIN = ""

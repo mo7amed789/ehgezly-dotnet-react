@@ -1,0 +1,20 @@
+# Railway — Ehgezly backend (Docker, single replica, SQLite on a Volume).
+# No secrets here: set variables in the Railway dashboard (names below).
+# In the dashboard also attach a Volume mounted at /var/lib/ehgezly.
+# See DEPLOY_CLOUDFLARE_AR.md for the full runbook.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/api/health/live"
+healthcheckTimeout = 120
+restartPolicyType = "ON_FAILURE"
+numReplicas = 1
+
+# Variables to set in dashboard (no values committed):
+# ASPNETCORE_ENVIRONMENT=Production, ASPNETCORE_URLS=http://0.0.0.0:5080,
+# PORT=5080, DemoMode=false, Database__Provider=Sqlite,
+# ConnectionStrings__Default, DataProtection__KeysDirectory,
+# Jwt__Key, PasswordReset__Key, AllowedHosts, Cors__AllowedOrigins__0,
+# Database__MigrateOnStartup, Email__PublicBaseUrl

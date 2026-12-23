@@ -30,16 +30,26 @@ public static class DoctorScope
             db.DoctorClinics.Any(dc => dc.DoctorID == f.DoctorId && dc.ClinicID == f.ClinicId &&
                 dc.IsActive && dc.Doctor.IsActive));
 
-    /// B-11: clinics where this doctor actually MET the patient (checked-in,
-    /// in-consultation or completed). A cancelled/future booking grants nothing.
+    /// B-11 (revised 2026-12-23 by owner decision): chart READ access for the
+    /// treating doctor is granted by clinics where this doctor actually MET the
+    /// patient (checked-in, in-consultation or completed) OR holds a standing
+    /// Confirmed booking with the patient dated today or later (Cairo date), so
+    /// the doctor can review the chart before the visit. A cancelled booking, or
+    /// a past Confirmed booking the patient never showed up for, grants nothing.
+    /// OwnAppointments already requires active assignment/doctor/clinic/patient.
+    /// Clinical content stays scoped to this doctor's own records at those clinics.
     public static readonly int[] MetStatuses = { Lookup.CheckedIn, Lookup.InConsultation, Lookup.Completed };
 
-    public static async Task<List<int>> MetClinicIdsAsync(AppDbContext db, int doctorId, int patientId) =>
+    public static async Task<List<int>> ChartClinicIdsAsync(AppDbContext db, int doctorId, int patientId,
+        DateOnly cairoToday) =>
         await OwnAppointments(db, doctorId)
-            .Where(a => a.PatientID == patientId && MetStatuses.Contains(a.BookingStatusID))
+            .Where(a => a.PatientID == patientId &&
+                        (MetStatuses.Contains(a.BookingStatusID) ||
+                         (a.BookingStatusID == Lookup.Confirmed && a.AppointmentDate >= cairoToday)))
             .Select(a => a.ClinicID).Distinct().ToListAsync();
 
-    /// B-40: clinical writes only on a real encounter (not cancelled/future).
+    /// B-40: clinical writes only on a real encounter (checked-in or later);
+    /// a standing Confirmed booking grants chart reading, never writing.
     public static bool EncounterWritable(Appointment a) => MetStatuses.Contains(a.BookingStatusID);
 
     public static async Task<List<int>> ActiveClinicIdsAsync(AppDbContext db, int doctorId) =>
