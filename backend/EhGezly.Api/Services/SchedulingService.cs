@@ -318,9 +318,13 @@ public static class SchedulingService
                     }
                     else await tx.RollbackAsync();
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
                     // Isolate the poison row; next poll retries it, others proceed.
+                    // N-14: at least leave a sanitized trace (id + type only) so a
+                    // permanently failing hold is visible instead of silent.
+                    Console.Error.WriteLine(
+                        $"WARNING: hold expiry failed for appointment {id} ({ex.GetType().Name}); will retry next poll.");
                     db.ChangeTracker.Clear();
                 }
             }

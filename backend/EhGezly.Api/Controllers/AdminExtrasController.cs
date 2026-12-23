@@ -58,6 +58,23 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
         await using var tx = db.Database.CurrentTransaction is null
             ? await db.Database.BeginTransactionAsync() : null;
         db.ChangeTracker.Clear();
+        // N-06: on deactivation, touch the target row (same-value write) BEFORE
+        // any read in this transaction, acquiring SQLite's write lock up front.
+        // Concurrent deactivations then serialize instead of both counting the
+        // same pre-change admin total in a deferred transaction.
+        if (!dto.IsActive)
+        {
+            try
+            {
+                await db.Users.Where(u => u.UserID == id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(u => u.UpdatedAt, u => u.UpdatedAt));
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
+            {
+                if (tx is not null) await tx.RollbackAsync();
+                return Conflict(new { error = "عملية متزامنة؛ أعد المحاولة", code = "user_activation_conflict" });
+            }
+        }
         var user = await db.Users.Include(u => u.UserRoles).ThenInclude(ur => ur.Role)
             .FirstOrDefaultAsync(u => u.UserID == id);
         if (user is null) { if (tx is not null) await tx.RollbackAsync(); return NotFound(new { error = "المستخدم غير موجود" }); }
@@ -78,7 +95,13 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
                 ["previousStatus"] = previousActive ? "Active" : "Inactive",
                 ["newStatus"] = dto.IsActive ? "Active" : "Inactive",
             });
-        await db.SaveChangesAsync();
+        try { await db.SaveChangesAsync(); }
+        catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException { SqliteErrorCode: 5 or 6 } ||
+            (ex is DbUpdateException dbe && DbErrors.IsTransientConflict(dbe)))
+        {
+            if (tx is not null) await tx.RollbackAsync();
+            return Conflict(new { error = "عملية متزامنة؛ أعد المحاولة", code = "user_activation_conflict" });
+        }
         if (tx is not null) await tx.CommitAsync();
         return Ok(new { id = user.UserID, isActive = user.IsActive });
     }

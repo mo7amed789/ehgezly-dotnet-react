@@ -133,7 +133,8 @@ public sealed class Round5APaymentTests
             eventRow.MerchantReference, eventRow.ProviderOrderReference, "Succeeded", eventRow.AmountMinor + 1, eventRow.Currency);
         var rejected = await new PaymentReconciliationService(db, TimeProvider.System)
             .ApplyAsync(mismatch, new AuditService(db, null));
-        Assert.Equal("Rejected", rejected.ProcessingStatus);
+        // Round 8 (B-15): captured-but-unmatched funds need reconciliation, not silent rejection.
+        Assert.Equal("RequiresReconciliation", rejected.ProcessingStatus);
         Assert.Equal("amount_mismatch", rejected.FailureCode);
     }
 

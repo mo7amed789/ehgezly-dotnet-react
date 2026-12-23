@@ -24,14 +24,22 @@ human/external prerequisite in the last section remains required before real use
 
 ## 2. Release artifacts and packaging
 
-Release output is produced by:
+Release output is produced by building the frontend **first** (`wwwroot` is
+git-ignored and `dotnet publish` only copies an existing one — it does not
+build it; the Docker image builds the frontend inside the image instead),
+then publishing, then adding the backup scripts that publish does not contain:
 
 ```powershell
+cd frontend; npm ci; npm run build; cd ..
 dotnet publish backend/EhGezly.Api/EhGezly.Api.csproj -c Release -o release/ehgezly-api
+mkdir release\ehgezly-api\scripts
+Copy-Item scripts\db-tool.mjs, scripts\backup-linux.sh release\ehgezly-api\scripts\
 ```
 
-The publish output includes the built React frontend in `wwwroot`. Templates in `deploy/` are
-placeholder-only and contain no live secrets:
+The executable compose/systemd bring-up (migrate one-shot, bootstrap,
+backup, restore drill) is in `deploy/README.md`; this runbook is the policy
+and acceptance record behind it. Templates in `deploy/` are placeholder-only
+and contain no live secrets:
 
 | File | Purpose |
 | --- | --- |
@@ -40,10 +48,11 @@ placeholder-only and contain no live secrets:
 | `deploy/ehgezly.service.example` | Hardened systemd unit for `/opt/ehgezly` |
 | `deploy/Caddyfile.example` | HTTPS reverse proxy with WebSockets and redacted access logs |
 | `deploy/nginx-ehgezly.conf.example` | nginx HTTPS reverse proxy with WebSocket map and safe log format |
-| `deploy/docker-compose.prod.example.yml` | Single-instance compose example (Caddy proxy inside the compose network; API publishes no host port) |
+| `deploy/README.md` | Executable compose/systemd bring-up from an empty volume/host (migrate + bootstrap one-shots, backup, drill) |
+| `deploy/docker-compose.prod.example.yml` | Single-instance compose example (Caddy proxy inside the compose network; API publishes no host port; `migrate`/`bootstrap` profile one-shots) |
 | `deploy/ehgezly-backup.service.example` + `deploy/ehgezly-backup.timer.example` | Daily encrypted off-host backup (systemd) |
 | `scripts/register-backup-task.ps1` | Daily encrypted off-host backup (Windows Task Scheduler) |
-| `scripts/check-package-clean.ps1` | Refuses packaging a tree/zip containing DB/WAL/SHM, Data Protection keys, or filled env files |
+| `scripts/check-package-clean.ps1` | Refuses packaging a tree/zip containing DB/backups (.db.enc), WAL/SHM, Data Protection keys, filled env/appsettings files, or build-output dirs (`-AllowWwwroot` for publish output only) |
 | `docs/INDEX.md` / `docs/OBSERVABILITY.md` | Current-vs-historical doc index; health/log/alert guide |
 | `Dockerfile` | Multi-stage frontend + .NET 10 Release image, non-root runtime |
 
@@ -51,14 +60,18 @@ Never commit a filled environment file, `Jwt:Key`, SMTP credentials, bootstrap p
 database file. `.gitignore`/`.dockerignore` exclude DB/WAL/SHM, `data-protection-keys/`,
 `node_modules`, `bin/obj`, built `wwwroot`, `work/`, and `preview-ehgezly.html`; before
 zipping or sharing any tree run
-`powershell -ExecutionPolicy Bypass -File scripts\check-package-clean.ps1` and fix every hit. The Docker image is only packaged here; build it on a host with a running Docker
+`powershell -ExecutionPolicy Bypass -File scripts\check-package-clean.ps1` and fix every hit
+(for publish output only, add `-Path .\release\ehgezly-api -AllowWwwroot`; a source-tree
+zip must never use `-AllowWwwroot`). The Docker image is only packaged here; build it on a host with a running Docker
 daemon and scan/sign it before use.
 
 ## 3. Host controls and required configuration
 
 - Supported .NET 10 runtime (SDK pinned by `global.json`: 10.0.405, `rollForward:
-  latestPatch`) and Node.js >=22.5 (24 LTS recommended) for the frontend build and
-  database tooling (`scripts/db-tool.mjs`, `node:sqlite`).
+  latestPatch`) and Node.js **>=22.13 (24 LTS recommended)** for the frontend
+  build/lint/test toolchain (pinned eslint/vitest require `^22.13`+; 22.5–22.11
+  and non-LTS 23/25 are below/outside that floor). `scripts/db-tool.mjs` alone
+  runs on >=22.5 (`node:sqlite`), but >=22.13 is the supported repo floor.
 - Dedicated unprivileged `ehgezly` account; app files read-only to it; `/var/lib/ehgezly` writable
   only by that account (directories 0700, files 0600). Environment file `root:ehgezly` mode 0640.
 - TLS terminates at a maintained reverse proxy (Caddy/nginx) bound publicly; the API listens on
@@ -209,6 +222,16 @@ starting the API:
 If startup reports pending migrations, do not change configuration to auto-migrate. Stop,
 back up, apply explicitly, and restart.
 
+**Compose/systemd hosts without SDK/EF CLI** (the runtime image and publish
+output contain neither EF CLI, Node, nor `scripts/`): use the one-shot
+procedures in `deploy/README.md` — compose `--profile migrate run --rm
+migrate`, or the transient `ehgezly-migrate` systemd unit — which start the
+API once with `Database__MigrateOnStartup=true` against the real volume/data
+directory, wait for `/api/health/ready`, and stop it. That one-shot is the
+only place auto-migration is enabled; the long-running service stays
+`MigrateOnStartup=false`. On an existing database, stop the service and take
+a verified encrypted off-host backup first, exactly as above.
+
 ## 6. Admin bootstrap (first PlatformAdmin)
 
 Run the CLI against an **empty, fully migrated** database. It uses environment variables only;
@@ -239,6 +262,13 @@ reference data).
 Alternatively, a controlled one-time startup may set `AdminBootstrap__Enabled=true` plus the same
 environment variables; disable it and remove the variables immediately after success.
 
+On compose/systemd hosts use the one-shots in `deploy/README.md` instead of a
+host SDK: compose `--profile bootstrap run --rm bootstrap-admin`, or the
+transient `ehgezly-bootstrap` systemd unit running
+`dotnet /opt/ehgezly/EhGezly.Api.dll --bootstrap-admin`. Both read
+`EHGEZLY_BOOTSTRAP_ADMIN_*` from the env file — fill them temporarily, run
+once after migrations are current, then remove them from the env file.
+
 ## 7. Backup, off-host sync, restore and retention
 
 All backups contain clinical notes, follow-up details, patient personal data, account data and
@@ -253,12 +283,25 @@ real data; this repo cannot verify any real external storage service.
 **Scheduling (do not rely on manual runs):** Linux — install
 `deploy/ehgezly-backup.service.example` + `deploy/ehgezly-backup.timer.example`
 (daily, `Persistent=true`) with `/etc/ehgezly/backup.env` (root:ehgezly 0640) holding
-`EHGEZLY_BACKUP_PASSPHRASE` and `EHGEZLY_BACKUP_OFFHOST_DIR`. Windows — run
-`scripts\register-backup-task.ps1 -Database <db> -OffHostDirectory <off-host>` once to
-create the daily `EhGezlyBackup` task. Alert if no successful backup in 26 hours
-(`docs/OBSERVABILITY.md`).
+`EHGEZLY_BACKUP_PASSPHRASE` and `EHGEZLY_BACKUP_OFFHOST_DIR`. The unit runs
+`scripts/backup-linux.sh`, which requires `scripts/db-tool.mjs` copied to
+`/opt/ehgezly/scripts/` plus Node >=22.13 on the host (neither is in the
+publish output or Docker image — see `deploy/README.md` packaging), and its
+`ReadWritePaths` placeholder **must** be replaced with the real off-host
+mount or `ProtectSystem=strict` makes the destination read-only. Each run
+encrypts the DB **and** a Data Protection keys archive, verifies both,
+copies them off-host with `.sha256` sidecars, logs the SHA-256 values to the
+journal, and retention-prunes staging + off-host to the newest 14 of each
+artifact (`EHGEZLY_BACKUP_RETENTION_COUNT`). Compose hosts: schedule the
+throwaway-Node-container pair in `deploy/README.md` §C. Windows — run
+`scripts\register-backup-task.ps1 -Database <db> -OffHostDirectory <off-host>`
+once to create the daily `EhGezlyBackup` task (dedicated account; passphrase
+from a secret manager, never `setx`; `Interactive` logon only runs while
+logged on — see the script header). Alert if no successful backup in 26
+hours (`docs/OBSERVABILITY.md`); wire the unit `OnFailure=` to a real alert.
 
-Use the WAL-aware SQLite tooling (Node >=22.5, 24 LTS recommended):
+Use the WAL-aware SQLite tooling (Node >=22.13 supported floor, 24 LTS
+recommended; `db-tool.mjs` itself needs >=22.5):
 
 ```powershell
 # WAL-safe online backup + verification + local retention (default newest 14 managed backups)
@@ -268,16 +311,24 @@ powershell -ExecutionPolicy Bypass -File scripts\backup-db.ps1 -Source 'C:\data\
 powershell -ExecutionPolicy Bypass -File scripts\backup-offhost.ps1 -Database 'C:\data\ehgezly.db' -OffHostDirectory '\\backup-host\ehgezly'
 
 # Automated disposable restore drill (validates checksum, integrity, FKs, schema, triggers,
-# migration history, Round 7A immutability triggers, and appointment-overlap behavior)
-powershell -ExecutionPolicy Bypass -File scripts\restore-drill.ps1 -Backup '\\backup-host\ehgezly\ehgezly-<UTC>.db' -ExpectedSha256 '<recorded-sha256>'
+# migration history, Round 7A immutability triggers, and appointment-overlap behavior).
+# The artifact is encrypted (.db.enc): the passphrase must be in the environment.
+$env:EHGEZLY_BACKUP_PASSPHRASE = '<from secret manager>'
+powershell -ExecutionPolicy Bypass -File scripts\restore-drill.ps1 -Backup '\\backup-host\ehgezly\ehgezly-<UTC>.db.enc' -ExpectedSha256 '<recorded-sha256>'
 ```
 
 `scripts/db-tool.mjs` refuses to target live data for restore drills; the drill copies the backup
-to a temp directory and cleans it up. The scheduled units above run the encrypted off-host
-backup daily; record the emitted SHA-256, UTC timestamp, destination and drill result in the
-operator backup log. Do not let backup sync overwrite or delete the only copy; off-host
-retention/pruning and immutable/versioned storage are operator-controlled. Test with a
-disposable destination only; the repository does not verify any real external storage service.
+to a temp directory and cleans it up. Drill minimum: an 8-migration backup
+(through Round 7B) can pass the drill probes, but the current app refuses it
+as pending Round 8 until migrated — a production restore target should carry
+all 9 migrations, and the keys archive from the same run must be restored
+with it. The scheduled units above run the encrypted off-host backup daily
+and emit SHA-256 lines (journal / `.sha256` sidecars); record the emitted
+SHA-256, UTC timestamp, destination and drill result in the operator backup
+log. Retention defaults to the newest 14 of each artifact in staging and
+off-host; immutable/versioned storage remains operator-controlled, and
+pruning must never delete the only copy. Test with a disposable destination
+only; the repository does not verify any real external storage service.
 
 For a real restore: stop the service, preserve the failed DB for investigation, verify the backup
 hash, restore to a new path, run `restore-drill.ps1`, confirm migration history and operational
@@ -286,8 +337,10 @@ or restore over a running database. Test restores at least quarterly and after s
 
 ## 8. Monitoring, health checks and incident response
 
-- Probe `GET /api/health/live` (liveness) and `GET /api/health/ready` (DB/schema
-  readiness); `GET /api/health` is the combined check used by Docker/compose. Alert on
+- Probe `GET /api/health/live` (liveness — this is what the Docker/compose
+  HEALTHCHECK uses, so a DB fault cannot restart-loop the container) and
+  `GET /api/health/ready` (DB/schema readiness — alert/stop-traffic signal);
+  `GET /api/health` is the combined manual/smoke check. Alert on
   non-200, degraded DB status, restart loops, disk/WAL growth, backup failures or a
   missing daily backup. Full guide: `docs/OBSERVABILITY.md`.
 - Admin-only notification-delivery status exposes outbox counters and allowlisted error codes;
@@ -374,7 +427,10 @@ Production.
   across restart, log-redaction tests and loopback SMTP wire tests are covered by
   `backend/EhGezly.Tests/ProductionStage1Tests.cs` and
   `backend/EhGezly.Tests/SmtpLoopbackTests.cs`.
-- Backend test suite: {{TESTCOUNT}} tests. A disposable Production-mode dry run against the
+- Backend test harness: 204 cases — 182 passing and 22 blocked in the build
+  VM by TCP-loopback restrictions (Kestrel/SMTP loopback cases), so those 22
+  are neither passes nor code failures until re-run where loopback TCP is
+  allowed. Frontend vitest: 20 tests. A disposable Production-mode dry run against the
   published Release output, WAL-safe backup, off-host copy and restore drill is executed
   with `scripts/production-dry-run.mjs` on an isolated port/DB (docs are overwritten only
   with `--write-doc`; PowerShell/Playwright sections skip with a clear message where

@@ -111,7 +111,8 @@ public sealed partial class Round5A1PaymentReliabilityTests
             .Include(x => x.Payments).SingleAsync(x => x.AppointmentID == id)).GrossCapturedMinor);
         Assert.Equal(2, await setup.Payments.CountAsync(x => x.AppointmentID == id && x.PaymentStatusID == Lookup.PayPaid));
         Assert.Equal(1, await setup.Payments.CountAsync(x => x.AppointmentID == id && x.Purpose == PaymentModels.ClinicBalance));
-        Assert.Equal(409, (await Result(await Appointments(setup, ReceptionUserId, "Receptionist").PayCash(id))).Status);
+        // Round 8 (B-33): settled PayCash replay is idempotent 200.
+        Assert.Equal(200, (await Result(await Appointments(setup, ReceptionUserId, "Receptionist").PayCash(id))).Status);
     }
 
     [Fact]

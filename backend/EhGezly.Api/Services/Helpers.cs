@@ -134,13 +134,62 @@ public static class Mapping
                 a.DoctorClinic.Doctor.IsActive && a.Patient.IsActive));
     }
 
+    /// N-01 per-action scopes: the union above is for reads (list/detail). Sensitive
+    /// mutations must use the scope of the role performing the action, otherwise a
+    /// multi-role account satisfies the check through an unrelated role (e.g. a
+    /// Receptionist+Patient paying cash at a clinic they do not staff, or a
+    /// Doctor+Patient reviewing/rescheduling another patient's appointment).
+    /// Owner-only: the account's own patient rows; no PlatformAdmin bypass, because
+    /// review/reschedule/pay-online are patient actions on one's own booking.
+    public static IQueryable<Appointment> OwnerAppointments(AppDbContext db, ClaimsPrincipal user)
+    {
+        var q = db.WithDetails();
+        var uid = CurrentUser.Id(user);
+        if (uid <= 0 || !user.IsInRole("Patient")) return q.Where(a => false);
+        return q.Where(a => a.Patient.OwnerUserID == uid);
+    }
+
+    /// Clinic-staff-only: appointments at clinics the account actively staffs as
+    /// receptionist (same active checks as the union's receptionist branch).
+    public static async Task<IQueryable<Appointment>> ClinicStaffAppointments(
+        AppDbContext db, ClaimsPrincipal user)
+    {
+        var q = db.WithDetails();
+        var uid = CurrentUser.Id(user);
+        if (uid <= 0 || !user.IsInRole("Receptionist")) return q.Where(a => false);
+        var clinicIds = await ReceptionistClinicIds(db, uid);
+        if (clinicIds.Count == 0) return q.Where(a => false);
+        return q.Where(a => clinicIds.Contains(a.ClinicID) && a.DoctorClinic.Clinic.IsActive &&
+            a.DoctorClinic.Doctor.IsActive && a.Patient.IsActive);
+    }
+
+    /// Doctor-only: appointments where the account is the (active) doctor.
+    public static IQueryable<Appointment> DoctorAppointments(AppDbContext db, ClaimsPrincipal user)
+    {
+        var q = db.WithDetails();
+        var uid = CurrentUser.Id(user);
+        if (uid <= 0 || !user.IsInRole("Doctor")) return q.Where(a => false);
+        return q.Where(a => a.DoctorClinic.Doctor.UserID == uid && a.DoctorClinic.Doctor.IsActive &&
+            a.DoctorClinic.IsActive && a.DoctorClinic.Clinic.IsActive && a.Patient.IsActive);
+    }
+
     public static async Task<List<int>> ReceptionistClinicIds(AppDbContext db, int userId) =>
         await db.ClinicReceptionists
             .Where(cr => cr.Receptionist.UserID == userId && cr.IsActive &&
                          cr.Receptionist.IsActive && cr.Clinic.IsActive)
             .Select(cr => cr.ClinicID).ToListAsync();
 
-    public static void Notify(AppDbContext db, int? userId, string title, string body, int? appointmentId = null)
+    /// <param name="eventKey">N-04: unique discriminator for THIS event occurrence
+    /// (e.g. "refund-request:42", "checkout:7", "cash-payment:9"). Callers whose
+    /// event can legitimately repeat for the same appointment/title (partial
+    /// refunds, repeated cash collections) must pass it: each distinct event then
+    /// emails once, while a retry of the same event (same key) dedupes. When
+    /// omitted, the discriminator defaults to a stable SHA-256 of title+body, so
+    /// an identical retried notification dedupes across restarts (string
+    /// GetHashCode is randomized per process and must not be used here), while a
+    /// different body (amount/status/id) is a different event.</param>
+    public static void Notify(AppDbContext db, int? userId, string title, string body, int? appointmentId = null,
+        string? eventKey = null)
     {
         if (userId is null) return;
         db.Notifications.Add(new Notification
@@ -153,9 +202,12 @@ public static class Mapping
             ?? db.NotificationPreferences.AsNoTracking()
                 .FirstOrDefault(p => p.UserID == userId.Value);
         if (pref is { EmailUpdatesEnabled: false }) return;
-        // Dedupe per user+appointment+title so a retried mutation does not re-email.
+        var discriminator = !string.IsNullOrWhiteSpace(eventKey)
+            ? eventKey.Trim()
+            : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                System.Text.Encoding.UTF8.GetBytes(title + "\n" + body)))[..32];
         var dedupe = appointmentId is { } aid
-            ? $"notify:{userId.Value}:{aid}:{title.GetHashCode(StringComparison.Ordinal):X}"
+            ? $"notify:{userId.Value}:{aid}:{discriminator}"
             : null;
         NotificationOutboxService.EnqueueEmail(db, userId, "InAppNotification", "generic_notification",
             new { title, body, appointmentId }, language: pref?.PreferredLanguage ?? "ar",

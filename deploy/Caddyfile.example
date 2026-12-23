@@ -26,6 +26,10 @@
 app.example.invalid {
 	encode zstd gzip
 
+	# Access log: in the compose example /var/log/caddy is the caddy-logs
+	# volume (survives recreation; Caddy rolls 10mb x 5 / 720h below). On a
+	# host install, create /var/log/caddy writable by the caddy user first,
+	# or Caddy fails to start; host forwarding/retention is an operator task.
 	log {
 		output file /var/log/caddy/ehgezly-access.log {
 			roll_size 10mb

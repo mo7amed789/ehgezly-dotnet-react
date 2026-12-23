@@ -98,14 +98,32 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         return cleaned.StartsWith('+') ? cleaned : "+" + cleaned;
     }
 
+    /// <summary>True for a migration-assigned duplicate-identity key ("...#dup&lt;userId&gt;").
+    /// Such accounts lost the normalized-key race to an earlier account and await a manual
+    /// merge; recomputing their key from the raw Email/Phone on any later update would
+    /// collide with the surviving account and make the duplicate row uneditable.</summary>
+    private static bool HasDupSuffix(string? normalizedKey)
+    {
+        if (string.IsNullOrEmpty(normalizedKey)) return false;
+        var marker = normalizedKey.LastIndexOf("#dup", StringComparison.Ordinal);
+        if (marker < 0 || marker + 4 >= normalizedKey.Length) return false;
+        for (var i = marker + 4; i < normalizedKey.Length; i++)
+            if (!char.IsDigit(normalizedKey[i])) return false;
+        return true;
+    }
+
     private void PrepareSave()
     {
         GuardAppendOnly();
         foreach (var entry in ChangeTracker.Entries<User>())
         {
             if (entry.State is not (EntityState.Added or EntityState.Modified)) continue;
-            entry.Entity.NormalizedEmail = NormalizeEmail(entry.Entity.Email);
-            entry.Entity.NormalizedPhone = NormalizePhone(entry.Entity.Phone);
+            // Preserve '#dup<id>' keys verbatim (see HasDupSuffix): only a manual merge
+            // that clears the suffix re-enables recomputation for that key.
+            if (!HasDupSuffix(entry.Entity.NormalizedEmail))
+                entry.Entity.NormalizedEmail = NormalizeEmail(entry.Entity.Email);
+            if (!HasDupSuffix(entry.Entity.NormalizedPhone))
+                entry.Entity.NormalizedPhone = NormalizePhone(entry.Entity.Phone);
             if (string.IsNullOrWhiteSpace(entry.Entity.SecurityStamp))
                 entry.Entity.SecurityStamp = Guid.NewGuid().ToString("N");
         }

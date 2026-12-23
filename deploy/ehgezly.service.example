@@ -2,8 +2,12 @@
 # reverse proxy (Caddy/nginx) that terminates TLS. API binds loopback only, so
 # ForwardedHeaders__KnownProxies__0=127.0.0.1 in the env file is correct here.
 # Install: copy to /etc/systemd/system/ehgezly.service, create the ehgezly
-# user/group, /opt/ehgezly (read-only app), /var/lib/ehgezly (0700, ehgezly-owned),
-# and /etc/ehgezly/ehgezly.env from deploy/.env.production.example, then
+# user/group, /opt/ehgezly (read-only app: publish output PLUS
+# scripts/db-tool.mjs and scripts/backup-linux.sh under /opt/ehgezly/scripts/
+# for backups — publish output alone does not contain them), /var/lib/ehgezly
+# (0700, ehgezly-owned), and /etc/ehgezly/ehgezly.env from
+# deploy/.env.production.example. Do NOT enable --now on an empty database:
+# run the migrate + bootstrap one-shots first (deploy/README.md), then
 # `systemctl daemon-reload && systemctl enable --now ehgezly`.
 [Unit]
 Description=EhGezly API (single-instance SQLite, cash-only pilot)
@@ -19,16 +23,21 @@ User=ehgezly
 Group=ehgezly
 WorkingDirectory=/opt/ehgezly
 # Refuse to start if the secrets env file is group/world-readable or writable.
-# Install it as root:ehgezly mode 0640 (or root:root 0600 with a root-run
-# LoadCredential setup). Never commit the real file; remove bootstrap variables
-# after first-admin provisioning.
-ExecStartPre=/bin/sh -c 'test -r /etc/ehgezly/ehgezly.env && test "$(stat -c %a /etc/ehgezly/ehgezly.env)" = "640" -o "$(stat -c %a /etc/ehgezly/ehgezly.env)" = "600"'
+# This check runs as the ehgezly user, so the file MUST be root:ehgezly mode
+# 0640 (readable by the service group, nothing for others). A root:root 0600
+# file cannot be read by this unit at all — do not use that mode here.
+# Never commit the real file; remove bootstrap variables after provisioning.
+ExecStartPre=/bin/sh -c 'test -r /etc/ehgezly/ehgezly.env && test "$(stat -c %a /etc/ehgezly/ehgezly.env)" = "640"'
 ExecStart=/usr/bin/dotnet /opt/ehgezly/EhGezly.Api.dll --urls http://127.0.0.1:5080
+EnvironmentFile=/etc/ehgezly/ehgezly.env
+# Pinned AFTER EnvironmentFile on purpose: these unit values win, so editing
+# ASPNETCORE_ENVIRONMENT / ConnectionStrings__Default /
+# DataProtection__KeysDirectory / DemoMode in ehgezly.env has NO effect.
+# Change them here in the unit if the layout ever moves.
 Environment=ASPNETCORE_ENVIRONMENT=Production
 Environment=ConnectionStrings__Default=Data Source=/var/lib/ehgezly/ehgezly.db
 Environment=DataProtection__KeysDirectory=/var/lib/ehgezly/data-protection-keys
 Environment=DemoMode=false
-EnvironmentFile=/etc/ehgezly/ehgezly.env
 Restart=on-failure
 RestartSec=5
 # Watchdog: enable ONLY after the app sends sd_notify watchdog pings

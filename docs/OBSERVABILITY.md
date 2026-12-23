@@ -10,7 +10,7 @@ an operator input (no monitoring service is bundled or verified by this repo).
 | --- | --- | --- |
 | `GET /api/health/live` | Process is up and answering HTTP. Does not depend on the DB. | Container/systemd liveness; restart only if this fails repeatedly. |
 | `GET /api/health/ready` | Process can serve traffic: DB reachable and schema current (no pending migrations). | Reverse-proxy/uptime readiness; alert + stop sending traffic if not ready. |
-| `GET /api/health` | Combined status (`status`/`db` fields). | Docker/compose `HEALTHCHECK`, smoke scripts, manual checks. |
+| `GET /api/health` | Combined status (`status`/`db` fields). | Smoke scripts and manual checks only — **not** the container HEALTHCHECK (that is `/live`, so a DB fault cannot restart-loop the container; the compose proxy starts on liveness and 502s until `/ready` passes). |
 
 Rules:
 

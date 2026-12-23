@@ -3,7 +3,8 @@
 // Exit code 1 if anything is missing; 0 when parity is OK.
 //
 // Usage:  node scripts/check-i18n.mjs   (also wired as `npm run check-i18n` in frontend/)
-// Requires Node >=22.5 (24 LTS recommended). No external dependencies; reads the
+// Runs on Node >=22.5; supported repo toolchain floor is >=22.13 (24 LTS
+// recommended — pinned eslint/vitest require ^22.13+). No external dependencies; reads the
 // TypeScript source without executing it.
 
 import fs from 'node:fs';

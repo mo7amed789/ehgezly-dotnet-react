@@ -12,7 +12,7 @@ README, and the code.
 | [`../README_AR.md`](../README_AR.md) | Local Development run, demo accounts (env-supplied password), feature/limit summary. |
 | [`PRODUCTION_DEPLOYMENT_RUNBOOK.md`](PRODUCTION_DEPLOYMENT_RUNBOOK.md) | Production pilot procedure: config fail-fast, 9 migrations, bootstrap, backup/restore, monitoring, prerequisites. |
 | [`OBSERVABILITY.md`](OBSERVABILITY.md) | Health endpoints (`/api/health/live`, `/api/health/ready`, `/api/health`), logs, alerts, backup freshness. |
-| [`../deploy/`](../deploy/) | Placeholder templates: compose (proxy in-network), Caddy, nginx, systemd, backup timer, env/appsettings examples. |
+| [`../deploy/README.md`](../deploy/README.md) + [`../deploy/`](../deploy/) | Executable compose/systemd bring-up from empty volume/host (migrate/bootstrap one-shots, backup, drill) + placeholder templates: compose (proxy in-network), Caddy, nginx, systemd, backup timer, env/appsettings examples. |
 | [`DATABASE_BACKUP_LINEAGE.md`](DATABASE_BACKUP_LINEAGE.md) | Backup hash lineage. **Snapshot-dated** — see its status banner before trusting DB state. |
 | [`STAGE1_PRODUCTION_DRYRUN.md`](STAGE1_PRODUCTION_DRYRUN.md) | Recorded dry-run results from one past run; rerun `scripts/production-dry-run.mjs --write-doc` to refresh. |
 

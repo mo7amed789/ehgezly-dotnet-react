@@ -37,6 +37,11 @@ const VisitWrapUpPanel = lazy(() => import('./DoctorVisitSupport').then((m) => (
 const PatientFollowUpsCard = lazy(() => import('./FollowUpHandoff').then((m) => ({ default: m.PatientFollowUpsCard })));
 const ReceptionFollowUpQueue = lazy(() => import('./FollowUpHandoff').then((m) => ({ default: m.ReceptionFollowUpQueue })));
 
+// Public landing is code-split too: signed-in portals never download the
+// hero/particles/marketing sections.
+const LandingTop = lazy(() => import('./Landing').then((m) => ({ default: m.LandingTop })));
+const LandingBottom = lazy(() => import('./Landing').then((m) => ({ default: m.LandingBottom })));
+
 function Lazy({ t, children }: { t: Dict; children: React.ReactNode }) {
   return <Suspense fallback={<div className="card empty" role="status">{t.loading}</div>}>{children}</Suspense>;
 }
@@ -451,6 +456,8 @@ function PublicPage({ ctx, toggleLang }: { ctx: Ctx; toggleLang: () => void }) {
   const { t } = ctx;
   const route = useHashRoute();
   const directoryRef = useRef<HTMLDivElement>(null);
+  const [dirFilter, setDirFilter] = useState<{ query: string; specId: string; nonce: number }>(
+    { query: '', specId: '', nonce: 0 });
   const scrollToDirectory = () => {
     if (route.name !== 'home') {
       window.location.hash = '#/';
@@ -460,6 +467,18 @@ function PublicPage({ ctx, toggleLang }: { ctx: Ctx; toggleLang: () => void }) {
     }
   };
   const navCls = (r: PublicRoute['name']) => (route.name === r ? 'active' : '');
+  const searchDirectory = (query: string, specId: string) => {
+    setDirFilter((f) => ({ query, specId, nonce: f.nonce + 1 }));
+    scrollToDirectory();
+  };
+  const landingProps = {
+    t, lang: ctx.lang, doctors: ctx.doctors, clinics: ctx.clinics, specs: ctx.specs,
+    onSearch: searchDirectory,
+    onBook: (d: DoctorCard) => openBooking(ctx, d),
+    onBrowseAll: scrollToDirectory,
+    onSignIn: () => openAuth(ctx, false),
+    onRegister: () => openAuth(ctx, true),
+  };
   return (
     <>
       <header className="public-header">
@@ -482,20 +501,7 @@ function PublicPage({ ctx, toggleLang }: { ctx: Ctx; toggleLang: () => void }) {
       <main className="public-main stack">
         {route.name === 'home' && (
           <>
-            <section className="hero landing">
-              <div className="hero-content">
-                <div className="eyebrow">{t.tagline}</div>
-                <h1>{t.heroTitle}</h1>
-                <p>{t.heroText}</p>
-                <div className="row">
-                  <button type="button" className="btn white" onClick={scrollToDirectory}>
-                    <Icon name="search" size={18} /> {t.findDoctor}
-                  </button>
-                  <button type="button" className="btn light" onClick={() => openAuth(ctx, true)}>{t.createAccount}</button>
-                </div>
-              </div>
-              <div className="hero-art"><Icon name="heart" size={150} /></div>
-            </section>
+            <Lazy t={t}><LandingTop {...landingProps} /></Lazy>
 
             {import.meta.env.DEV && (
             <section className="demo">
@@ -521,8 +527,10 @@ function PublicPage({ ctx, toggleLang }: { ctx: Ctx; toggleLang: () => void }) {
                 <h2>{t.findDoctor}</h2>
                 <p className="muted">{t.heroText}</p>
               </div>
-              <Directory ctx={ctx} />
+              <Directory key={dirFilter.nonce} ctx={ctx} initialQuery={dirFilter.query} initialSpecId={dirFilter.specId} />
             </section>
+
+            <Lazy t={t}><LandingBottom {...landingProps} /></Lazy>
           </>
         )}
         {route.name === 'doctor' && <PublicDoctorPage ctx={ctx} id={route.id} />}
@@ -533,6 +541,8 @@ function PublicPage({ ctx, toggleLang }: { ctx: Ctx; toggleLang: () => void }) {
         )}
       </main>
       <footer className="public-footer">
+        <div className="row justify-center"><Brand t={t} /></div>
+        <div className="muted">{t.tagline}</div>
         <div className="row justify-center">
           <a href="#/about">{t.about}</a>
           <a href="#/faq">{t.faq}</a>
@@ -1033,10 +1043,16 @@ function ForgotPasswordForm({ ctx, initialToken = '' }: { ctx: Ctx; initialToken
   );
 }
 
-function Directory({ ctx }: { ctx: Ctx }) {
+function Directory({ ctx, initialQuery = '', initialSpecId = '' }: {
+  ctx: Ctx;
+  initialQuery?: string;
+  initialSpecId?: string;
+}) {
   const { t, lang } = ctx;
-  const [search, setSearch] = useState('');
-  const [specId, setSpecId] = useState('');
+  // Landing hero search / specialty cards seed these via initial props and a
+  // remount key in PublicPage, so repeat searches re-apply cleanly.
+  const [search, setSearch] = useState(initialQuery);
+  const [specId, setSpecId] = useState(initialSpecId);
   const [clinicId, setClinicId] = useState('');
   const visible = ctx.doctors.filter((d) => {
     const q = search.trim().toLowerCase();
@@ -1756,6 +1772,7 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
   const [wsView, setWsView] = useState<'today' | 'cases'>('today');
   const [briefToken, setBriefToken] = useState(0);
   const [selectedCaseId, setSelectedCaseId] = useState<number | null>(null);
+  const chartSectionRef = useRef<HTMLDivElement | null>(null);
 
   const clinicalErrorText = useCallback((e: unknown, fallback: string) => {
     const code = e instanceof Error ? e.message : '';
@@ -1850,6 +1867,15 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
     window.addEventListener('beforeunload', handler);
     return () => window.removeEventListener('beforeunload', handler);
   }, [dirty]);
+
+  // PC merge: chart sits below the overview; scroll to it on patient open.
+  useEffect(() => {
+    if (patientId === null) return;
+    const raf = window.requestAnimationFrame(() => {
+      chartSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [patientId]);
 
   const confirmDiscard = () => !dirty || window.confirm(t.unsavedLeaveConfirm);
 
@@ -2167,6 +2193,7 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
         </div>
       </>}
 
+    <div ref={chartSectionRef} id="doctor-patient-chart" className="doctor-chart-anchor">
     {patientId === null ? (
       <div className="card empty"><Icon name="doctor" size={42} />
         <h3>{t.patientTimeline}</h3><p>{t.selectPatientForChart}</p></div>
@@ -2223,6 +2250,7 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
                   onClick={() => selectEncounter(e.appointmentId)}>
                   <strong>{fmtDate(e.date, lang)} · {fmtTime(e.startMinutes, lang)}</strong><br />
                   <small>{e.clinicName} · {statusName(e.status, lang)}</small>
+                  {e.reason && <span className="encounter-reason"><strong>{t.visitReasonLabel}</strong> {e.reason}</span>}
                 </button>
               ))}
             </div>
@@ -2237,6 +2265,11 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
                   </span>
                 </div>
                 <small>{fmtDate(activeEncounter.date, lang)} · {fmtTime(activeEncounter.startMinutes, lang)} · {activeEncounter.clinicName}</small>
+                {activeEncounter.reason ? (
+                  <p className="history-reason clinical-visit-reason"><strong>{t.visitReasonLabel}</strong> {activeEncounter.reason}</p>
+                ) : (
+                  <p className="muted clinical-visit-reason">{t.visitReasonNotProvided}</p>
+                )}
                 <label htmlFor="note-case">{t.careCases}</label>
                 <select id="note-case" value={caseId ?? ''} disabled={!!activeNote}
                   onChange={(e) => setCaseId(e.target.value ? Number(e.target.value) : null)}>
@@ -2389,6 +2422,7 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
         </div>}
       </section>
     )}
+    </div>
     </>)}
   </div>;
 }
@@ -2711,7 +2745,7 @@ function PatientHistoryPage({ ctx }: { ctx: Ctx }) {
     } catch (e) {
       if (requestId !== requestRef.current) return;
       setFailed(true);
-      showToast(errorText(t, e, t.chartUnavailable));
+      showToast(errorText(t, e, t.patientHistoryUnavailable));
     } finally {
       if (requestId === requestRef.current) setLoading(false);
     }
@@ -2738,7 +2772,7 @@ function PatientHistoryPage({ ctx }: { ctx: Ctx }) {
       </div>
       {loading && !history ? <div className="card empty" role="status">{t.loadingChart}</div>
         : failed || !history || !history.patient ? (
-          <div className="card empty" role="alert"><h3>{t.chartUnavailable}</h3>
+          <div className="card empty" role="alert"><h3>{t.patientHistoryUnavailable}</h3>
             <button type="button" className="btn small" onClick={() => void load(selectedId)}>{t.wsRetry}</button>
           </div>
         ) : (

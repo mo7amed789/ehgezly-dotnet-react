@@ -1540,7 +1540,7 @@ namespace EhGezly.Api.Data.Migrations
 
                     b.HasIndex("AppointmentID", "Purpose")
                         .IsUnique()
-                        .HasFilter("\"Status\" IN ('Created','Pending','RequiresReconciliation')");
+                        .HasFilter("\"Status\" IN ('Created','Pending')");
 
                     b.HasIndex("Provider", "ProviderOrderReference")
                         .IsUnique()

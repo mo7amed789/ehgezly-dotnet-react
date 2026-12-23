@@ -59,7 +59,13 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
         {
             var existing = await db.WithDetails().AsNoTracking().FirstOrDefaultAsync(a =>
                 a.BookedByUserID == Uid && a.IdempotencyKey == idempotencyKey);
-            if (existing is not null) return Ok(Mapping.AppointmentDto(existing));
+            if (existing is not null)
+            {
+                // N-10: same key + different payload is a conflict, not a replay.
+                if (!BookingReplayMatches(existing, dto))
+                    return Conflict(new { error = "مفتاح التكرار مستخدم لحجز مختلف", code = "idempotency_conflict" });
+                return Ok(Mapping.AppointmentDto(existing));
+            }
         }
         // Email-verification gate only when configured (contracts, default off).
         var requireVerified = HttpContext?.RequestServices
@@ -202,10 +208,36 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             {
                 var existing = await db.WithDetails().AsNoTracking().FirstOrDefaultAsync(a =>
                     a.BookedByUserID == Uid && a.IdempotencyKey == idempotencyKey);
-                if (existing is not null) return Ok(Mapping.AppointmentDto(existing));
+                if (existing is not null)
+                {
+                    // N-10: fingerprint check on the race-resolved replay too.
+                    if (!BookingReplayMatches(existing, dto))
+                        return Conflict(new { error = "مفتاح التكرار مستخدم لحجز مختلف", code = "idempotency_conflict" });
+                    return Ok(Mapping.AppointmentDto(existing));
+                }
             }
             return Conflict(new { error = "هذا الموعد تم حجزه للتو، اختر موعداً آخر" });
         }
+    }
+
+    /// N-10 payload fingerprint for booking idempotency: the stored appointment
+    /// must be the booking this payload describes. PaymentMethod is deliberately
+    /// excluded — an online hold that has since been paid/confirmed no longer
+    /// shows its original method, so it cannot be fingerprinted after the fact.
+    private static bool BookingReplayMatches(Appointment existing, BookDto dto)
+    {
+        if (existing.SessionID != dto.SessionID) return false;
+        if (existing.AppointmentTime.Hour * 60 + existing.AppointmentTime.Minute != dto.StartMinutes)
+            return false;
+        if (dto.PatientID is { } patientId && existing.PatientID != patientId) return false;
+        if (!string.IsNullOrWhiteSpace(dto.WalkInPhone))
+        {
+            var phone = IdentityNormalize.Phone(dto.WalkInPhone);
+            if (phone is null || existing.Patient.Phone != phone) return false;
+        }
+        var reason = string.IsNullOrWhiteSpace(dto.VisitReason) ? null : dto.VisitReason.Trim();
+        var storedReason = string.IsNullOrWhiteSpace(existing.VisitReason) ? null : existing.VisitReason.Trim();
+        return string.Equals(reason, storedReason, StringComparison.Ordinal);
     }
 
     private async Task<Appointment?> FindScopedAsync(int id)
@@ -213,6 +245,19 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
         var q = await Mapping.ScopedAppointments(db, User);
         return await q.FirstOrDefaultAsync(a => a.AppointmentID == id);
     }
+
+    // N-01: per-action scopes for sensitive mutations (union scope is read-only).
+    private Task<Appointment?> FindOwnerAsync(int id) =>
+        Mapping.OwnerAppointments(db, User).FirstOrDefaultAsync(a => a.AppointmentID == id);
+
+    private async Task<Appointment?> FindClinicStaffAsync(int id)
+    {
+        var q = await Mapping.ClinicStaffAppointments(db, User);
+        return await q.FirstOrDefaultAsync(a => a.AppointmentID == id);
+    }
+
+    private Task<Appointment?> FindDoctorAsync(int id) =>
+        Mapping.DoctorAppointments(db, User).FirstOrDefaultAsync(a => a.AppointmentID == id);
 
     [HttpPost("/api/doctor-workspace/follow-ups/{followUpId:int}/book")]
     [Authorize(Roles = "Doctor")]
@@ -260,6 +305,10 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
         // Receptionist check-in is the single entry point for appointment -> queue integration.
         if (dto.Status == "CheckedIn" && User.IsInRole("Receptionist"))
         {
+            // N-01: staff of THIS clinic only; owning the booking (Patient role)
+            // or being its doctor does not authorize check-in.
+            if (await FindClinicStaffAsync(id) is null)
+                return NotFound(new { error = "الحجز غير متاح" });
             try
             {
                 var entry = await new QueueService(db, clock ?? TimeProvider.System, realtime).CheckInAsync(id, Audit);
@@ -272,6 +321,10 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
         // Keep the existing doctor appointment controls usable, but make queue state authoritative.
         if ((dto.Status is "InConsultation" or "Completed") && User.IsInRole("Doctor"))
         {
+            // N-01: the appointment's own doctor only; a Doctor+Patient must not
+            // start/complete their own consultation through the patient branch.
+            if (await FindDoctorAsync(id) is null)
+                return NotFound(new { error = "الحجز غير متاح" });
             var entry = await db.QueueEntries.Include(x => x.SessionQueue)
                 .ThenInclude(x => x.DoctorSession).SingleOrDefaultAsync(x => x.AppointmentId == id);
             if (entry is null) return Conflict(new { error = "appointment_has_no_queue_ticket" });
@@ -300,6 +353,7 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
 
         // B-04: begin the write transaction first, clear the tracker, and re-read
         // state + payment facts inside it — never decide on a pre-transaction read.
+        int? queueSessionIdToPublish = null; // N-08
         await using var tx = await db.Database.BeginTransactionAsync();
         db.ChangeTracker.Clear();
         a = await FindScopedAsync(id);
@@ -375,6 +429,8 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                 queueEntry.Status = ClinicQueueStates.Cancelled;
                 queueEntry.Version++;
                 queueEntry.SessionQueue.Version++;
+                // N-08: staff/display screens must drop the cancelled ticket.
+                queueSessionIdToPublish = queueEntry.SessionQueue.DoctorSessionId;
             }
         }
         Mapping.History(db, a.AppointmentID, newStatus, Uid, dto.Reason);
@@ -404,6 +460,12 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             await tx.RollbackAsync();
             return Conflict(new { error = "appointment_state_concurrency_conflict" });
         }
+        // N-08: post-commit, best-effort realtime (same contract as QueueService).
+        if (queueSessionIdToPublish is { } publishSessionId)
+        {
+            try { realtime?.Publish(publishSessionId); }
+            catch { /* clients reconcile via REST snapshots */ }
+        }
         return Ok(Mapping.AppointmentDto(a));
     }
 
@@ -418,7 +480,9 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             // must observe the committed result, including its audit row.
             await using var tx = await db.Database.BeginTransactionAsync();
             db.ChangeTracker.Clear();
-            var a = await FindScopedAsync(id);
+            // N-01: cash collection is clinic-staff-only; a Receptionist+Patient
+            // must not settle their own booking at a clinic they do not staff.
+            var a = await FindClinicStaffAsync(id);
             if (a is null) return NotFound(new { error = "الحجز غير متاح" });
             if (!Lookup.Occupying.Contains(a.BookingStatusID)
                 && a.BookingStatusID != Lookup.Completed)
@@ -469,14 +533,18 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                 PaidAt = now
             };
             db.Payments.Add(payment);
-            Mapping.Notify(db, a.Patient.OwnerUserID, "تم استلام الدفع",
-                $"تم استلام الدفع النقدي لحجزك رقم {a.AppointmentID}.", a.AppointmentID);
             try { await db.SaveChangesAsync(); }
             catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex))
             {
                 await tx.RollbackAsync();
                 return Conflict(new { error = "تم الدفع بالفعل" });
             }
+            // N-04: notify after the payment has an id, keyed by it, so a second
+            // legitimate cash collection (e.g. clinic balance) emails again while
+            // a retry of this collection dedupes. Still inside the transaction.
+            Mapping.Notify(db, a.Patient.OwnerUserID, "تم استلام الدفع",
+                $"تم استلام الدفع النقدي لحجزك رقم {a.AppointmentID}.", a.AppointmentID,
+                eventKey: $"cash-payment:{payment.PaymentID}");
         // Audit insert shares the transaction: if it fails, the cash payment is rolled back.
             Audit.Record(AuditActions.PaymentCashConfirmed, "Payment", payment.PaymentID.ToString(),
                 AuditOutcomes.Success,
@@ -533,7 +601,8 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                 try
                 {
                     // Keep expiry side-effects and legacy response semantics; no gateway call has happened yet.
-                    var scoped = await FindScopedAsync(id);
+                    // N-01: owner-only (CreateCheckoutAsync also enforces ownership).
+                    var scoped = await FindOwnerAsync(id);
                     if (scoped is null) return NotFound(new { error = "الحجز غير متاح" });
                     if (scoped.BookingStatusID == Lookup.Pending && (scoped.HoldExpiresAt is null || scoped.HoldExpiresAt <= (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime))
                     {
@@ -583,7 +652,8 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
     [Authorize(Roles = "Patient")]
     public async Task<IActionResult> Review(int id, ReviewDto dto)
     {
-        var a = await FindScopedAsync(id);
+        // N-01: owner-only; being the visit's doctor does not authorize a review.
+        var a = await FindOwnerAsync(id);
         if (a is null) return NotFound(new { error = "الحجز غير متاح" });
         if (a.BookingStatusID != Lookup.Completed)
             return BadRequest(new { error = "التقييم متاح بعد اكتمال الزيارة" });
@@ -614,7 +684,8 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
         // B-04: transaction first, tracker cleared, state re-read inside.
         await using var tx = await db.Database.BeginTransactionAsync();
         db.ChangeTracker.Clear();
-        var original = await FindScopedAsync(id);
+        // N-01: owner-only; being the appointment's doctor does not authorize it.
+        var original = await FindOwnerAsync(id);
         if (original is null) return NotFound(new { error = "الحجز غير متاح" });
         if (original.BookingStatusID != Lookup.Confirmed)
             return BadRequest(new { error = "إعادة الجدولة متاحة للحجوزات المؤكدة فقط" });

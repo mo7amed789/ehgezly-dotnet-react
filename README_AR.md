@@ -1,42 +1,73 @@
 # احجزلي — Eh Gezly | منصة حجز طبية (.NET + React)
 
-منصة حجز وإدارة عيادات بأربع بوابات (مريض / طبيب / استقبال / مدير منصة) على قاعدة بيانات واحدة،
-مبنية على **Database Design Specification V2.1** (22 جدولاً) — ملف SQL Server الأصلي في `database/ehgezly-schema-v2.1.sql`.
+منصة حجز وإدارة عيادات بأربع بوابات (مريض / طبيب / استقبال / مدير منصة) على قاعدة بيانات واحدة.
+بدأ التصميم من **Database Design Specification V2.1** (22 جدولاً في الأصل)، لكن المخطط المشحون
+الآن **SQLite فقط وبأكثر من 44 جدولاً (44+)** وتملكه EF Core migrations حصراً. ملف
+`database/ehgezly-schema-v2.1.sql` مرجع تاريخي للتصميم فقط — **لا تنفّذه** (انظر قسم قاعدة البيانات).
 
 **إضافات V2.1 العاملة:** الدفع أونلاين (محاكاة) مع تثبيت المؤقت 15 دقيقة وتحويله لدفع نقدي، الاسترداد الجزئي/الكامل بمعرّفات تكرار (Idempotency)، الجداول الأسبوعية واستثناءات الأيام/الفترات/الورديات الإضافية مع مزامنة الجلسات منها، استعادة كلمة المرور، صفحات عامة (ملف الطبيب/العيادة، عن احجزلي، اتصل بنا، الأسئلة الشائعة، الخصوصية، الشروط)، وصفحات إدارة كاملة (المستخدمون، موظفو الاستقبال، ارتباطات الأطباء، التقييمات، صندوق رسائل التواصل، سجل المدفوعات والاسترداد).
 
 - **Backend:** ASP.NET Core Web API (.NET 10) + EF Core + JWT + Swagger
 - **Frontend:** React + TypeScript + Vite — عربي RTL افتراضياً مع زر تبديل للإنجليزية LTR، خط Cairo للعربي وInter للإنجليزي
-- **قاعدة البيانات:** SQLite افتراضياً (تشغيل فوري بدون أي إعداد) مع تبديل موثّق إلى SQL Server
+- **قاعدة البيانات:** **SQLite فقط** (لا يوجد SQL Server provider في الكود؛ التبديل إليه غير مدعوم)
 
 ## المتطلبات
 
 - .NET 10 SDK (مثبّت في `global.json`: ‏10.0.405 مع `rollForward: latestPatch`)
-- Node.js ‏>=22.5 (يُنصح بـ 24 LTS) — للواجهة وأدوات قاعدة البيانات (`scripts/db-tool.mjs`)
+- Node.js ‏**>=22.13** (يُنصح بـ **24 LTS**) — هذا حدّ سلسلة الأدوات كلها: حزم الواجهة المثبّتة
+  (eslint/vitest) تتطلب `^22.13` على الأقل، فنسخ 22.5–22.11 قد تجتاز فحوصاً قديمة ثم تفشل في
+  `lint`/`test`. أداة قاعدة البيانات وحدها (`scripts/db-tool.mjs`) تعمل من >=22.5، لكن لا تعتمد
+  على ذلك كحدّ للمشروع. تجنّب إصدارات Node غير LTS (23/25 خارج نطاق vitest المثبّت).
 
-## التشغيل — الطريقة الأسرع (أمر واحد)
+## التشغيل — الطريقة الأسرع (من نسخة نظيفة / clean clone)
 
-الواجهة مبنية جاهزاً داخل `backend/EhGezly.Api/wwwroot`، فشغّل الـ API فقط:
+**تنبيه أول تشغيل:** مجلد `backend/EhGezly.Api/wwwroot` (الواجهة المبنية) **غير موجود في git**
+(مُتجاهل عمداً)، فمن نسخة نظيفة يجب بناء الواجهة مرة واحدة أولاً، وإلا عمل الـ API/Swagger فقط
+بدون واجهة. (صورة Docker تبني الواجهة بنفسها داخل البناء، فلا تحتاج هذه الخطوة.)
+وكذلك `DemoMode` معطّل افتراضياً ومفتاح `Jwt:Key` فارغ في `appsettings.json`، فأمر `dotnet run`
+وحده من نسخة نظيفة **سيفشل** برسالة `Jwt:Key is not configured` — استخدم `run.bat`/`run.sh`
+أو اضبط المتغيرات كما في الخيارات أسفله.
 
 ```powershell
-cd backend\EhGezly.Api
-dotnet run
+# 1) بناء الواجهة مرة واحدة (من جذر المشروع)
+cd frontend
+npm ci
+npm run build
+cd ..
+
+# 2) اختيار كلمة مرور محلية قوية للحسابات التجريبية (لا تُحفظ في أي ملف)
+$env:Demo__Password = '<كلمة-مرور-محلية-قوية-من-اختيارك>'
+
+# 3) التشغيل: run.bat يضبط Development + DemoMode=true محلياً (loopback فقط)
+.\run.bat
 ```
+
+على Linux/macOS: نفس الخطوات مع `export Demo__Password='...'` ثم `./run.sh`.
 
 ثم افتح المتصفح على: **http://localhost:5080**
 
 - واجهة Swagger لتوثيق الـ API: http://localhost:5080/swagger
-- أول تشغيل في Development ينشئ مخطط SQLite من EF Core migrations ثم يضيف بيانات العرض فقط عند تفعيل `DemoMode`.
+- أول تشغيل في Development ينشئ مخطط SQLite من EF Core migrations ثم يضيف بيانات العرض
+  والحسابات التجريبية فقط عند تفعيل `DemoMode` مع `Demo__Password` مضبوطاً.
+
+### خيارات الإقلاع المحلي (اختر واحداً)
+
+| الخيار | ما تضبطه | النتيجة |
+|---|---|---|
+| **تجريبي (الأسرع)** | `run.bat` / `run.sh` (يضبطان `ASPNETCORE_ENVIRONMENT=Development` و`DemoMode=true` إن لم تضبطهما) + `Demo__Password` قبلها | يقلع بدون `Jwt__Key` (مفتاح مؤقت لكل تشغيل، الجلسات تنتهي بإعادة التشغيل) وتُزرع الحسابات التجريبية. بدون `Demo__Password` يقلع أيضاً لكن بلا حسابات تجريبية. **محلي loopback فقط** — الدخول التجريبي يمنح PlatformAdmin، والإنتاج يرفض `DemoMode=true`. |
+| **يدوي تجريبي** | `$env:DemoMode='true'` و`$env:Demo__Password='...'` ثم `dotnet run` داخل `backend\EhGezly.Api` | نفس ما سبق بدون السكربت. |
+| **بدون تجريبي** | `$env:DemoMode='false'` و`$env:Jwt__Key='<مفتاح-عشوائي-64-حرفاً-أو-بايت-على-الأقل-من-مدير-أسرار>'` ثم `dotnet run` (أو `run.bat` بعد ضبطهما — يرفض الإقلاع إن غاب `Jwt__Key`) | لا حسابات/بيانات تجريبية ولا مفتاح مؤقت. للإنتاج لا تستخدم هذا المسار اليدوي: اتبع `deploy/README.md` + runbook. |
 - قاعدة قائمة من إصدار سابق لا تُرقّى تلقائياً دون اعتماد صريح؛ استخدم `scripts\adopt-migrations.ps1` بعد أخذ نسخة احتياطية موثقة، ثم `scripts\migrate-db.ps1`.
 - لا تحذف قاعدة تحتوي بيانات حقيقية لإعادة البدء. استخدم ملفاً جديداً ومهاجرات صريحة، واحتفظ بنسخة احتياطية قابلة للاسترجاع قبل أي تغيير.
 
 ## التشغيل للتطوير (واجهة + API منفصلين)
 
-ترمينال 1 — الـ API:
+ترمينال 1 — الـ API (من جذر المشروع؛ `run.bat` يضبط Development + `DemoMode=true`،
+واضبط `Demo__Password` قبله إن أردت الحسابات التجريبية — أو يدوياً
+`$env:DemoMode='true'` ثم `dotnet run` داخل `backend\EhGezly.Api`):
 
 ```powershell
-cd backend\EhGezly.Api
-dotnet run
+.\run.bat
 ```
 
 ترمينال 2 — الواجهة (Vite على 5173 ويمرّر `/api` إلى 5080):
@@ -63,15 +94,22 @@ cd backend
 dotnet test EhGezly.Tests\EhGezly.Tests.csproj
 ```
 
-{{TESTCOUNT}} اختبار xUnit تغطي: توليد الجلسات والسعة وتأثير الاستثناءات، الحجز أونلاين والمهلة 15 دقيقة والتحويل للدفع النقدي، الاسترداد الجزئي/الكامل والـ idempotency، صلاحيات الأدمن وإدارة المستخدمين وموظفي الاستقبال والارتباطات والتقييمات، استعادة كلمة المرور، الملفات العامة، تجميعات التقارير، النسخ الاحتياطي، اعتماد المخطط، سجل التدقيق، والتراجع والتزامن.
+حزمة اختبارات الخلفية (backend harness): **204 حالات — 182 ناجحة و22 محجوبة في بيئة الـ VM
+بسبب TCP loopback (حالات Kestrel/SMTP) فلم تكتمل هناك**؛ لا تُقرأ الـ22 كنجاح ولا كفشل كود،
+وتحتاج إعادة تشغيل على جهاز يسمح بـ loopback TCP للحكم عليها. اختبارات الواجهة (vitest):
+**20 اختباراً** (`cd frontend; npm test`). التغطية تشمل: توليد الجلسات والسعة وتأثير الاستثناءات، الحجز أونلاين والمهلة 15 دقيقة والتحويل للدفع النقدي، الاسترداد الجزئي/الكامل والـ idempotency، صلاحيات الأدمن وإدارة المستخدمين وموظفي الاستقبال والارتباطات والتقييمات، استعادة كلمة المرور، الملفات العامة، تجميعات التقارير، النسخ الاحتياطي، اعتماد المخطط، سجل التدقيق، والتراجع والتزامن.
 
 ## حسابات تجريبية (للتطوير فقط)
 
 كلمة مرور الحسابات التجريبية **ليست منشورة ولا مثبتة في الكود**: تُضبط محلياً فقط عبر
-متغير البيئة `Demo__Password` قبل أول تشغيل، وبدونها لا تُزرع حسابات تجريبية أصلاً:
+متغير البيئة `Demo__Password` قبل أول تشغيل، وبدونها لا تُزرع حسابات تجريبية أصلاً.
+ولا بد أيضاً من `DemoMode=true` (معطّل افتراضياً) — `run.bat`/`run.sh` يضبطانه لك،
+أو يدوياً:
 
 ```powershell
-$env:Demo__Password = '<اختر-كلمة-مرور-قوية-محلية-فقط>'
+$env:DemoMode = 'true'
+$env:Demo__Password = '<كلمة-مرور-محلية-قوية-من-اختيارك>'
+cd backend\EhGezly.Api
 dotnet run
 ```
 
@@ -101,49 +139,49 @@ dotnet run
 - نقاط الصحة: `GET /api/health/live` و`GET /api/health/ready` و`GET /api/health`
   (انظر `docs/OBSERVABILITY.md`). فهرس الوثائق الحالي/التاريخي في `docs/INDEX.md`.
 
-## التبديل إلى SQL Server
+## قاعدة البيانات: SQLite فقط (لا تبديل إلى SQL Server)
 
-المشروع مصمم على مخطط V2.1 الخاص بـ SQL Server. للتبديل عدّل `backend/EhGezly.Api/appsettings.json`:
+المزوّد المشحون الوحيد هو **SQLite**، والمخطط (44+ جدولاً) تملكه EF Core migrations في
+`backend/EhGezly.Api/Data/Migrations` حصراً. **لا يوجد SQL Server provider في الكود**،
+وضبط `Database:Provider` على `SqlServer` لا يبدّل شيئاً مدعوماً — سيُرفض/يفشل الإقلاع.
+أي انتقال مستقبلي إلى SQL Server يحتاج baseline migrations منفصلة واختباراً على
+SQL Server حقيقي أولاً، وهو غير موجود حالياً.
 
-```json
-"Database": { "Provider": "SqlServer" },
-"ConnectionStrings": {
-  "Default": "Server=localhost;Database=EhGezly;Trusted_Connection=True;TrustServerCertificate=True"
-}
-```
-
-عند أول تشغيل سينشئ EF Core الجداول من النموذج؛ البيانات التجريبية لا تُزرع إلا في Development مع `DemoMode` و`Demo__Password` مضبوطاً.
-بديلاً عن ذلك يمكنك تنفيذ `database/ehgezly-schema-v2.1.sql` يدوياً في SSMS أولاً
-(فيه الجداول والفهارس والإجراءات `usp_BookAppointment` و`usp_ExpirePendingHolds`)،
-ثم تشغيل الـ API على نفس القاعدة.
-**ملحوظة صادقة:** مسار SQL Server لم يُختبر على SQL Server حقيقي في بيئة البناء (اختُبر SQLite فقط).
+ملف `database/ehgezly-schema-v2.1.sql` هو مواصفة التصميم الأصلية V2.1 (22 جدولاً،
+بلهجة SQL Server) ويُحفظ كمرجع تاريخي لتتبّع نية التصميم فقط — **لا تنفّذه في SSMS
+ولا على أي قاعدة**؛ سينشئ مخططاً ناقصاً غير متوافق مع التطبيق الحالي.
 
 لا يوجد مفتاح JWT مثبت في `appsettings.json` (القيمة فارغة): في Development مع
-`DemoMode` يُولّد مفتاح مؤقت لكل تشغيل (الجلسات تنتهي بإعادة التشغيل)، وفي الإنتاج
-يرفض التطبيق الإقلاع دون مفتاح قوي (64 حرفاً/بايت على الأقل) من متغير بيئة أو
-مدير أسرار:
+`DemoMode=true` يُولّد مفتاح مؤقت لكل تشغيل (الجلسات تنتهي بإعادة التشغيل)، وفي غير
+ذلك — ومنه الإنتاج — يرفض التطبيق الإقلاع دون مفتاح قوي (64 حرفاً/بايت على الأقل)
+من متغير بيئة أو مدير أسرار:
 
 ```powershell
+$env:DemoMode = 'false'
 $env:Jwt__Key = "<مفتاح-عشوائي-طويل-من-مدير-الأسرار-64-حرفا-على-الأقل>"
 dotnet run
 ```
+
+للنشر الفعلي (compose/systemd، migrations، أول مدير، نسخ احتياطي) اتبع الإجراء
+القابل للتنفيذ في `deploy/README.md` و`docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`،
+ولا تستخدم إعدادات التطوير المحلية في الإنتاج.
 
 ## هيكل المشروع
 
 ```text
 ehgezly-dotnet-react/
 ├── backend/EhGezly.Api/     ASP.NET Core Web API
-│   ├── Models/              كيانات مطابقة لجداول V2.1 الـ22
+│   ├── Models/              كيانات المخطط الحالي (44+ جدولاً، SQLite/EF migrations)
 │   ├── Data/                DbContext + migrations + Seed (بيانات فقط + مزامنة جلسات)
 │   ├── Controllers/         Auth / Public / Appointments / Portal / Admin
 │   │                        Schedules (جداول+استثناءات+مزامنة) / Payments (سجل+استرداد) / AdminExtras
 │   ├── Dtos/  Services/     عقود الطلبات + التوقيت (Africa/Cairo) + SchedulingService + HoldExpiryService
-│   └── wwwroot/             الواجهة المبنية (تُقدَّم من نفس السيرفر)
-├── backend/EhGezly.Tests/   اختبارات xUnit ({{TESTCOUNT}} اختبار)
-├── frontend/                React + TypeScript + Vite
+│   └── wwwroot/             الواجهة المبنية — تُولَّد محلياً (npm run build) أو داخل Docker؛ غير موجودة في git
+├── backend/EhGezly.Tests/   اختبارات الخلفية (204 حالات: 182 ناجحة + 22 محجوبة TCP-loopback في VM)
+├── frontend/                React + TypeScript + Vite (vitest: 20 اختباراً)
 │   └── src/                 App.tsx (البوابات + الصفحات العامة) + api.ts + i18n.ts + content.ts + styles.css
-├── database/                سكربت SQL Server الأصلي V2.1
-├── deploy/                  قوالب نشر (compose/Caddy/nginx/systemd/backup) — placeholders
+├── database/                مواصفة V2.1 التاريخية (22 جدولاً) — مرجع فقط، لا تُنفَّذ
+├── deploy/                  قوالب نشر + deploy/README.md (إجراء compose/systemd من الصفر)
 ├── docs/                    runbook الإنتاج + فهرس الوثائق (docs/INDEX.md)
 ├── scripts/                 نسخ احتياطي/ترحيل/smoke/dry-run
 └── preview-ehgezly.html     نموذج تصميم ثابت ببيانات وهمية — ليس التطبيق

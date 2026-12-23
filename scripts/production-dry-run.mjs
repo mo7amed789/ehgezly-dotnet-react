@@ -11,7 +11,8 @@
 //                  message on non-Windows hosts without pwsh)
 // Test secrets come from EHGEZLY_DRYRUN_* env vars when set, otherwise they are
 // generated per run — no test password/JWT key is hardcoded in this file.
-// Requires Node >=22.5 (24 LTS recommended).
+// Runs on Node >=22.5; supported repo toolchain floor is >=22.13 (24 LTS
+// recommended — pinned eslint/vitest require ^22.13+).
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -338,7 +339,7 @@ async function waitEmail(predicate, label, timeout = 15000) {
 // ---------------------------------------------------------------------------
 // 1) Explicit migrations + Round 7A/7B verification + admin bootstrap CLI
 // ---------------------------------------------------------------------------
-efUpdate(dbPath); // all eight migrations on a new disposable DB
+efUpdate(dbPath); // all nine migrations on a new disposable DB
 const mainInfo = dbTool(['verify', dbPath]);
 assert.equal(mainInfo.ok, true);
 assert.equal(mainInfo.migrations.length, 9);
@@ -382,7 +383,7 @@ results.adminBootstrap = { weakPasswordRejected: true, firstRunCreated: true, se
 // ---------------------------------------------------------------------------
 // 2) Production fail-fast matrix (spawn actual published Release host)
 // ---------------------------------------------------------------------------
-efUpdate(pendingDb, '20261222155125_Round7ADoctorWorkspace'); // seven migrations only -> Round 7B pending
+efUpdate(pendingDb, '20261222155125_Round7ADoctorWorkspace'); // seven migrations only -> Round 7B + Round 8 pending
 const failFastCases = [
   ['missing-database', { ConnectionStrings__Default: `Data Source=${missingDb}` }, /does not exist/i],
   ['pending-migrations', { ConnectionStrings__Default: `Data Source=${pendingDb}` }, /pending EF Core migrations/i],

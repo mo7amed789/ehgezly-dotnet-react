@@ -537,6 +537,10 @@ function cmdVerify(file, flags) {
   if (file && fs.existsSync(file) && isEncryptedFile(file)) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ehgezly-verify-'));
     const plain = path.join(tmpDir, 'verify.db');
+    // out() calls process.exit, which does NOT run finally blocks: the decrypted
+    // plaintext copy must be deleted BEFORE out(), on every path, or each verify
+    // of an encrypted backup leaves a full unencrypted database in TEMP.
+    let payload, code;
     try {
       decryptFile(file, plain);
       const info = inspect(plain, null);
@@ -544,11 +548,14 @@ function cmdVerify(file, flags) {
       info.size = fs.statSync(file).size; info.sha256 = sha256File(file);
       if (flags.sha256) info.checksumMatched = info.sha256 === String(flags.sha256).toLowerCase();
       info.ok = info.ok && info.checksumMatched !== false;
-      out(info, info.ok ? 0 : 1);
+      payload = info; code = info.ok ? 0 : 1;
     } catch (e) {
-      out({ ok: false, file, encrypted: true, error: 'decrypt_failed',
-        message: String(e.message || e).slice(0, 200) }, 1);
+      payload = { ok: false, file, encrypted: true, error: 'decrypt_failed',
+        message: String(e.message || e).slice(0, 200) };
+      code = 1;
     } finally { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ } }
+    out(payload, code);
+    return;
   }
   const info = inspect(file, flags.sha256);
   info.encrypted = false;
@@ -577,6 +584,7 @@ async function cmdRestoreTest(backupFile, flags) {
     integrity: null, foreignKeyViolations: null,
     tablesOk: false, indexesOk: false, triggersOk: false,
     missingTables: [], missingIndexes: [], missingTriggers: [],
+    invalidIndexes: [], invalidTriggers: [],
     migrations: [], migrationsOk: false, round7aImmutability: null, round7bCaseManagement: null,
     counts: {}, representative: {}, disposableWrite: null, cleanedUp: false,
   };
@@ -621,9 +629,14 @@ async function cmdRestoreTest(backupFile, flags) {
     result.missingTables = info.missingTables;
     result.missingIndexes = info.missingIndexes;
     result.missingTriggers = info.missingTriggers;
+    result.invalidIndexes = info.invalidIndexes ?? [];
+    result.invalidTriggers = info.invalidTriggers ?? [];
     result.tablesOk = !info.error && info.missingTables.length === 0;
-    result.indexesOk = !info.error && info.missingIndexes.length === 0;
-    result.triggersOk = !info.error && info.missingTriggers.length === 0;
+    // Present-but-wrong indexes/triggers fail the drill too, not only missing ones.
+    result.indexesOk = !info.error && info.missingIndexes.length === 0
+      && result.invalidIndexes.length === 0;
+    result.triggersOk = !info.error && info.missingTriggers.length === 0
+      && result.invalidTriggers.length === 0;
     result.counts = info.counts;
     result.migrations = info.migrations ?? [];
     result.migrationsOk = result.migrations.length > 0 && info.migrationsContiguous === true;
@@ -675,16 +688,24 @@ async function cmdRestoreTest(backupFile, flags) {
                "DurationMinutes","ConsultationPrice","QueueNumber","SessionID","CreatedAt")
               VALUES (?, ?, ?, ?, ?, '2099-01-01', ?, 30, '450.0', 1, ?, ?)`);
             insertAppt.run(dc.DoctorID, dc.ClinicID, patient.PatientID, user.UserID, status.BookingStatusID, '10:00:00', sessionId, now);
+            // Second insert uses a DIFFERENT patient so the DOCTOR overlap trigger
+            // is what fires (same patient would trip patient_appointment_overlap first).
+            const otherPatient = db.prepare(
+              'SELECT PatientID FROM Patients WHERE PatientID <> ? ORDER BY PatientID LIMIT 1').get(patient.PatientID);
             let overlapRejected = false, overlapMessage = null;
             try {
-              insertAppt.run(dc.DoctorID, dc.ClinicID, patient.PatientID, user.UserID, status.BookingStatusID, '10:15:00', sessionId, now);
+              insertAppt.run(dc.DoctorID, dc.ClinicID, otherPatient?.PatientID ?? patient.PatientID,
+                user.UserID, status.BookingStatusID, '10:15:00', sessionId, now);
             } catch (e) {
               overlapRejected = true;
               overlapMessage = String(e && e.message || e);
             }
             result.disposableWrite = {
               inserted: true, overlapRejected,
-              rejectedByTrigger: overlapRejected && /appointment_overlap/.test(overlapMessage || ''),
+              // Exact doctor-overlap message: a bare /appointment_overlap/ would also
+              // match 'patient_appointment_overlap' and pass with the doctor trigger gone.
+              rejectedByTrigger: overlapRejected
+                && /(^|[^A-Za-z0-9_])appointment_overlap([^A-Za-z0-9_]|$)/.test(overlapMessage || ''),
               overlapMessage: (overlapMessage || '').slice(0, 200),
             };
             // Round 7A: verify finalized-note/addendum immutability triggers on the temp copy.
@@ -899,9 +920,11 @@ function cmdAdopt(file, flags) {
   };
 
   let db;
+  // out() exits the process without running finally: close the DB first.
+  const finish = (code) => { try { db && db.close(); } catch { /* ignore */ } out(result, code); };
   try { db = new DatabaseSync(file, { timeout: 5000 }); } catch (e) {
     result.error = String(e && e.message || e).slice(0, 300);
-    out(result, 1);
+    finish(1);
   }
   let done = false;
   try {
@@ -926,7 +949,7 @@ function cmdAdopt(file, flags) {
           .every((m, i) => m === KNOWN_MIGRATIONS[i]);
         if (!contiguous) {
           result.error = 'unexpected_migration_history';
-          db.exec('ROLLBACK'); done = true; out(result, 1);
+          db.exec('ROLLBACK'); done = true; finish(1);
         }
         if (ids.length === 1) {
           const diffs = diffSchemas(expected.shape, extractSchema(db));
@@ -935,7 +958,7 @@ function cmdAdopt(file, flags) {
           result.diffs = diffs.slice(0, 25);
           if (diffs.length) {
             result.error = 'schema_mismatch_after_adoption';
-            db.exec('ROLLBACK'); done = true; out(result, 1);
+            db.exec('ROLLBACK'); done = true; finish(1);
           }
         } else {
           result.schemaMatches = null; // later migrations legitimately changed the schema
@@ -945,12 +968,12 @@ function cmdAdopt(file, flags) {
         result.noOp = true;
         db.exec('ROLLBACK');
         done = true;
-        out(result, 0);
+        finish(0);
       }
       result.error = 'unexpected_migration_history';
       db.exec('ROLLBACK');
       done = true;
-      out(result, 1);
+      finish(1);
     }
 
     // Schema equivalence check (strict): unexpected tables/columns/indexes/FKs/checks/triggers reject.
@@ -987,7 +1010,7 @@ function cmdAdopt(file, flags) {
       result.dryRun = true;
       db.exec('ROLLBACK'); // dry-run never changes the file
       done = true;
-      out(result, 0);
+      finish(0);
     }
 
     // Mark the baseline as applied (same history table shape EF Core uses).
@@ -998,12 +1021,12 @@ function cmdAdopt(file, flags) {
     result.adopted = true;
     result.changed = true;
     done = true;
-    out(result, 0);
+    finish(0);
   } catch (e) {
     if (!done) {
       try { db.exec('ROLLBACK'); } catch { /* ignore */ }
       if (!result.error) result.error = String(e && e.message || e).slice(0, 300);
-      out(result, 1);
+      finish(1);
     }
   } finally {
     try { db && db.close(); } catch { /* ignore */ }
@@ -1013,6 +1036,7 @@ function cmdAdopt(file, flags) {
 function cmdHistory(file) {
   if (!file || !fs.existsSync(file)) out({ ok: false, error: 'file_missing' }, 1);
   const db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
+  let payload;
   try {
     const appTables = db.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__EF%'").get().c;
     const hasHistory = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='__EFMigrationsHistory'").get();
@@ -1020,8 +1044,9 @@ function cmdHistory(file) {
       ? db.prepare('SELECT "MigrationId", "ProductVersion" FROM "__EFMigrationsHistory" ORDER BY "MigrationId"').all()
       : [];
     const triggers = db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name").all().map(r => r.name);
-    out({ ok: true, file, hasHistory, applicationTables: appTables, rows, triggers });
+    payload = { ok: true, file, hasHistory, applicationTables: appTables, rows, triggers };
   } finally { db.close(); }
+  out(payload);
 }
 
 const { positional, flags } = parseArgs(process.argv.slice(2));

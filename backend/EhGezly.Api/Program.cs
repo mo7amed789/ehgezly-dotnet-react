@@ -568,7 +568,11 @@ app.Use(async (context, next) =>
 {
     var path = context.Request.Path;
     var isApi = path.StartsWithSegments("/api");
-    if (isApi && context.User.Identity?.IsAuthenticated == true)
+    // N-02: the gate covers SignalR negotiate/connect too — a temporary-password
+    // account must not take staff queue subscriptions before changing it.
+    // Display-token principals carry no "mcp" claim and are unaffected.
+    var isHub = path.StartsWithSegments("/hubs");
+    if ((isApi || isHub) && context.User.Identity?.IsAuthenticated == true)
     {
         // MustChangePassword gate (contracts): only me/change-password/logout.
         if (context.User.FindFirst("mcp")?.Value == "1" &&
@@ -580,6 +584,7 @@ app.Use(async (context, next) =>
             await context.Response.WriteAsJsonAsync(new { error = "password_change_required", code = "password_change_required" });
             return;
         }
+        if (!isApi) { await next(); return; } // CSRF header rule below is API-only
         // CSRF: cookie-authenticated mutations must carry the client header;
         // Bearer requests are exempt (no ambient credential).
         var mutating = context.Request.Method is "POST" or "PUT" or "PATCH" or "DELETE";

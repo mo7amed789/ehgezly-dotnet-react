@@ -310,8 +310,11 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
             CreatedAt = clock.GetUtcNow().UtcDateTime
         };
         db.PaymentRefunds.Add(refund);
+        // N-04: keyed by the refund request, so each partial refund emails once
+        // (even for a repeated amount) and a finalize retry dedupes.
         Mapping.Notify(db, finalPayment.Appointment.Patient.OwnerUserID, "تم استرداد مبلغ",
-            $"تم استرداد {refund.Amount:0.##} ج.م من دفعة حجزك رقم {finalPayment.AppointmentID}.", finalPayment.AppointmentID);
+            $"تم استرداد {refund.Amount:0.##} ج.م من دفعة حجزك رقم {finalPayment.AppointmentID}.", finalPayment.AppointmentID,
+            eventKey: $"refund-request:{request.Id}");
         var isFull = finalPayment.PaymentStatusID == Lookup.PayRefunded;
         await db.SaveChangesAsync(ct);
         request.RefundID = refund.RefundID;

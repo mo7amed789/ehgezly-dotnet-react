@@ -76,6 +76,24 @@ public class AuthController(AppDbContext db, IConfiguration config, IHostEnviron
             : Ok(new { user = userDto });
     }
 
+    /// N-07: atomic failed-attempt counting. The increment is a single
+    /// conditional UPDATE (no read-modify-write), so parallel attempts cannot
+    /// under-count; reaching 5 sets the 15-minute lockout and resets the
+    /// counter in a second conditional update. Attempts already past the
+    /// lockout check cannot increment once the lock is set.
+    private async Task RecordFailedAttemptAsync(int userId, DateTime now)
+    {
+        await db.Users.Where(u => u.UserID == userId && u.IsActive &&
+                (u.LockoutEndUtc == null || u.LockoutEndUtc <= now))
+            .ExecuteUpdateAsync(s => s.SetProperty(u => u.FailedLoginCount, u => u.FailedLoginCount + 1));
+        await db.Users.Where(u => u.UserID == userId && u.FailedLoginCount >= 5 &&
+                (u.LockoutEndUtc == null || u.LockoutEndUtc <= now))
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(u => u.LockoutEndUtc, now.AddMinutes(15))
+                .SetProperty(u => u.FailedLoginCount, 0));
+        db.ChangeTracker.Clear();
+    }
+
     private void EnqueueEmailVerification(User user, DateTime issuedAt)
     {
         user.EmailVerificationIssuedAtUtc = issuedAt;
@@ -153,15 +171,7 @@ public class AuthController(AppDbContext db, IConfiguration config, IHostEnviron
             if (user is null || !user.IsActive)
                 _hasher.VerifyHashedPassword(new User(), DummyHash, dto.Password);
             else
-            {
-                user.FailedLoginCount++;
-                if (user.FailedLoginCount >= 5)
-                {
-                    user.LockoutEndUtc = now.AddMinutes(15);
-                    user.FailedLoginCount = 0;
-                }
-                await db.SaveChangesAsync();
-            }
+                await RecordFailedAttemptAsync(user.UserID, now); // N-07 atomic
             var failure = Audit.RecordAnonymous(AuditActions.Login, "User", null, AuditOutcomes.Failure,
                 new Dictionary<string, object?> { ["method"] = "password", ["errorCode"] = "invalid_credentials" });
             await Audit.TrySaveStandaloneAsync(failure);
@@ -215,19 +225,34 @@ public class AuthController(AppDbContext db, IConfiguration config, IHostEnviron
     }
 
     [Authorize]
+    [EnableRateLimiting("auth")] // N-07: same credential-endpoint budget as login
     [HttpPost("change-password")]
     public async Task<IActionResult> ChangePassword(ChangePasswordDto dto)
     {
         var id = CurrentUser.Id(User);
         var user = await db.Users.FirstOrDefaultAsync(u => u.UserID == id && u.IsActive);
         if (user is null) return Unauthorized();
+        var now = NowUtc;
+        // N-07: a locked account cannot keep guessing the current password here.
+        if (user.LockoutEndUtc is { } lockEnd && lockEnd > now)
+        {
+            var retry = (int)Math.Ceiling((lockEnd - now).TotalSeconds);
+            Response.Headers.RetryAfter = retry.ToString();
+            return StatusCode(StatusCodes.Status429TooManyRequests,
+                new { error = "account_locked", code = "account_locked", retryAfterSeconds = retry });
+        }
         if (_hasher.VerifyHashedPassword(user, user.PasswordHash, dto.CurrentPassword)
             == PasswordVerificationResult.Failed)
+        {
+            await RecordFailedAttemptAsync(user.UserID, now); // N-07 failure counting
             return BadRequest(new { error = "كلمة المرور الحالية غير صحيحة", code = "invalid_current_password" });
+        }
         if (PasswordPolicy.Validate(dto.NewPassword, user.Email) is { } policyError)
             return BadRequest(new { error = "كلمة المرور ضعيفة أو شائعة؛ اختر 12 حرفًا على الأقل غير متوقعة", code = policyError });
         user.PasswordHash = _hasher.HashPassword(user, dto.NewPassword);
         user.MustChangePassword = false;
+        user.FailedLoginCount = 0; // N-07: proven current password clears failures
+        user.LockoutEndUtc = null;
         user.SecurityStamp = AuthCookies.NewStamp(); // revoke other sessions (B-02)
         user.PasswordResetIssuedAtUtc = null;
         user.UpdatedAt = NowUtc;
@@ -351,6 +376,11 @@ public class AuthController(AppDbContext db, IConfiguration config, IHostEnviron
                 .SetProperty(u => u.SecurityStamp, AuthCookies.NewStamp())
                 .SetProperty(u => u.FailedLoginCount, 0)
                 .SetProperty(u => u.LockoutEndUtc, (DateTime?)null)
+                // N-11: the reset link proved mailbox control and set a fresh
+                // password, so neither a forced change nor email confirmation
+                // may remain outstanding (admin-created users included).
+                .SetProperty(u => u.MustChangePassword, false)
+                .SetProperty(u => u.EmailConfirmed, true)
                 .SetProperty(u => u.UpdatedAt, NowUtc));
         if (rows != 1)
             return BadRequest(new { error = "رمز إعادة التعيين غير صالح أو تم استخدامه بالفعل" });

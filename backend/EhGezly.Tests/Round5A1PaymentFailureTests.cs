@@ -245,7 +245,9 @@ public sealed partial class Round5A1PaymentReliabilityTests
             _ => incoming with { Type = "Unsupported" }
         };
         var result = await new PaymentReconciliationService(db, TimeProvider.System).ApplyAsync(incoming, new AuditService(db, null));
-        Assert.Equal("Rejected", result.ProcessingStatus);
+        // Captured Succeeded events that cannot match go to reconciliation (B-15);
+        // only unknown event types are plain Rejected.
+        Assert.Equal(variant == "type" ? "Rejected" : "RequiresReconciliation", result.ProcessingStatus);
         Assert.Equal(failure, result.FailureCode);
         Assert.Equal(0, await db.Payments.CountAsync(x => x.PaidAt != null));
         Assert.Equal(Lookup.Pending, (await db.Appointments.SingleAsync()).BookingStatusID);

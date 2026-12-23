@@ -64,6 +64,13 @@ public class PayOnlineDto
     [StringLength(100, MinimumLength = 8)] public string? IdempotencyKey { get; set; }
 }
 
+/// N-05: admin reconciliation resolution. Reason is operator context only; it is
+/// length-bounded and never written to audit metadata (allowlist is code-only).
+public class ResolveReconciliationDto
+{
+    [StringLength(300)] public string? Reason { get; set; }
+}
+
 public class ContactDto
 {
     [Required, StringLength(150, MinimumLength = 2)] public string FullName { get; set; } = "";

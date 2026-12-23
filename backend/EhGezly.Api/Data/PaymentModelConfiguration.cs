@@ -37,7 +37,7 @@ public partial class PaymentModelConfiguration
         b.Entity<PaymentAttempt>().HasIndex(x => new { x.Provider, x.ProviderOrderReference }).IsUnique()
             .HasFilter("\"ProviderOrderReference\" IS NOT NULL");
         b.Entity<PaymentAttempt>().HasIndex(x => new { x.AppointmentID, x.Purpose }).IsUnique()
-            .HasFilter("\"Status\" IN ('Created','Pending','RequiresReconciliation')");
+            .HasFilter("\"Status\" IN ('Created','Pending')"); // RequiresReconciliation rows are evidence; several may coexist
         b.Entity<PaymentAttempt>().ToTable(t =>
         {
             t.HasCheckConstraint("CK_PaymentAttempts_Amount", "\"AmountMinor\" > 0 AND \"Currency\" = 'EGP'");

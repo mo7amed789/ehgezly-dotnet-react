@@ -480,13 +480,13 @@ public class AdminController(AppDbContext db, AuditService? audit = null) : Cont
     [HttpGet("reports")]
     public async Task<IActionResult> Reports([FromQuery] string? from = null, [FromQuery] string? to = null)
     {
-        // B-29: bounded window (default last 90 days) + SQL aggregation, no N+1,
+        // B-29: bounded window (default -90d..+90d so paid future bookings count) + SQL aggregation, no N+1,
         // no load-everything-then-scan. Money sums use minor-unit-safe decimals in SQL.
         var today = CairoTime.Today;
         var fromDate = DateOnly.TryParseExact(from, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
             System.Globalization.DateTimeStyles.None, out var f) ? f : today.AddDays(-90);
         var toDate = DateOnly.TryParseExact(to, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
-            System.Globalization.DateTimeStyles.None, out var t) ? t : today;
+            System.Globalization.DateTimeStyles.None, out var t) ? t : today.AddDays(90);
         if (toDate < fromDate) (fromDate, toDate) = (toDate, fromDate);
         if (toDate.DayNumber - fromDate.DayNumber > 366) fromDate = toDate.AddDays(-366);
 

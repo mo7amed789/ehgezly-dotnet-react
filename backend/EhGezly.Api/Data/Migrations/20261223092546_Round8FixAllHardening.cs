@@ -334,25 +334,56 @@ namespace EhGezly.Api.Data.Migrations
                     WHERE "UserID" NOT IN (SELECT MIN("UserID") FROM "Users" GROUP BY "NormalizedPhone");
 
                 -- Duplicate session slots: drop unreferenced copies; referenced copies are
-                -- deactivated and shifted by seconds so history/FKs survive.
+                -- deactivated and shifted by seconds so history/FKs survive. Referenced
+                -- includes QueueDisplayDevices (Restrict FK). The shift is the row's rank
+                -- within its duplicate group (materialized in a temp table first, so the
+                -- UPDATE cannot observe its own earlier shifts and re-collide); a
+                -- SessionID-modulo shift could land two duplicates on the same second.
                 DELETE FROM "DoctorSessions"
                     WHERE "SessionID" NOT IN (SELECT MIN("SessionID") FROM "DoctorSessions"
                         GROUP BY "DoctorID", "ClinicID", "SessionDate", "StartTime")
                       AND "SessionID" NOT IN (SELECT "SessionID" FROM "Appointments")
-                      AND "SessionID" NOT IN (SELECT "DoctorSessionId" FROM "SessionQueues");
+                      AND "SessionID" NOT IN (SELECT "DoctorSessionId" FROM "SessionQueues")
+                      AND "SessionID" NOT IN (SELECT "DoctorSessionId" FROM "QueueDisplayDevices");
+                CREATE TEMP TABLE "_r8_session_dupes" AS
+                    SELECT "SessionID", ROW_NUMBER() OVER (
+                        PARTITION BY "DoctorID", "ClinicID", "SessionDate", "StartTime"
+                        ORDER BY "SessionID") AS "rn"
+                    FROM "DoctorSessions";
+                DELETE FROM "_r8_session_dupes" WHERE "rn" = 1;
                 UPDATE "DoctorSessions" SET
-                        "StartTime" = time("StartTime", '+' || (("SessionID" % 50) + 1) || ' seconds'),
+                        "StartTime" = time("StartTime", '+' || (
+                            SELECT "rn" - 1 FROM "_r8_session_dupes"
+                            WHERE "_r8_session_dupes"."SessionID" = "DoctorSessions"."SessionID") || ' seconds'),
                         "IsBookable" = 0, "IsActive" = 0
-                    WHERE "SessionID" NOT IN (SELECT MIN("SessionID") FROM "DoctorSessions"
-                        GROUP BY "DoctorID", "ClinicID", "SessionDate", "StartTime");
+                    WHERE "SessionID" IN (SELECT "SessionID" FROM "_r8_session_dupes");
+                DROP TABLE "_r8_session_dupes";
 
                 UPDATE "DoctorSchedules" SET "IsActive" = 0
                     WHERE "IsActive" = 1 AND "ScheduleID" NOT IN (
                         SELECT MIN("ScheduleID") FROM "DoctorSchedules" WHERE "IsActive" = 1
                         GROUP BY "DoctorID", "ClinicID", "DayOfWeek", "StartTime");
+                -- Half-time exceptions first (the new check requires both-or-neither):
+                -- start-only gets a 30-minute window; end-only becomes a full-day row.
+                UPDATE "DoctorScheduleExceptions" SET "EndTime" = CASE
+                        WHEN "StartTime" >= '23:30:00' THEN '23:59:59'
+                        ELSE time("StartTime", '+30 minutes') END
+                    WHERE "StartTime" IS NOT NULL AND "EndTime" IS NULL;
+                UPDATE "DoctorScheduleExceptions" SET "EndTime" = NULL
+                    WHERE "StartTime" IS NULL AND "EndTime" IS NOT NULL;
+                -- Dedupe grouping matches the unique indexes exactly: timed rows are
+                -- unique on (Doctor, Clinic, Date, StartTime) regardless of IsAvailable,
+                -- full-day rows on (Doctor, Clinic, Date) when unavailable. Grouping by
+                -- StartTime alone covers both (NULLs partition together); on an
+                -- available/unavailable clash the unavailable (blocking) row is kept.
                 DELETE FROM "DoctorScheduleExceptions"
-                    WHERE "ExceptionID" NOT IN (SELECT MIN("ExceptionID") FROM "DoctorScheduleExceptions"
-                        GROUP BY "DoctorID", "ClinicID", "ExceptionDate", "StartTime", "IsAvailable");
+                    WHERE "ExceptionID" NOT IN (
+                        SELECT "ExceptionID" FROM (
+                            SELECT "ExceptionID", ROW_NUMBER() OVER (
+                                PARTITION BY "DoctorID", "ClinicID", "ExceptionDate", "StartTime"
+                                ORDER BY "IsAvailable" ASC, "ExceptionID" ASC) AS "rn"
+                            FROM "DoctorScheduleExceptions")
+                        WHERE "rn" = 1);
 
                 UPDATE "NotificationOutbox" SET "DeduplicationKey" = "DeduplicationKey" || '#dup' || "Id"
                     WHERE "DeduplicationKey" IS NOT NULL AND "RecipientUserID" IS NOT NULL
@@ -403,6 +434,21 @@ namespace EhGezly.Api.Data.Migrations
                     WHERE "DoctorId" NOT IN (SELECT "DoctorID" FROM "Doctors");
 
                 -- Mechanical check-constraint repairs (no money/history invention).
+                -- Money guard: RefundedAmount > Amount is clamped below ONLY when the
+                -- PaymentRefunds rows actually sum to RefundedAmount (a documented
+                -- over-refund). If the refund rows do not explain it, fail the migration
+                -- loudly (temp-table CHECK) instead of silently rewriting money history;
+                -- fix the payment/refund rows manually, then re-run. Amount <= 0 and
+                -- bogus Purpose/Status likewise fail via the new check constraints.
+                CREATE TEMP TABLE "_r8_money_guard" ("ok" INTEGER NOT NULL CHECK ("ok" = 1));
+                INSERT INTO "_r8_money_guard" SELECT 0 WHERE EXISTS (
+                    SELECT 1 FROM "Payments" AS "p"
+                    WHERE CAST("p"."Amount" AS REAL) > 0
+                      AND CAST("p"."RefundedAmount" AS REAL) > CAST("p"."Amount" AS REAL)
+                      AND ABS(COALESCE((SELECT SUM(CAST("r"."Amount" AS REAL)) FROM "PaymentRefunds" AS "r"
+                                        WHERE "r"."PaymentID" = "p"."PaymentID"), 0)
+                              - CAST("p"."RefundedAmount" AS REAL)) > 0.005);
+                DROP TABLE "_r8_money_guard";
                 UPDATE "Payments" SET "RefundedAmount" = CASE
                         WHEN CAST("RefundedAmount" AS REAL) < 0 THEN '0'
                         WHEN CAST("RefundedAmount" AS REAL) > CAST("Amount" AS REAL) THEN "Amount"
@@ -411,16 +457,29 @@ namespace EhGezly.Api.Data.Migrations
                 UPDATE "DoctorSessions" SET "MaxPatients" = NULL WHERE "MaxPatients" IS NOT NULL AND "MaxPatients" <= 0;
                 UPDATE "DoctorSessions" SET "EndTime" = time("StartTime", '+30 minutes'), "IsBookable" = 0
                     WHERE "EndTime" <= "StartTime";
+                -- Invalid-DayOfWeek schedules may have generated sessions (Restrict FK):
+                -- detach those sessions before deleting the schedule rows.
+                UPDATE "DoctorSessions" SET "ScheduleID" = NULL
+                    WHERE "ScheduleID" IN (SELECT "ScheduleID" FROM "DoctorSchedules"
+                        WHERE "DayOfWeek" NOT BETWEEN 0 AND 6);
                 DELETE FROM "DoctorSchedules" WHERE "DayOfWeek" NOT BETWEEN 0 AND 6;
                 UPDATE "DoctorSchedules" SET "MaxPatients" = NULL WHERE "MaxPatients" IS NOT NULL AND "MaxPatients" <= 0;
                 UPDATE "DoctorSchedules" SET "SlotDurationMinutes" = 30 WHERE "SlotDurationMinutes" <= 0;
                 UPDATE "DoctorSchedules" SET "EndTime" = time("StartTime", '+30 minutes'), "IsActive" = 0
                     WHERE "EndTime" <= "StartTime";
-                UPDATE "DoctorScheduleExceptions" SET "EndTime" = time("StartTime", '+30 minutes')
+                UPDATE "DoctorScheduleExceptions" SET "EndTime" = CASE
+                        WHEN "StartTime" >= '23:30:00' THEN '23:59:59'
+                        ELSE time("StartTime", '+30 minutes') END
                     WHERE "StartTime" IS NOT NULL AND "EndTime" IS NOT NULL AND "EndTime" <= "StartTime";
                 UPDATE "DoctorClinics" SET "MaxPatientsPerDay" = NULL
                     WHERE "MaxPatientsPerDay" IS NOT NULL AND "MaxPatientsPerDay" <= 0;
                 UPDATE "Appointments" SET "QueueNumber" = NULL WHERE "QueueNumber" IS NOT NULL AND "QueueNumber" <= 0;
+                -- Invalid hold expiry: a still-Pending (BookingStatusID 1) hold must not
+                -- become never-expiring, so re-arm it at CreatedAt + 15 minutes (the
+                -- expiry job then settles it); non-pending rows just clear the hold.
+                UPDATE "Appointments" SET "HoldExpiresAt" = datetime("CreatedAt", '+15 minutes')
+                    WHERE "HoldExpiresAt" IS NOT NULL AND "HoldExpiresAt" <= "CreatedAt"
+                      AND "BookingStatusID" = 1;
                 UPDATE "Appointments" SET "HoldExpiresAt" = NULL
                     WHERE "HoldExpiresAt" IS NOT NULL AND "HoldExpiresAt" <= "CreatedAt";
                 UPDATE "Appointments" SET "DurationMinutes" = MAX(1,
@@ -428,10 +487,32 @@ namespace EhGezly.Api.Data.Migrations
                               + CAST(substr("AppointmentTime", 4, 2) AS INTEGER)))
                     WHERE CAST(substr("AppointmentTime", 1, 2) AS INTEGER) * 60
                         + CAST(substr("AppointmentTime", 4, 2) AS INTEGER) + "DurationMinutes" > 1440;
-                UPDATE "SessionQueues" SET "NextTicketNumber" = 1 WHERE "NextTicketNumber" <= 0;
-                UPDATE "QueueEntries" SET "TicketNumber" = "Id" WHERE "TicketNumber" <= 0;
+                -- Invalid ticket numbers are replaced ABOVE the queue's current maximum
+                -- (ranked per queue in a temp table so several bad rows in one queue get
+                -- distinct numbers and cannot collide with existing tickets or each other).
+                CREATE TEMP TABLE "_r8_bad_tickets" AS
+                    SELECT "q"."Id" AS "Id",
+                        ROW_NUMBER() OVER (PARTITION BY "q"."SessionQueueId" ORDER BY "q"."Id") AS "rn",
+                        COALESCE((SELECT MAX("m"."TicketNumber") FROM "QueueEntries" AS "m"
+                                  WHERE "m"."SessionQueueId" = "q"."SessionQueueId"
+                                    AND "m"."TicketNumber" > 0), 0) AS "base"
+                    FROM "QueueEntries" AS "q" WHERE "q"."TicketNumber" <= 0;
+                UPDATE "QueueEntries" SET "TicketNumber" = (
+                        SELECT "base" + "rn" FROM "_r8_bad_tickets"
+                        WHERE "_r8_bad_tickets"."Id" = "QueueEntries"."Id")
+                    WHERE "Id" IN (SELECT "Id" FROM "_r8_bad_tickets");
+                DROP TABLE "_r8_bad_tickets";
+                -- NextTicketNumber must stay ahead of every issued ticket, not just > 0.
+                UPDATE "SessionQueues" SET "NextTicketNumber" = COALESCE((
+                        SELECT MAX("TicketNumber") FROM "QueueEntries"
+                        WHERE "QueueEntries"."SessionQueueId" = "SessionQueues"."Id"), 0) + 1
+                    WHERE "NextTicketNumber" <= COALESCE((
+                        SELECT MAX("TicketNumber") FROM "QueueEntries"
+                        WHERE "QueueEntries"."SessionQueueId" = "SessionQueues"."Id"), 0);
                 UPDATE "QueueEntries" SET "RecallCount" = 0 WHERE "RecallCount" < 0;
                 UPDATE "NotificationOutbox" SET "AttemptCount" = 0 WHERE "AttemptCount" < 0;
+                -- Provider-event AmountMinor is informational (not ledger money): a
+                -- negative legacy value is floored to 0 rather than failing the upgrade.
                 UPDATE "PaymentProviderEvents" SET "AmountMinor" = 0 WHERE "AmountMinor" < 0;
                 """);
 
@@ -923,6 +1004,16 @@ namespace EhGezly.Api.Data.Migrations
                 onDelete: ReferentialAction.Restrict);
             // Round 8 coordinator raw SQL: patient-overlap + append-only triggers (second layer
             // behind AppDbContext.GuardAppendOnly; raw SQL/ExecuteUpdate bypass the guard).
+            // Active-checkout uniqueness covers Created/Pending only: a late success on a
+            // superseded attempt moves it to RequiresReconciliation while its replacement
+            // is still Pending, and both evidence rows must coexist.
+            migrationBuilder.Sql("""
+                DROP INDEX IF EXISTS "IX_PaymentAttempts_AppointmentID_Purpose";
+                CREATE UNIQUE INDEX "IX_PaymentAttempts_AppointmentID_Purpose"
+                    ON "PaymentAttempts" ("AppointmentID", "Purpose")
+                    WHERE "Status" IN ('Created','Pending');
+                """);
+
             migrationBuilder.Sql("""
                 CREATE TRIGGER IF NOT EXISTS "trg_Appointments_PatientNoOverlap_Insert"
                 BEFORE INSERT ON "Appointments"
@@ -991,6 +1082,12 @@ namespace EhGezly.Api.Data.Migrations
         protected override void Down(MigrationBuilder migrationBuilder)
         {
             // Round 8: drop hand-added triggers first. Down is forward-only in practice:
+            migrationBuilder.Sql("""
+                DROP INDEX IF EXISTS "IX_PaymentAttempts_AppointmentID_Purpose";
+                CREATE UNIQUE INDEX "IX_PaymentAttempts_AppointmentID_Purpose"
+                    ON "PaymentAttempts" ("AppointmentID", "Purpose")
+                    WHERE "Status" IN ('Created','Pending','RequiresReconciliation');
+                """);
             // it destroys Round 8 columns/data; restore from backup instead (see runbook).
             migrationBuilder.Sql("""
                 DROP TRIGGER IF EXISTS "trg_ClinicPaymentPolicies_NoUpdate";

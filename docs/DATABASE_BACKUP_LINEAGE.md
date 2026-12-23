@@ -17,7 +17,7 @@ This note records the actual Development SQLite database path and reconciles the
   - `C:\Users\RDP\Desktop\ehgezly-dotnet-react\backend\EhGezly.Api\ehgezly.db`
 - A second, stray file exists at `backend\EhGezly.Api\bin\Debug\net10.0\ehgezly.db` (4,096 bytes, last modified 2026-12-19 23:45, only 4 migrations, 9 users, 0 appointments, 2 audit logs). It is not the configured Development database and must not be used as the source for backups or hash checks.
 
-### Current live Development DB state (verified read-only)
+### Development DB state at snapshot time, 2026-12-22 (historical — re-verify before acting)
 
 | Property | Value |
 | --- | --- |

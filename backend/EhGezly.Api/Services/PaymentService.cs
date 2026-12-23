@@ -7,6 +7,13 @@ namespace EhGezly.Api.Services;
 
 public sealed class PaymentService(AppDbContext db, PaymentGatewayResolver gateways, TimeProvider clock)
 {
+    // N-05: a Created attempt older than this never finished its gateway call
+    // (crash/interruption between insert and gateway response) and is expired
+    // instead of wedging checkout. The window is generous versus a synchronous
+    // gateway call so an in-flight checkout is not expired under its caller;
+    // if it ever were, the caller's conditional Created->Pending update fails
+    // and a late capture lands in reconciliation, never silent settlement.
+    public static readonly TimeSpan StaleCreatedAfter = TimeSpan.FromMinutes(10);
     public async Task<PaymentAttempt> CreateCheckoutAsync(int appointmentId, int userId, string key, CancellationToken ct = default,
         AuditService? audit = null)
     {
@@ -36,6 +43,24 @@ public sealed class PaymentService(AppDbContext db, PaymentGatewayResolver gatew
                     if (previous.AppointmentID != appointmentId || previous.Provider != gateway.Provider ||
                         previous.AmountMinor != expectedAmount)
                         throw new ApiException(409, "idempotency_conflict");
+                    // N-05: replaying a stuck attempt expires it instead of
+                    // returning it wedged forever (Simulate refuses Created and
+                    // the sweep never ran on the replay path). The key stays
+                    // burned — the client retries checkout with a fresh key.
+                    var replayNow = clock.GetUtcNow().UtcDateTime;
+                    var stuck = (previous.Status is "Created" or "Pending" && previous.ExpiresAtUtc <= replayNow) ||
+                        (previous.Status == "Created" && previous.CreatedAtUtc <= replayNow - StaleCreatedAfter);
+                    if (stuck)
+                    {
+                        await db.PaymentAttempts.Where(x => x.Id == previous.Id &&
+                                (x.Status == "Created" || x.Status == "Pending"))
+                            .ExecuteUpdateAsync(x => x.SetProperty(a2 => a2.Status, "Failed")
+                                .SetProperty(a2 => a2.FailureCode, "checkout_expired")
+                                .SetProperty(a2 => a2.UpdatedAtUtc, replayNow), ct);
+                        await tx.CommitAsync(ct);
+                        db.ChangeTracker.Clear();
+                        return await db.PaymentAttempts.SingleAsync(x => x.Id == previous.Id, ct);
+                    }
                     return previous; // Never blindly initialize an interrupted checkout a second time.
                 }
                 var now = clock.GetUtcNow().UtcDateTime;
@@ -47,9 +72,14 @@ public sealed class PaymentService(AppDbContext db, PaymentGatewayResolver gatew
                 if ((deposit && a.BookingStatusID != Lookup.Pending) ||
                     (!deposit && a.BookingStatusID is not (Lookup.Pending or Lookup.Confirmed)) || f.HasCapturedFunds)
                     throw new ApiException(409, "appointment_not_payable");
-                // B-44: sweep expired attempts so a stale checkout cannot block forever.
+                // B-44/N-05: sweep expired attempts (and stale Created ones whose
+                // gateway call never completed) so checkout cannot block forever.
+                // RequiresReconciliation is deliberately NOT swept: money may have
+                // been captured; only the admin resolve endpoint clears it.
+                var staleCreatedBefore = now - StaleCreatedAfter;
                 await db.PaymentAttempts.Where(x => x.AppointmentID == appointmentId &&
-                        (x.Status == "Created" || x.Status == "Pending") && x.ExpiresAtUtc <= now)
+                        ((x.Status == "Created" || x.Status == "Pending") && x.ExpiresAtUtc <= now ||
+                         x.Status == "Created" && x.CreatedAtUtc <= staleCreatedBefore))
                     .ExecuteUpdateAsync(x => x.SetProperty(a2 => a2.Status, "Failed")
                         .SetProperty(a2 => a2.FailureCode, "checkout_expired")
                         .SetProperty(a2 => a2.UpdatedAtUtc, now), ct);
@@ -316,7 +346,8 @@ public sealed class PaymentReconciliationService(AppDbContext db, TimeProvider c
                     a.UpdatedAt = now;
                     attempt.Status = "Succeeded";
                     Mapping.Notify(db, a.Patient.OwnerUserID, "تم الدفع أونلاين",
-                        $"تم استلام {payment.Amount:0.##} ج.م لحجزك رقم {a.AppointmentID}.", a.AppointmentID);
+                        $"تم استلام {payment.Amount:0.##} ج.م لحجزك رقم {a.AppointmentID}.", a.AppointmentID,
+                        eventKey: $"checkout:{attempt.Id}"); // N-04 event identity
                     await db.SaveChangesAsync(ct);
                     attempt.PaymentID = payment.PaymentID;
                     audit.Record(AuditActions.PaymentOnlineSucceeded, "Payment", payment.PaymentID.ToString(), AuditOutcomes.Success,

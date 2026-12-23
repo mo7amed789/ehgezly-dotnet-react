@@ -119,6 +119,62 @@ public class AdminPaymentsController(AppDbContext db, AuditService? audit = null
         });
     }
 
+    /// <summary>
+    /// N-05: resolve a RequiresReconciliation checkout attempt so the patient can
+    /// check out again (the attempt otherwise blocks new checkouts indefinitely
+    /// and no sweep clears it, because money may have been captured).
+    /// PlatformAdmin only (controller-level). The admin asserts they verified
+    /// with the provider that no capture stands (or it was refunded externally);
+    /// the attempt is marked Failed/admin_resolved with an audit row in the same
+    /// transaction. Safety net: if a Succeeded provider event for this attempt
+    /// arrives afterwards, reconciliation moves it back to
+    /// RequiresReconciliation (succeeded_after_terminal) instead of settling.
+    /// Idempotent: resolving an already admin-resolved attempt returns 200.
+    /// </summary>
+    [HttpPost("attempts/{attemptId:long}/resolve")]
+    public async Task<IActionResult> ResolveReconciliation(long attemptId, ResolveReconciliationDto? dto)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.ChangeTracker.Clear();
+        var attempt = await db.PaymentAttempts.SingleOrDefaultAsync(x => x.Id == attemptId);
+        if (attempt is null)
+        {
+            await tx.RollbackAsync();
+            return NotFound(new { error = "محاولة الدفع غير موجودة", code = "payment_attempt_not_found" });
+        }
+        if (attempt.Status == "Failed" && attempt.FailureCode == "admin_resolved")
+        {
+            await tx.RollbackAsync();
+            return Ok(new { attemptId = attempt.Id, status = attempt.Status, replayed = true });
+        }
+        if (attempt.Status != "RequiresReconciliation")
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { error = "محاولة الدفع ليست قيد التسوية", code = "attempt_not_in_reconciliation" });
+        }
+        var now = DateTime.UtcNow;
+        attempt.Status = "Failed";
+        attempt.ReconciliationStatus = "Resolved";
+        attempt.FailureCode = "admin_resolved";
+        attempt.CompletedAtUtc ??= now;
+        attempt.UpdatedAtUtc = now;
+        Audit.Record(AuditActions.PaymentReconciliationResolved, "PaymentAttempt", attempt.Id.ToString(),
+            AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["appointmentId"] = attempt.AppointmentID,
+                ["amount"] = Money.Major(attempt.AmountMinor),
+                ["newStatus"] = "Failed",
+            });
+        try { await db.SaveChangesAsync(); await tx.CommitAsync(); }
+        catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex))
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { error = "عملية متزامنة؛ أعد المحاولة", code = "reconciliation_resolve_conflict" });
+        }
+        return Ok(new { attemptId = attempt.Id, status = attempt.Status, replayed = false });
+    }
+
     [HttpPost("{id:int}/refund")]
     public async Task<IActionResult> Refund(int id, RefundDto dto, CancellationToken ct = default)
     {

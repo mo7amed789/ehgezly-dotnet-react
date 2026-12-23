@@ -66,9 +66,11 @@ RUN mkdir -p /var/lib/ehgezly/data-protection-keys \
 USER $APP_UID
 EXPOSE 5080
 VOLUME ["/var/lib/ehgezly"]
-# Liveness/readiness are documented in docs/OBSERVABILITY.md (/api/health/live,
-# /api/health/ready); the image healthcheck probes /api/health. The aspnet image
-# has no curl/wget, so use a bash TCP probe and require an HTTP 200 status line.
+# Liveness/readiness are documented in docs/OBSERVABILITY.md. The image
+# HEALTHCHECK probes /api/health/live ONLY (process up, DB-independent), so a
+# corrupt/full DB cannot restart-loop the container; /api/health/ready is the
+# readiness/alert signal and /api/health is the combined manual check. The
+# aspnet image has no curl/wget, so use a bash TCP probe requiring HTTP 200.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-  CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/5080 && printf "GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && head -n 1 <&3 | grep -q " 200 "'
+  CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/5080 && printf "GET /api/health/live HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && head -n 1 <&3 | grep -q " 200 "'
 ENTRYPOINT ["dotnet", "EhGezly.Api.dll"]

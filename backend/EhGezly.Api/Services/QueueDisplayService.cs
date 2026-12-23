@@ -161,8 +161,55 @@ public sealed class QueueDisplayService(
         catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex)) { await tx.RollbackAsync(ct); throw new ApiException(409, "display_pairing_conflict"); }
     }
 
-    // B-37: per-code failure lockout (single-instance registry, like realtime).
-    private static readonly ConcurrentDictionary<string, (int Failures, DateTime LockedUntilUtc)> PairFailures = new();
+    // B-37/N-03: per-code failure lockout (single-instance registry, like
+    // realtime), bounded and TTL'd: entries expire 15 minutes after their last
+    // failure, the dictionary is capped, and a global failure budget throttles
+    // guessing across distinct codes (per-code lockout alone cannot, since each
+    // guess is a new key). The per-IP "display-pair" rate-limit policy is the
+    // first line; this budget is the instance-wide backstop.
+    private const int PairFailureCap = 4096;
+    private const int PairGlobalFailureBudget = 300; // failures per window, instance-wide
+    private static readonly TimeSpan PairFailureTtl = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan PairGlobalWindow = TimeSpan.FromMinutes(5);
+    private static readonly ConcurrentDictionary<string, (int Failures, DateTime LockedUntilUtc, DateTime LastFailureUtc)> PairFailures = new();
+    private static readonly object PairBudgetGate = new();
+    private static DateTime _pairBudgetWindowStartUtc = DateTime.MinValue;
+    private static int _pairBudgetFailures;
+
+    private void PrunePairFailures()
+    {
+        if (PairFailures.Count <= 256) return;
+        var cutoff = Now - PairFailureTtl;
+        foreach (var entry in PairFailures)
+            if (entry.Value.LastFailureUtc <= cutoff && entry.Value.LockedUntilUtc <= Now)
+                PairFailures.TryRemove(entry.Key, out _);
+    }
+
+    private bool PairBudgetExhausted()
+    {
+        lock (PairBudgetGate)
+        {
+            if (Now - _pairBudgetWindowStartUtc >= PairGlobalWindow)
+            {
+                _pairBudgetWindowStartUtc = Now;
+                _pairBudgetFailures = 0;
+            }
+            return _pairBudgetFailures >= PairGlobalFailureBudget;
+        }
+    }
+
+    private void RecordPairFailureBudget()
+    {
+        lock (PairBudgetGate)
+        {
+            if (Now - _pairBudgetWindowStartUtc >= PairGlobalWindow)
+            {
+                _pairBudgetWindowStartUtc = Now;
+                _pairBudgetFailures = 0;
+            }
+            _pairBudgetFailures++;
+        }
+    }
 
     public async Task<DisplayPairResult> PairAsync(string? code, AuditService audit, CancellationToken ct = default)
     {
@@ -170,7 +217,10 @@ public sealed class QueueDisplayService(
         if (normalized.Length != QueueDisplayAuthentication.PairingCodeLength)
             throw new ApiException(400, "invalid_pairing_code");
         var codeHash = QueueDisplayAuthentication.PairingHash(normalized);
+        PrunePairFailures();
         if (PairFailures.TryGetValue(codeHash, out var failure) && failure.LockedUntilUtc > Now)
+            throw new ApiException(429, "pairing_locked");
+        if (PairBudgetExhausted())
             throw new ApiException(429, "pairing_locked");
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         try
@@ -181,9 +231,16 @@ public sealed class QueueDisplayService(
             if (device is null || device.PairingConsumedAtUtc is not null || device.RevokedAtUtc is not null ||
                 device.PairingExpiresAtUtc <= now || !device.DoctorSession.IsActive)
             {
-                var count = PairFailures.AddOrUpdate(codeHash, (1, DateTime.MinValue),
-                    (_, old) => (old.Failures + 1,
-                        old.Failures + 1 >= 5 ? now.AddMinutes(5) : old.LockedUntilUtc));
+                RecordPairFailureBudget();
+                // N-03: at the cap, new keys are not stored (the global budget
+                // above still throttles); existing entries keep counting.
+                var count = PairFailures.TryGetValue(codeHash, out var existingFailure)
+                    ? PairFailures.AddOrUpdate(codeHash, existingFailure,
+                        (_, old) => (old.Failures + 1,
+                            old.Failures + 1 >= 5 ? now.AddMinutes(5) : old.LockedUntilUtc, now))
+                    : PairFailures.Count < PairFailureCap
+                        ? PairFailures.GetOrAdd(codeHash, (1, DateTime.MinValue, now))
+                        : (Failures: 1, LockedUntilUtc: DateTime.MinValue, LastFailureUtc: now);
                 await tx.RollbackAsync(ct);
                 var failEntry = audit.RecordAnonymous(AuditActions.QueueDisplayPairingFailed,
                     "QueueDisplayDevice", device?.Id.ToString(), AuditOutcomes.Denied,

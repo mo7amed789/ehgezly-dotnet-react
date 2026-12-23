@@ -93,6 +93,7 @@ public static class AuditActions
     public const string PaymentCheckoutCreated = "payment.checkout_created";
     public const string PaymentRefundFailed = "payment.refund_failed";
     public const string PaymentReconciliationRequired = "payment.reconciliation_required";
+    public const string PaymentReconciliationResolved = "payment.reconciliation_resolved";
     public const string QueueDisplayPairingFailed = "queue.display_pairing_failed";
     public const string HoldExpiryFailed = "background.hold_expiry_failed";
     public const string SessionSyncFailed = "background.session_sync_failed";

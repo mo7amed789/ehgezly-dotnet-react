@@ -68,7 +68,11 @@ public sealed class ReceptionFollowUpsController(AppDbContext db, TimeProvider c
         {
             followUpId = r.followUpId, clinicId = r.clinicId, doctorId = r.doctorId,
             doctorName = doctorNames.GetValueOrDefault(r.doctorId, ""), patientId = r.patientId,
-            patientName = r.patientName, patientPhone = r.patientPhone, recommendedAtUtc = r.recommendedAtUtc,
+            patientName = r.patientName,
+            // B-41: bulk list masks phone (last 3 digits); full number via audited detail paths.
+            patientPhone = string.IsNullOrWhiteSpace(r.patientPhone) || r.patientPhone.Length <= 3
+                ? r.patientPhone : "***" + r.patientPhone[^3..],
+            recommendedAtUtc = r.recommendedAtUtc,
             status = r.status, linkedAppointmentId = r.linkedAppointmentId
         }).ToList());
     }

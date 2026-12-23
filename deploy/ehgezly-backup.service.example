@@ -1,41 +1,59 @@
 # EhGezly scheduled backup service EXAMPLE (oneshot; driven by
-# ehgezly-backup.timer.example). Produces a WAL-safe backup, encrypts it with
-# the passphrase from /etc/ehgezly/backup.env, copies it to the off-host
-# destination, and fails loudly if either input is missing — a silent
-# local-only "backup" is worse than a visible failure.
+# ehgezly-backup.timer.example). Runs scripts/backup-linux.sh: WAL-safe
+# AES-256-GCM-encrypted DB backup + encrypted Data Protection keys archive,
+# each verified, copied off-host with a .sha256 sidecar, SHA-256 logged to
+# the journal, retention-pruned (newest 14 by default). Fails loudly if the
+# passphrase/off-host destination/keys are missing — a silent local-only
+# "backup" is worse than a visible failure. Full procedure: deploy/README.md.
 #
-# Operator inputs still required (residuals, not in this repo):
+# PACKAGING (required, easy to miss): `dotnet publish` and the Docker image
+# contain NEITHER Node NOR scripts/. Install on the host:
+#   - Node >=22.13 (24 LTS recommended; scripts/db-tool.mjs itself needs
+#     >=22.5 for node:sqlite) at /usr/bin/node or set EHGEZLY_NODE_BIN.
+#   - scripts/db-tool.mjs    -> /opt/ehgezly/scripts/db-tool.mjs
+#   - scripts/backup-linux.sh -> /opt/ehgezly/scripts/backup-linux.sh
+#     (read-only to the ehgezly user is fine; it is run via /bin/sh)
+#
+# Operator inputs (in /etc/ehgezly/backup.env, root:ehgezly mode 0640, never
+# committed; keep an offline copy of the passphrase or backups are lost):
 #   EHGEZLY_BACKUP_OFFHOST_DIR  mounted off-host destination in a separate
 #                               failure domain (NFS/SMB/rclone mount, etc.)
-#   EHGEZLY_BACKUP_PASSPHRASE   encryption passphrase from the secret manager;
-#                               store a copy offline — without it backups are
-#                               unrecoverable. Never commit the real env file.
-# Install backup.env as root:ehgezly mode 0640. Node >=22.5 (24 LTS) required
-# for scripts/db-tool.mjs. Verify a restore drill before trusting this unit.
+#   EHGEZLY_BACKUP_PASSPHRASE   encryption passphrase from the secret manager
+# Optional: EHGEZLY_BACKUP_RETENTION_COUNT (default 14, 0 = keep all),
+# EHGEZLY_BACKUP_KEYS_DIR (default /var/lib/ehgezly/data-protection-keys;
+# "none" only if keys are backed up encrypted by another mechanism).
+#
+# !!! REQUIRED EDIT BEFORE ENABLING !!!
+# ProtectSystem=strict makes everything read-only except ReadWritePaths.
+# Replace /mnt/ehgezly-backups below with the REAL EHGEZLY_BACKUP_OFFHOST_DIR
+# value, or every nightly copy to the off-host mount will fail. (Pointing it
+# under /var/lib/ehgezly would defeat the separate-failure-domain purpose.)
+# Verify a restore drill before trusting this unit (runbook §7).
 [Unit]
-Description=EhGezly encrypted off-host database backup
+Description=EhGezly encrypted off-host database + keys backup
 After=network-online.target
 Wants=network-online.target
+# Alert on failure: point OnFailure= at your notification unit, and monitor
+# for a missing daily success (see docs/OBSERVABILITY.md).
+#OnFailure=ehgezly-alert@%n.service
 
 [Service]
 Type=oneshot
 User=ehgezly
 Group=ehgezly
 EnvironmentFile=/etc/ehgezly/backup.env
+# Pinned after EnvironmentFile on purpose: these unit values win over the env
+# file. Edit them HERE, not in backup.env.
 Environment=EHGEZLY_DB_PATH=/var/lib/ehgezly/ehgezly.db
 Environment=EHGEZLY_BACKUP_STAGING_DIR=/var/lib/ehgezly/backups
-ExecStartPre=/bin/sh -c 'test -n "$EHGEZLY_BACKUP_PASSPHRASE" && test -n "$EHGEZLY_BACKUP_OFFHOST_DIR" && test -d "$EHGEZLY_BACKUP_OFFHOST_DIR"'
-# db-tool backup is WAL-safe and encrypts (AES-256-GCM) when
-# EHGEZLY_BACKUP_PASSPHRASE is set; the artifact is then copied off-host and
-# verified. Adjust paths if the app/scripts live elsewhere on the host.
-ExecStart=/bin/sh -c 'set -eu; umask 077; mkdir -p "$EHGEZLY_BACKUP_STAGING_DIR"; ts=$(date -u +%Y%m%dT%H%M%SZ); out="$EHGEZLY_BACKUP_STAGING_DIR/ehgezly-$ts.db.enc"; /usr/bin/node /opt/ehgezly/scripts/db-tool.mjs backup "$EHGEZLY_DB_PATH" "$out"; cp "$out" "$EHGEZLY_BACKUP_OFFHOST_DIR/"; echo "backup copied off-host: ehgezly-$ts.db.enc"'
-# Alert on failure: point OnFailure= at your notification unit, and monitor
-# for a missing daily success (see docs/OBSERVABILITY.md).
-#OnFailure=ehgezly-alert@%n.service
+Environment=EHGEZLY_BACKUP_RETENTION_COUNT=14
+ExecStart=/bin/sh /opt/ehgezly/scripts/backup-linux.sh
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/ehgezly
+# /var/lib/ehgezly = DB read + staging write + keys read.
+# SECOND PATH = placeholder: replace with the real off-host mount (see above).
+ReadWritePaths=/var/lib/ehgezly /mnt/ehgezly-backups
 UMask=0077
 TimeoutStartSec=30min
