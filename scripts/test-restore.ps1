@@ -14,7 +14,10 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [string]$Backup
+    [string]$Backup,
+    [string]$Db = '',
+    [switch]$AllowNoChecksum,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,21 +34,80 @@ $resolved = $null
 foreach ($c in $candidates) { if (Test-Path -LiteralPath $c) { $resolved = (Resolve-Path -LiteralPath $c).Path; break } }
 if (-not $resolved) { throw "Backup file not found: $Backup" }
 
-# Safety guard: never operate on the live application database.
+# Safety guard: never operate on the live application database (canonical paths, so
+# symlinks/junctions/relative spellings cannot slip past).
 $apiDir = Join-Path $repoRoot 'backend\EhGezly.Api'
-$live = $null
-$settingsPath = Join-Path $apiDir 'appsettings.json'
-if (Test-Path -LiteralPath $settingsPath) {
-    $settings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($settings.ConnectionStrings.Default -match '(?i)(?:Data\s+Source|DataSource)\s*=\s*([^;]+)') {
-        $raw = $Matches[1].Trim().Trim('"')
-        if ([System.IO.Path]::IsPathRooted($raw)) { $live = $raw } else { $live = Join-Path $apiDir $raw }
+# --- Shared DB path resolution (duplicated per script; keep in sync) ---
+# Resolution order: explicit -Db/-Source override > env ConnectionStrings__Default >
+# appsettings.Production.json > appsettings.json (same precedence the API effectively uses
+# in production). The resolved absolute path is always printed before any work happens.
+function ConvertFrom-SqliteConnectionString([string]$conn, [string]$apiDir) {
+    if ([string]::IsNullOrWhiteSpace($conn)) { return $null }
+    # Split on ';' respecting single/double quotes so paths containing ';' survive.
+    $parts = @(); $cur = ''; $quote = $null
+    foreach ($ch in $conn.ToCharArray()) {
+        if ($quote) { $cur += $ch; if ($ch -eq $quote) { $quote = $null } }
+        elseif ($ch -eq '"' -or $ch -eq "'") { $quote = $ch; $cur += $ch }
+        elseif ($ch -eq ';') { $parts += $cur; $cur = '' }
+        else { $cur += $ch }
     }
+    if ($cur -ne '') { $parts += $cur }
+    foreach ($part in $parts) {
+        if ($part -match '^\s*(Data\s+Source|DataSource|Filename)\s*=\s*(.+?)\s*$') {
+            $raw = $Matches[2].Trim().Trim('"').Trim("'")
+            if ($raw -eq ':memory:' -or $raw -match '^(?i)file:') {
+                throw "Connection string uses an in-memory/URI data source ('$raw'); pass -Db with a real file path."
+            }
+            if ([System.IO.Path]::IsPathRooted($raw)) { return [System.IO.Path]::GetFullPath($raw) }
+            return [System.IO.Path]::GetFullPath((Join-Path $apiDir $raw))
+        }
+    }
+    throw "Connection string does not contain a SQLite Data Source: $conn"
 }
-if ($live -and (Test-Path -LiteralPath $live)) {
-    if ((Resolve-Path -LiteralPath $live).Path -ieq $resolved) {
+function Get-EhGezlyConfiguredDbPath([string]$apiDir) {
+    if ($env:ConnectionStrings__Default) {
+        return ConvertFrom-SqliteConnectionString $env:ConnectionStrings__Default $apiDir
+    }
+    foreach ($name in @('appsettings.Production.json', 'appsettings.json')) {
+        $path = Join-Path $apiDir $name
+        if (Test-Path -LiteralPath $path) {
+            $json = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($json.ConnectionStrings -and $json.ConnectionStrings.Default) {
+                return ConvertFrom-SqliteConnectionString ([string]$json.ConnectionStrings.Default) $apiDir
+            }
+        }
+    }
+    throw 'ConnectionStrings:Default not found in environment, appsettings.Production.json, or appsettings.json'
+}
+function Get-CanonicalPath([string]$p) {
+    $full = [System.IO.Path]::GetFullPath($p)
+    if (Test-Path -LiteralPath $full) {
+        try { return (Resolve-Path -LiteralPath $full).Path } catch { return $full }
+    }
+    return $full
+}
+function Test-EhGezlyApiRunning {
+    if (Get-Process -Name 'EhGezly.Api' -ErrorAction SilentlyContinue) { return $true }
+    try {
+        $procs = Get-CimInstance Win32_Process -Filter "Name='dotnet.exe'" -ErrorAction Stop
+        foreach ($proc in $procs) {
+            if ($proc.CommandLine -and $proc.CommandLine -match 'EhGezly\.Api') { return $true }
+        }
+    } catch { }
+    return $false
+}
+
+$live = $null
+try { $live = Get-EhGezlyConfiguredDbPath $apiDir } catch { $live = $null }
+if ($Db -ne '') { $live = $Db }
+if ($live) {
+    Write-Output "resolved live database: $(Get-CanonicalPath $live)"
+    if ((Get-CanonicalPath $live) -ieq (Get-CanonicalPath $resolved)) {
         throw "Refusing to run restore verification against the live database: $resolved"
     }
+}
+if ($AllowNoChecksum -and -not $Force) {
+    throw '-AllowNoChecksum bypasses checksum verification and requires explicit -Force confirmation.'
 }
 
 $node = (Get-Command node -ErrorAction Stop).Source
@@ -58,8 +120,12 @@ if (Test-Path -LiteralPath $shaFile) {
     if ($first -match '^[0-9a-fA-F]{64}$') { $expected = $first.ToLowerInvariant() }
 }
 
+if ($expected -eq '' -and -not $AllowNoChecksum) {
+    throw "Checksum sidecar missing or malformed ($shaFile): restore verification requires a .sha256 sidecar, or -AllowNoChecksum -Force to waive it explicitly."
+}
 $nodeArgs = @($tool, 'restore-test', $resolved)
 if ($expected -ne '') { $nodeArgs += @('--sha256', $expected) }
+else { $nodeArgs += '--allow-no-checksum' }
 $raw = & $node @nodeArgs 2>&1 | Out-String
 $code = $LASTEXITCODE
 $result = $null

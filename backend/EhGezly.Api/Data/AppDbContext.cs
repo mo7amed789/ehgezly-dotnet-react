@@ -50,44 +50,107 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<CareFollowUp> CareFollowUps => Set<CareFollowUp>();
     public DbSet<CareFollowUpEvent> CareFollowUpEvents => Set<CareFollowUpEvent>();
 
-    // Append-only protection at the application layer: audit rows may be inserted, never updated
-    // or deleted through the DbContext. (Direct SQL/file access is outside this guard — see docs.)
-    private void GuardAuditLogsAppendOnly()
+    // Append-only protection at the application layer (DB triggers in migrations are the
+    // second layer): audit/history/financial-terms rows may be inserted, never updated or
+    // deleted through the DbContext. ExecuteUpdate/ExecuteDelete/raw SQL bypass this guard,
+    // which is why the migration adds BEFORE UPDATE/DELETE triggers for the same tables.
+    private void GuardAppendOnly()
     {
-        if (ChangeTracker.Entries<AppointmentFinancialTerms>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))
-            throw new InvalidOperationException("Booking financial terms are immutable.");
+        static void Block<T>(IEnumerable<Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry<T>> entries, string what)
+            where T : class
+        {
+            if (entries.Any(e => e.State is EntityState.Modified or EntityState.Deleted))
+                throw new InvalidOperationException(what + " are append-only and cannot be modified or deleted.");
+        }
+        Block(ChangeTracker.Entries<AuditLog>(), "Audit logs");
+        Block(ChangeTracker.Entries<CareCaseHistory>(), "Care case history rows");
+        Block(ChangeTracker.Entries<CareFollowUpEvent>(), "Care follow-up events");
+        Block(ChangeTracker.Entries<ClinicalNoteAddendum>(), "Clinical note addenda");
+        Block(ChangeTracker.Entries<AppointmentFinancialTerms>(), "Booking financial terms");
+        // Finalized notes: ANY property change (including CareCaseId/Version) is rejected,
+        // matching the DB trigger exactly. Draft -> Finalized in one save is allowed.
         if (ChangeTracker.Entries<ClinicalNote>().Any(e => e.State == EntityState.Deleted ||
             e.State == EntityState.Modified &&
-            (string.Equals((string?)e.Property(nameof(ClinicalNote.Status)).OriginalValue, ClinicalNoteStates.Finalized, StringComparison.Ordinal) ||
-             e.Entity.Status == ClinicalNoteStates.Finalized && e.Properties.Any(p => p.IsModified &&
-                p.Metadata.Name is nameof(ClinicalNote.Body) or nameof(ClinicalNote.AppointmentId) or
-                    nameof(ClinicalNote.PatientId) or nameof(ClinicalNote.ClinicId) or nameof(ClinicalNote.DoctorId) or
-                    nameof(ClinicalNote.AuthorUserId)))))
+            string.Equals((string?)e.Property(nameof(ClinicalNote.Status)).OriginalValue,
+                ClinicalNoteStates.Finalized, StringComparison.Ordinal)))
             throw new InvalidOperationException("Finalized clinical notes are immutable.");
-        if (ChangeTracker.Entries<ClinicalNoteAddendum>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))
-            throw new InvalidOperationException("Clinical note addenda are append-only.");
         foreach (var entry in ChangeTracker.Entries<ClinicPaymentPolicy>())
             if (entry.State == EntityState.Deleted || (entry.State == EntityState.Modified &&
-                entry.Properties.Any(p => p.IsModified && p.Metadata.Name != nameof(ClinicPaymentPolicy.IsActive))))
+                entry.Properties.Any(pr => pr.IsModified && pr.Metadata.Name != nameof(ClinicPaymentPolicy.IsActive))))
                 throw new InvalidOperationException("Payment policies are versioned, not edited.");
-        foreach (var entry in ChangeTracker.Entries<AuditLog>())
+    }
+
+    /// <summary>Canonical email key: trimmed, lower-cased (invariant).</summary>
+    public static string NormalizeEmail(string? email) => (email ?? "").Trim().ToLowerInvariant();
+
+    /// <summary>Canonical phone key: digits with Egyptian local 01xxxxxxxxx -> +201xxxxxxxxx;
+    /// an explicit leading + is preserved. Mirrors the registration contract.</summary>
+    public static string NormalizePhone(string? phone)
+    {
+        // Must agree exactly with Services.IdentityNormalize.Phone (registration contract).
+        var raw = (phone ?? "").Trim();
+        var cleaned = new string(raw.Where(c => char.IsDigit(c) || c == '+').ToArray());
+        if (cleaned.StartsWith("00")) return "+" + cleaned[2..];
+        if (cleaned.StartsWith("01") && cleaned.Length == 11) return "+20" + cleaned[1..];
+        if (cleaned.StartsWith('0')) return "+20" + cleaned[1..];
+        if (!cleaned.StartsWith('+') && cleaned.Length == 10 && cleaned.StartsWith('1'))
+            return "+20" + cleaned;
+        return cleaned.StartsWith('+') ? cleaned : "+" + cleaned;
+    }
+
+    private void PrepareSave()
+    {
+        GuardAppendOnly();
+        foreach (var entry in ChangeTracker.Entries<User>())
         {
-            if (entry.State is EntityState.Modified or EntityState.Deleted)
-                throw new InvalidOperationException(
-                    "Audit logs are append-only and cannot be modified or deleted.");
+            if (entry.State is not (EntityState.Added or EntityState.Modified)) continue;
+            entry.Entity.NormalizedEmail = NormalizeEmail(entry.Entity.Email);
+            entry.Entity.NormalizedPhone = NormalizePhone(entry.Entity.Phone);
+            if (string.IsNullOrWhiteSpace(entry.Entity.SecurityStamp))
+                entry.Entity.SecurityStamp = Guid.NewGuid().ToString("N");
+        }
+        // All DateTime columns are UTC instants: convert Local, treat Unspecified as UTC so
+        // SQLite TEXT storage/comparison stays chronological (legacy column names kept).
+        foreach (var entry in ChangeTracker.Entries())
+        {
+            if (entry.State is not (EntityState.Added or EntityState.Modified)) continue;
+            foreach (var prop in entry.Properties)
+            {
+                if (prop.Metadata.ClrType == typeof(DateTime) && prop.CurrentValue is DateTime dt)
+                    prop.CurrentValue = dt.Kind switch
+                    {
+                        DateTimeKind.Local => dt.ToUniversalTime(),
+                        DateTimeKind.Unspecified => DateTime.SpecifyKind(dt, DateTimeKind.Utc),
+                        _ => dt
+                    };
+                else if (prop.Metadata.ClrType == typeof(DateTime?) && prop.CurrentValue is DateTime ndt)
+                    prop.CurrentValue = ndt.Kind switch
+                    {
+                        DateTimeKind.Local => ndt.ToUniversalTime(),
+                        DateTimeKind.Unspecified => DateTime.SpecifyKind(ndt, DateTimeKind.Utc),
+                        _ => ndt
+                    };
+            }
+            // Optimistic-concurrency Version: increment centrally on update unless the caller
+            // already bumped it explicitly (queue/case services do Version++ themselves).
+            var version = entry.Properties.FirstOrDefault(pr => pr.Metadata.Name == "Version"
+                && pr.Metadata.ClrType == typeof(long) && pr.Metadata.IsConcurrencyToken);
+            if (entry.State == EntityState.Modified && version is not null && !version.IsModified
+                && entry.Properties.Any(pr => pr.IsModified && pr != version))
+                version.CurrentValue = (long)(version.OriginalValue ?? 0L) + 1;
         }
     }
 
     public override int SaveChanges(bool acceptAllChangesOnSuccess)
     {
-        GuardAuditLogsAppendOnly();
+        PrepareSave();
         return base.SaveChanges(acceptAllChangesOnSuccess);
     }
 
     public override Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess,
         CancellationToken cancellationToken = default)
     {
-        GuardAuditLogsAppendOnly();
+        PrepareSave();
         return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
     }
 
@@ -95,11 +158,16 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     {
         // Keys (V2.1 naming)
         b.Entity<Gender>().HasKey(x => x.GenderID);
+        b.Entity<Gender>().Property(x => x.GenderID).ValueGeneratedNever();
         b.Entity<Role>().HasKey(x => x.RoleID);
+        b.Entity<Role>().Property(x => x.RoleID).ValueGeneratedNever();
         b.Entity<Specialization>().HasKey(x => x.SpecializationID);
         b.Entity<BookingStatus>().HasKey(x => x.BookingStatusID);
+        b.Entity<BookingStatus>().Property(x => x.BookingStatusID).ValueGeneratedNever();
         b.Entity<PaymentMethod>().HasKey(x => x.PaymentMethodID);
+        b.Entity<PaymentMethod>().Property(x => x.PaymentMethodID).ValueGeneratedNever();
         b.Entity<PaymentStatus>().HasKey(x => x.PaymentStatusID);
+        b.Entity<PaymentStatus>().Property(x => x.PaymentStatusID).ValueGeneratedNever();
         b.Entity<User>().HasKey(x => x.UserID);
         b.Entity<Doctor>().HasKey(x => x.DoctorID);
         b.Entity<Patient>().HasKey(x => x.PatientID);
@@ -126,12 +194,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<NotificationOutbox>().HasIndex(x => new { x.Status, x.AvailableAtUtc });
         b.Entity<NotificationOutbox>().HasIndex(x => x.LeaseExpiresAtUtc);
         b.Entity<NotificationOutbox>().HasIndex(x => x.RecipientUserID);
-        b.Entity<NotificationOutbox>().HasIndex(x => x.DeduplicationKey).IsUnique()
-            .HasFilter(Database.IsSqlServer() ? "[DeduplicationKey] IS NOT NULL" : "\"DeduplicationKey\" IS NOT NULL");
+        // Dedupe is scoped per recipient: the same key for two recipients is two intents.
+        b.Entity<NotificationOutbox>().HasIndex(x => new { x.RecipientUserID, x.DeduplicationKey }).IsUnique()
+            .HasFilter("\"DeduplicationKey\" IS NOT NULL AND \"RecipientUserID\" IS NOT NULL");
 
         b.Entity<NotificationPreference>().HasKey(x => x.UserID);
         b.Entity<NotificationPreference>().Property(x => x.PreferredLanguage).HasMaxLength(5).IsRequired();
-        b.Entity<NotificationPreference>().HasIndex(x => x.UserID).IsUnique();
         b.Entity<AppointmentStatusHistory>().HasKey(x => x.HistoryID);
         b.Entity<Review>().HasKey(x => x.ReviewID);
         b.Entity<PaymentRefund>().HasKey(x => x.RefundID);
@@ -175,31 +243,60 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<BookingStatus>().HasIndex(x => x.StatusName).IsUnique();
         b.Entity<PaymentMethod>().HasIndex(x => x.MethodName).IsUnique();
         b.Entity<PaymentStatus>().HasIndex(x => x.StatusName).IsUnique();
-        b.Entity<User>().HasIndex(x => x.Email).IsUnique();
-        b.Entity<User>().HasIndex(x => x.Phone).IsUnique();
+        b.Entity<User>().Property(x => x.SecurityStamp).HasMaxLength(64).IsRequired();
+        b.Entity<User>().Property(x => x.NormalizedEmail).HasMaxLength(254).IsRequired();
+        b.Entity<User>().Property(x => x.NormalizedPhone).HasMaxLength(32).IsRequired();
+        b.Entity<User>().Property(x => x.Email).HasMaxLength(254).IsRequired();
+        b.Entity<User>().Property(x => x.Phone).HasMaxLength(32).IsRequired();
+        // Uniqueness is on the normalized keys (maintained centrally in PrepareSave), so
+        // case/format variants cannot create duplicate accounts. Raw Email/Phone keep only
+        // non-unique lookup indexes.
+        b.Entity<User>().HasIndex(x => x.NormalizedEmail).IsUnique();
+        b.Entity<User>().HasIndex(x => x.NormalizedPhone).IsUnique();
+        b.Entity<User>().HasIndex(x => x.Email);
+        b.Entity<User>().HasIndex(x => x.Phone);
         b.Entity<Doctor>().HasIndex(x => x.UserID).IsUnique();
         b.Entity<Receptionist>().HasIndex(x => x.UserID).IsUnique();
         b.Entity<Review>().HasIndex(x => x.AppointmentID).IsUnique();
         b.Entity<PaymentRefund>().HasIndex(x => x.IdempotencyKey).IsUnique()
-            .HasFilter(Database.IsSqlServer()
-                ? "[IdempotencyKey] IS NOT NULL"
-                : "\"IdempotencyKey\" IS NOT NULL");
+            .HasFilter("\"IdempotencyKey\" IS NOT NULL");
         b.Entity<PaymentRefund>().Property(x => x.Amount).HasPrecision(10, 2);
 
         // One Self patient profile per owner (filtered unique, as in V2.1)
         b.Entity<Patient>().HasIndex(x => x.OwnerUserID).IsUnique()
-            .HasFilter(Database.IsSqlServer()
-                ? "[RelationshipType] = N'Self' AND [OwnerUserID] IS NOT NULL"
-                : "\"RelationshipType\" = 'Self' AND \"OwnerUserID\" IS NOT NULL");
+            .HasFilter("\"RelationshipType\" = 'Self' AND \"OwnerUserID\" IS NOT NULL");
 
         // Anti-double-booking: same doctor + date + start time while occupying
         b.Entity<Appointment>().HasIndex(x => new { x.DoctorID, x.AppointmentDate, x.AppointmentTime })
             .IsUnique()
-            .HasFilter(Database.IsSqlServer()
-                ? "[BookingStatusID] IN (1, 2, 3, 4)"
-                : "\"BookingStatusID\" IN (1, 2, 3, 4)");
+            .HasFilter("\"BookingStatusID\" IN (1, 2, 3, 4)");
 
+        b.Entity<DoctorSession>().HasIndex(x => new { x.DoctorID, x.ClinicID, x.SessionDate, x.StartTime }).IsUnique();
+        b.Entity<DoctorSchedule>().HasIndex(x => new { x.DoctorID, x.ClinicID, x.DayOfWeek, x.StartTime })
+            .IsUnique().HasFilter("\"IsActive\" = 1");
+        b.Entity<DoctorScheduleException>().HasIndex(x => new { x.DoctorID, x.ClinicID, x.ExceptionDate, x.StartTime })
+            .IsUnique().HasFilter("\"StartTime\" IS NOT NULL");
+        b.Entity<DoctorScheduleException>().HasIndex(x => new { x.DoctorID, x.ClinicID, x.ExceptionDate })
+            .IsUnique().HasFilter("\"StartTime\" IS NULL AND \"IsAvailable\" = 0");
+        b.Entity<Appointment>().HasIndex(x => new { x.SessionID, x.QueueNumber }).IsUnique()
+            .HasFilter("\"QueueNumber\" IS NOT NULL");
+        b.Entity<Appointment>().HasIndex(x => new { x.BookedByUserID, x.IdempotencyKey }).IsUnique()
+            .HasFilter("\"IdempotencyKey\" IS NOT NULL");
+        b.Entity<Appointment>().Property(x => x.IdempotencyKey).HasMaxLength(100);
+        b.Entity<Appointment>().HasIndex(x => new { x.PatientID, x.AppointmentDate });
+        b.Entity<Appointment>().HasIndex(x => new { x.ClinicID, x.AppointmentDate });
+        b.Entity<Appointment>().HasIndex(x => x.HoldExpiresAt);
+        b.Entity<Appointment>().HasIndex(x => x.RescheduledFromAppointmentID).IsUnique()
+            .HasFilter("\"RescheduledFromAppointmentID\" IS NOT NULL");
+        b.Entity<Notification>().HasIndex(x => new { x.UserID, x.IsRead, x.CreatedAt });
+        b.Entity<Payment>().HasIndex(x => x.TransactionReference).IsUnique()
+            .HasFilter("\"TransactionReference\" IS NOT NULL");
         b.Entity<SessionQueue>().HasIndex(x => x.DoctorSessionId).IsUnique();
+        b.Entity<SessionQueue>().Property(x => x.Version).IsConcurrencyToken();
+        b.Entity<QueueEntry>().Property(x => x.Version).IsConcurrencyToken();
+        b.Entity<Appointment>().Property(x => x.Version).HasDefaultValue(1L).IsConcurrencyToken();
+        b.Entity<Payment>().Property(x => x.Version).HasDefaultValue(1L).IsConcurrencyToken();
+        b.Entity<CareFollowUp>().Property(x => x.Version).HasDefaultValue(1L).IsConcurrencyToken();
         b.Entity<SessionQueue>().Property(x => x.Status).HasMaxLength(20).IsRequired();
         b.Entity<SessionQueue>().Property(x => x.DisplayRoomLabel).HasMaxLength(40);
         b.Entity<QueueEntry>().Property(x => x.Status).HasMaxLength(24).IsRequired();
@@ -207,7 +304,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<QueueEntry>().HasIndex(x => x.AppointmentId).IsUnique();
         b.Entity<QueueEntry>().HasIndex(x => new { x.SessionQueueId, x.Status, x.TicketNumber });
         b.Entity<QueueEntry>().HasIndex(x => new { x.DoctorId, x.Status }).IsUnique()
-            .HasFilter(Database.IsSqlServer() ? "[Status] IN (N'Called', N'InConsultation')" : "\"Status\" IN ('Called', 'InConsultation')");
+            .HasFilter("\"Status\" IN ('Called', 'InConsultation')");
 
         // Round 6E: session-scoped waiting-room display devices. Only hashes of pairing codes
         // and opaque display tokens are stored; raw credentials never reach the database.
@@ -217,7 +314,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<QueueDisplayDevice>().Property(x => x.TokenHash).HasMaxLength(64);
         b.Entity<QueueDisplayDevice>().HasIndex(x => x.PairingCodeHash).IsUnique();
         b.Entity<QueueDisplayDevice>().HasIndex(x => x.TokenHash).IsUnique()
-            .HasFilter(Database.IsSqlServer() ? "[TokenHash] IS NOT NULL" : "\"TokenHash\" IS NOT NULL");
+            .HasFilter("\"TokenHash\" IS NOT NULL");
         b.Entity<QueueDisplayDevice>().HasIndex(x => x.DoctorSessionId);
 
         b.Entity<CareCase>().Property(x => x.Label).HasMaxLength(120).IsRequired();
@@ -264,40 +361,38 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
 
         // One outstanding settlement per obligation, plus transaction-level total balance guards.
         b.Entity<Payment>().HasIndex(x => new { x.AppointmentID, x.Purpose }).IsUnique()
-            .HasFilter(Database.IsSqlServer()
-                ? "[PaymentStatusID] IN (2, 6)"
-                : "\"PaymentStatusID\" IN (2, 6)");
+            .HasFilter("\"PaymentStatusID\" IN (2, 6)");
         PaymentModelConfiguration.Configure(b);
 
         // Relationships
-        b.Entity<UserRole>().HasOne(x => x.User).WithMany(u => u.UserRoles).HasForeignKey(x => x.UserID);
-        b.Entity<UserRole>().HasOne(x => x.Role).WithMany().HasForeignKey(x => x.RoleID);
+        b.Entity<UserRole>().HasOne(x => x.User).WithMany(u => u.UserRoles).HasForeignKey(x => x.UserID).OnDelete(DeleteBehavior.Cascade);
+        b.Entity<UserRole>().HasOne(x => x.Role).WithMany().HasForeignKey(x => x.RoleID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<User>().HasOne(x => x.Gender).WithMany().HasForeignKey(x => x.GenderID)
             .OnDelete(DeleteBehavior.Restrict);
-        b.Entity<Doctor>().HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserID);
-        b.Entity<Doctor>().HasOne(x => x.Specialization).WithMany().HasForeignKey(x => x.SpecializationID);
+        b.Entity<Doctor>().HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<Doctor>().HasOne(x => x.Specialization).WithMany().HasForeignKey(x => x.SpecializationID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<Patient>().HasOne(x => x.OwnerUser).WithMany().HasForeignKey(x => x.OwnerUserID)
             .OnDelete(DeleteBehavior.Restrict);
         b.Entity<Patient>().HasOne(x => x.Gender).WithMany().HasForeignKey(x => x.GenderID)
             .OnDelete(DeleteBehavior.Restrict);
-        b.Entity<Receptionist>().HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserID);
-        b.Entity<DoctorClinic>().HasOne(x => x.Doctor).WithMany(d => d.DoctorClinics).HasForeignKey(x => x.DoctorID);
-        b.Entity<DoctorClinic>().HasOne(x => x.Clinic).WithMany().HasForeignKey(x => x.ClinicID);
-        b.Entity<ClinicReceptionist>().HasOne(x => x.Clinic).WithMany().HasForeignKey(x => x.ClinicID);
+        b.Entity<Receptionist>().HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<DoctorClinic>().HasOne(x => x.Doctor).WithMany(d => d.DoctorClinics).HasForeignKey(x => x.DoctorID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<DoctorClinic>().HasOne(x => x.Clinic).WithMany().HasForeignKey(x => x.ClinicID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<ClinicReceptionist>().HasOne(x => x.Clinic).WithMany().HasForeignKey(x => x.ClinicID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<ClinicReceptionist>().HasOne(x => x.Receptionist)
-            .WithMany(r => r.ClinicReceptionists).HasForeignKey(x => x.ReceptionistID);
+            .WithMany(r => r.ClinicReceptionists).HasForeignKey(x => x.ReceptionistID).OnDelete(DeleteBehavior.Restrict);
 
         // Composite FKs to DoctorClinics (DoctorID, ClinicID) — as in V2.1
         b.Entity<DoctorSchedule>().HasOne(x => x.DoctorClinic).WithMany()
-            .HasForeignKey(x => new { x.DoctorID, x.ClinicID });
+            .HasForeignKey(x => new { x.DoctorID, x.ClinicID }).OnDelete(DeleteBehavior.Restrict);
         b.Entity<DoctorScheduleException>().HasOne(x => x.DoctorClinic).WithMany()
-            .HasForeignKey(x => new { x.DoctorID, x.ClinicID });
+            .HasForeignKey(x => new { x.DoctorID, x.ClinicID }).OnDelete(DeleteBehavior.Restrict);
         b.Entity<DoctorSession>().HasOne(x => x.DoctorClinic).WithMany()
-            .HasForeignKey(x => new { x.DoctorID, x.ClinicID });
+            .HasForeignKey(x => new { x.DoctorID, x.ClinicID }).OnDelete(DeleteBehavior.Restrict);
         b.Entity<DoctorSession>().HasOne(x => x.Schedule).WithMany()
             .HasForeignKey(x => x.ScheduleID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<Appointment>().HasOne(x => x.DoctorClinic).WithMany()
-            .HasForeignKey(x => new { x.DoctorID, x.ClinicID });
+            .HasForeignKey(x => new { x.DoctorID, x.ClinicID }).OnDelete(DeleteBehavior.Restrict);
         b.Entity<Appointment>().HasOne(x => x.Session).WithMany()
             .HasForeignKey(x => x.SessionID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<SessionQueue>().HasOne(x => x.DoctorSession).WithOne(x => x.Queue)
@@ -308,10 +403,10 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .HasForeignKey(x => x.SessionQueueId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<QueueEntry>().HasOne(x => x.Appointment).WithOne()
             .HasForeignKey<QueueEntry>(x => x.AppointmentId).OnDelete(DeleteBehavior.Restrict);
-        b.Entity<Appointment>().HasOne(x => x.Patient).WithMany().HasForeignKey(x => x.PatientID);
+        b.Entity<Appointment>().HasOne(x => x.Patient).WithMany().HasForeignKey(x => x.PatientID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<Appointment>().HasOne(x => x.BookedByUser).WithMany().HasForeignKey(x => x.BookedByUserID)
             .OnDelete(DeleteBehavior.Restrict);
-        b.Entity<Appointment>().HasOne(x => x.BookingStatus).WithMany().HasForeignKey(x => x.BookingStatusID);
+        b.Entity<Appointment>().HasOne(x => x.BookingStatus).WithMany().HasForeignKey(x => x.BookingStatusID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<Appointment>().HasOne(x => x.RescheduledFromAppointment).WithMany()
             .HasForeignKey(x => x.RescheduledFromAppointmentID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareCase>().HasOne(x => x.Patient).WithMany().HasForeignKey(x => x.PatientId).OnDelete(DeleteBehavior.Restrict);
@@ -325,37 +420,63 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<CareCaseEncounterLink>().HasOne(x => x.Appointment).WithMany().HasForeignKey(x => x.AppointmentId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareCaseNoteLink>().HasOne(x => x.CareCase).WithMany(x => x.NoteLinks).HasForeignKey(x => x.CareCaseId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareCaseNoteLink>().HasOne(x => x.ClinicalNote).WithMany().HasForeignKey(x => x.ClinicalNoteId).OnDelete(DeleteBehavior.Restrict);
-        b.Entity<ClinicalNote>().HasOne<Patient>().WithMany().HasForeignKey(x => x.PatientId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<ClinicalNote>().HasOne(x => x.Patient).WithMany().HasForeignKey(x => x.PatientId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<ClinicalNote>().HasOne(x => x.Clinic).WithMany().HasForeignKey(x => x.ClinicId).OnDelete(DeleteBehavior.Restrict);
-        b.Entity<ClinicalNote>().HasOne<Doctor>().WithMany().HasForeignKey(x => x.DoctorId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<ClinicalNote>().HasOne(x => x.Doctor).WithMany().HasForeignKey(x => x.DoctorId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<ClinicalNote>().HasOne(x => x.Appointment).WithMany().HasForeignKey(x => x.AppointmentId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<ClinicalNote>().HasOne(x => x.CareCase).WithMany().HasForeignKey(x => x.CareCaseId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<ClinicalNoteAddendum>().HasOne(x => x.ClinicalNote).WithMany(x => x.Addenda).HasForeignKey(x => x.ClinicalNoteId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareFollowUp>().HasOne(x => x.CareCase).WithMany().HasForeignKey(x => x.CareCaseId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareFollowUp>().HasOne(x => x.Patient).WithMany().HasForeignKey(x => x.PatientId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareFollowUp>().HasOne(x => x.Clinic).WithMany().HasForeignKey(x => x.ClinicId).OnDelete(DeleteBehavior.Restrict);
-        b.Entity<CareFollowUp>().HasOne<Doctor>().WithMany().HasForeignKey(x => x.DoctorId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<CareFollowUp>().HasOne(x => x.Doctor).WithMany().HasForeignKey(x => x.DoctorId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareFollowUp>().HasOne(x => x.SourceAppointment).WithMany().HasForeignKey(x => x.SourceAppointmentId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareFollowUp>().HasOne(x => x.BookedAppointment).WithMany().HasForeignKey(x => x.BookedAppointmentId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareFollowUp>().HasOne(x => x.LastMissedAppointment).WithMany().HasForeignKey(x => x.LastMissedAppointmentId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareFollowUpEvent>().HasOne(x => x.CareFollowUp).WithMany(x => x.Events).HasForeignKey(x => x.CareFollowUpId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareFollowUpEvent>().HasOne(x => x.Appointment).WithMany().HasForeignKey(x => x.AppointmentId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<Appointment>().HasOne(x => x.Review).WithOne(r => r.Appointment)
-            .HasForeignKey<Review>(r => r.AppointmentID);
-        b.Entity<Payment>().HasOne(x => x.Appointment).WithMany(a => a.Payments).HasForeignKey(x => x.AppointmentID);
-        b.Entity<Payment>().HasOne(x => x.PaymentMethod).WithMany().HasForeignKey(x => x.PaymentMethodID);
-        b.Entity<Payment>().HasOne(x => x.PaymentStatus).WithMany().HasForeignKey(x => x.PaymentStatusID);
+            .HasForeignKey<Review>(r => r.AppointmentID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<Payment>().HasOne(x => x.Appointment).WithMany(a => a.Payments).HasForeignKey(x => x.AppointmentID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<Payment>().HasOne(x => x.PaymentMethod).WithMany().HasForeignKey(x => x.PaymentMethodID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<Payment>().HasOne(x => x.PaymentStatus).WithMany().HasForeignKey(x => x.PaymentStatusID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<PaymentRefund>().HasOne(x => x.Payment).WithMany(p => p.Refunds)
-            .HasForeignKey(x => x.PaymentID).OnDelete(DeleteBehavior.Cascade);
-        b.Entity<Notification>().HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserID);
+            .HasForeignKey(x => x.PaymentID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<Notification>().HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserID).OnDelete(DeleteBehavior.Cascade);
         b.Entity<Notification>().HasOne(x => x.RelatedAppointment).WithMany()
             .HasForeignKey(x => x.RelatedAppointmentID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<AppointmentStatusHistory>().HasOne(x => x.Appointment).WithMany()
-            .HasForeignKey(x => x.AppointmentID);
+            .HasForeignKey(x => x.AppointmentID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<AppointmentStatusHistory>().HasOne(x => x.BookingStatus).WithMany()
-            .HasForeignKey(x => x.BookingStatusID);
+            .HasForeignKey(x => x.BookingStatusID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<AppointmentStatusHistory>().HasOne(x => x.ChangedByUser).WithMany()
             .HasForeignKey(x => x.ChangedByUserID).OnDelete(DeleteBehavior.Restrict);
+
+        // Bounded text (SQLite ignores maxLength, but the model documents/enforces intent
+        // for validation and any future provider; check constraints below are the DB guard).
+        b.Entity<User>().Property(x => x.FullName).HasMaxLength(200).IsRequired();
+        b.Entity<User>().Property(x => x.PasswordHash).HasMaxLength(512).IsRequired();
+        b.Entity<Clinic>().Property(x => x.Name).HasMaxLength(200).IsRequired();
+        b.Entity<Payment>().Property(x => x.Purpose).HasMaxLength(40).IsRequired();
+        b.Entity<Payment>().Property(x => x.TransactionReference).HasMaxLength(200);
+        b.Entity<PaymentRefund>().Property(x => x.IdempotencyKey).HasMaxLength(200);
+        b.Entity<Notification>().Property(x => x.Title).HasMaxLength(200).IsRequired();
+        b.Entity<Notification>().Property(x => x.Body).HasMaxLength(4000).IsRequired();
+        b.Entity<ContactMessage>().Property(x => x.Message).HasMaxLength(4000).IsRequired();
+        b.Entity<Appointment>().Property(x => x.VisitReason).HasMaxLength(1000);
+        b.Entity<Appointment>().Property(x => x.Notes).HasMaxLength(2000);
+
+        b.Entity<QueueEntry>().HasOne(x => x.Doctor).WithMany().HasForeignKey(x => x.DoctorId)
+            .OnDelete(DeleteBehavior.Restrict);
+        b.Entity<NotificationPreference>().HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserID)
+            .OnDelete(DeleteBehavior.Cascade);
+        b.Entity<NotificationOutbox>().HasOne(x => x.RecipientUser).WithMany()
+            .HasForeignKey(x => x.RecipientUserID).OnDelete(DeleteBehavior.Restrict);
+        // Composite-FK note (M2): ClinicalNote/CareCase/CareFollowUp denormalized
+        // Patient/Clinic/Doctor ids are FK-checked individually; exact match against the
+        // source appointment is enforced by the service layer + append-only triggers, since
+        // a composite FK would need a unique key on Appointments(ID,Patient,Clinic,Doctor)
+        // and would block legitimate case re-assignment. Documented residual.
 
         // Money precision
         b.Entity<DoctorClinic>().Property(x => x.ConsultationPrice).HasPrecision(10, 2);
@@ -367,9 +488,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<Patient>().ToTable(t =>
         {
             t.HasCheckConstraint("CK_Patients_1",
-                Database.IsSqlServer()
-                    ? "[OwnerUserID] IS NOT NULL OR NULLIF(LTRIM(RTRIM([Phone])), N'') IS NOT NULL"
-                    : "\"OwnerUserID\" IS NOT NULL OR length(trim(coalesce(\"Phone\",''))) > 0");
+                "\"OwnerUserID\" IS NOT NULL OR length(trim(coalesce(\"Phone\",''))) > 0");
             t.HasCheckConstraint("CK_Patients_2",
                 "[RelationshipType] IS NULL OR [RelationshipType] IN ('Self','Son','Daughter','Father','Mother','Spouse','Other')");
         });
@@ -377,6 +496,8 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         {
             t.HasCheckConstraint("CK_DoctorClinics_1", "[ConsultationPrice] >= 0");
             t.HasCheckConstraint("CK_DoctorClinics_2", "[ConsultationDurationMinutes] > 0");
+            t.HasCheckConstraint("CK_DoctorClinics_MaxPatientsPerDay",
+                "\"MaxPatientsPerDay\" IS NULL OR \"MaxPatientsPerDay\" > 0");
         });
         b.Entity<Review>().ToTable(t =>
             t.HasCheckConstraint("CK_Reviews_1", "[Rating] BETWEEN 1 AND 5"));
@@ -384,6 +505,74 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         {
             t.HasCheckConstraint("CK_Appointments_1", "[ConsultationPrice] >= 0");
             t.HasCheckConstraint("CK_Appointments_3", "[DurationMinutes] > 0 AND [DurationMinutes] <= 720");
+            t.HasCheckConstraint("CK_Appointments_QueueNumber", "\"QueueNumber\" IS NULL OR \"QueueNumber\" > 0");
+            t.HasCheckConstraint("CK_Appointments_RescheduledFrom",
+                "\"RescheduledFromAppointmentID\" IS NULL OR \"RescheduledFromAppointmentID\" <> \"AppointmentID\"");
+            // No appointment may cross midnight (overlap trigger is same-day scoped, M3).
+            t.HasCheckConstraint("CK_Appointments_NoMidnightCross",
+                "CAST(substr(\"AppointmentTime\",1,2) AS INTEGER) * 60 + CAST(substr(\"AppointmentTime\",4,2) AS INTEGER) + \"DurationMinutes\" <= 1440");
+            t.HasCheckConstraint("CK_Appointments_HoldAfterCreate",
+                "\"HoldExpiresAt\" IS NULL OR \"HoldExpiresAt\" > \"CreatedAt\"");
         });
+        // Money + purpose guards (H8). Decimal columns are TEXT in SQLite; CAST for compare.
+        b.Entity<Payment>().ToTable(t =>
+        {
+            t.HasCheckConstraint("CK_Payments_Amount",
+                "CAST(\"Amount\" AS REAL) > 0 AND CAST(\"RefundedAmount\" AS REAL) >= 0 AND CAST(\"RefundedAmount\" AS REAL) <= CAST(\"Amount\" AS REAL)");
+            t.HasCheckConstraint("CK_Payments_Purpose",
+                "\"Purpose\" IN ('FullPayment','BookingDeposit','ClinicBalance')");
+        });
+        b.Entity<PaymentRefund>().ToTable(t =>
+            t.HasCheckConstraint("CK_PaymentRefunds_Amount", "CAST(\"Amount\" AS REAL) > 0"));
+        b.Entity<DoctorSchedule>().ToTable(t =>
+        {
+            t.HasCheckConstraint("CK_DoctorSchedules_DayOfWeek", "\"DayOfWeek\" BETWEEN 0 AND 6");
+            t.HasCheckConstraint("CK_DoctorSchedules_TimeRange", "\"EndTime\" > \"StartTime\"");
+            t.HasCheckConstraint("CK_DoctorSchedules_SlotDuration", "\"SlotDurationMinutes\" > 0");
+            t.HasCheckConstraint("CK_DoctorSchedules_MaxPatients", "\"MaxPatients\" IS NULL OR \"MaxPatients\" > 0");
+        });
+        b.Entity<DoctorScheduleException>().ToTable(t =>
+            t.HasCheckConstraint("CK_DoctorScheduleExceptions_TimeRange",
+                "(\"StartTime\" IS NULL AND \"EndTime\" IS NULL) OR (\"StartTime\" IS NOT NULL AND \"EndTime\" IS NOT NULL AND \"EndTime\" > \"StartTime\")"));
+        b.Entity<DoctorSession>().ToTable(t =>
+        {
+            t.HasCheckConstraint("CK_DoctorSessions_TimeRange", "\"EndTime\" > \"StartTime\"");
+            t.HasCheckConstraint("CK_DoctorSessions_MaxPatients", "\"MaxPatients\" IS NULL OR \"MaxPatients\" > 0");
+        });
+        b.Entity<SessionQueue>().ToTable(t =>
+        {
+            t.HasCheckConstraint("CK_SessionQueues_Status",
+                "\"Status\" IN ('NotStarted','Open','Paused','Closed')");
+            t.HasCheckConstraint("CK_SessionQueues_NextTicket", "\"NextTicketNumber\" > 0");
+        });
+        b.Entity<QueueEntry>().ToTable(t =>
+        {
+            t.HasCheckConstraint("CK_QueueEntries_Status",
+                "\"Status\" IN ('Waiting','Called','InConsultation','Completed','Skipped','NoShow','Cancelled')");
+            t.HasCheckConstraint("CK_QueueEntries_Ticket", "\"TicketNumber\" > 0 AND \"RecallCount\" >= 0");
+        });
+        b.Entity<CareCase>().ToTable(t =>
+        {
+            t.HasCheckConstraint("CK_CareCases_Status",
+                "\"Status\" IN ('Open','Monitoring','NeedsFollowUp','Closed')");
+            t.HasCheckConstraint("CK_CareCases_Priority",
+                "\"Priority\" IN ('Routine','Watch','PriorityFollowUp')");
+        });
+        b.Entity<ClinicalNote>().ToTable(t =>
+            t.HasCheckConstraint("CK_ClinicalNotes_Status", "\"Status\" IN ('Draft','Finalized')"));
+        b.Entity<CareFollowUp>().ToTable(t =>
+            t.HasCheckConstraint("CK_CareFollowUps_Status",
+                "\"Status\" IN ('NeedsScheduling','NeedsRescheduling','MissedAppointment','Scheduled','Completed','Cancelled')"));
+        b.Entity<CareCaseMilestone>().ToTable(t =>
+            t.HasCheckConstraint("CK_CareCaseMilestones_Status",
+                "\"Status\" IN ('Pending','Completed','Cancelled')"));
+        b.Entity<NotificationOutbox>().ToTable(t =>
+        {
+            t.HasCheckConstraint("CK_NotificationOutbox_Status",
+                "\"Status\" IN ('Pending','Processing','Sent','Failed','DeadLetter','Suppressed')");
+            t.HasCheckConstraint("CK_NotificationOutbox_Attempts", "\"AttemptCount\" >= 0");
+        });
+        b.Entity<User>().ToTable(t =>
+            t.HasCheckConstraint("CK_Users_FailedLoginCount", "\"FailedLoginCount\" >= 0"));
     }
 }

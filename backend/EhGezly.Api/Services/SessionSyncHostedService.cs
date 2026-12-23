@@ -23,18 +23,20 @@ public class SessionSyncHostedService(
 
     /// <summary>Delay before the first scheduled sync (default 5 minutes; SessionSync:InitialDelaySeconds).</summary>
     public static TimeSpan GetInitialDelay(IConfiguration config) =>
-        TimeSpan.FromSeconds(config.GetValue("SessionSync:InitialDelaySeconds", (int)DefaultInitialDelay.TotalSeconds));
+        TimeSpan.FromSeconds(Math.Clamp(
+            config.GetValue("SessionSync:InitialDelaySeconds", (int)DefaultInitialDelay.TotalSeconds), 0, 3600));
 
     /// <summary>Delay between scheduled syncs (default 24 hours; SessionSync:IntervalHours).</summary>
     public static TimeSpan GetInterval(IConfiguration config) =>
-        TimeSpan.FromHours(config.GetValue("SessionSync:IntervalHours", (int)DefaultInterval.TotalHours));
+        // Minimum 1 hour: zero/negative config can never tight-loop or crash the host.
+        TimeSpan.FromHours(Math.Clamp(
+            config.GetValue("SessionSync:IntervalHours", (int)DefaultInterval.TotalHours), 1, 168));
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (!config.GetValue("BackgroundJobs", true)) return;
 
         var initialDelay = GetInitialDelay(config);
-        var interval = GetInterval(config);
 
         try
         {
@@ -45,17 +47,17 @@ public class SessionSyncHostedService(
             return;
         }
 
+        var failures = 0;
         while (!stoppingToken.IsCancellationRequested)
         {
-            await RunOnceAsync(stoppingToken);
-            try
-            {
-                await Task.Delay(interval, stoppingToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
+            var ok = await RunOnceAsync(stoppingToken);
+            failures = ok ? 0 : failures + 1;
+            // Failure backoff (5m doubling, cap 1h) instead of waiting a full interval;
+            // config re-read each iteration so fixes apply without restart.
+            var delay = ok ? GetInterval(config)
+                : TimeSpan.FromMinutes(Math.Min(60, 5 * Math.Pow(2, Math.Min(failures - 1, 4))));
+            try { await Task.Delay(delay, stoppingToken); }
+            catch (OperationCanceledException) { break; }
         }
     }
 

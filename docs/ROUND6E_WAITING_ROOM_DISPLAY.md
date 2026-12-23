@@ -1,5 +1,9 @@
 # Round 6E — Privacy-safe waiting-room display
 
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
+
 ## Scope and privacy boundary
 
 `/display` is an optional, standalone fullscreen waiting-room screen layered on the existing Round 6A queue and Round 6B realtime pipeline. It does not mount the staff application shell, reuse staff credentials, or introduce a second queue or dashboard.

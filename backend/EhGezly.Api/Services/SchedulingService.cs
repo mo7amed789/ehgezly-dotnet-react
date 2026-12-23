@@ -46,7 +46,8 @@ public static class SchedulingService
             .ToListAsync();
         var assignmentByKey = assignments.ToDictionary(a => (a.DoctorID, a.ClinicID));
 
-        var schedules = await db.DoctorSchedules.Where(s => s.IsActive).ToListAsync();
+        var schedules = await db.DoctorSchedules.Where(s => s.IsActive)
+            .OrderBy(s => s.ScheduleID).ToListAsync(); // B-32 deterministic
         var exceptions = await db.DoctorScheduleExceptions
             .Where(e => e.ExceptionDate >= today && e.ExceptionDate <= last)
             .ToListAsync();
@@ -67,50 +68,62 @@ public static class SchedulingService
                 var date = today.AddDays(offset);
                 if ((int)date.DayOfWeek != sch.DayOfWeek) continue;
 
-                var start = sch.StartTime;
-                var end = sch.EndTime;
-                var blocked = false;
-
+                // B-31: subtract every block interval; a midday block splits the
+                // session into morning + afternoon instead of truncating the day.
+                var segments = new List<(TimeOnly Start, TimeOnly End)> { (sch.StartTime, sch.EndTime) };
                 if (exceptionsByDay.TryGetValue((sch.DoctorID, sch.ClinicID, date), out var dayExceptions))
                 {
                     foreach (var ex in dayExceptions.Where(e => !e.IsAvailable))
                     {
-                        if (ex.StartTime is null || ex.EndTime is null)
-                        {
-                            blocked = true; // whole day off
-                            break;
-                        }
-                        var exStart = ex.StartTime.Value;
-                        var exEnd = ex.EndTime.Value;
-                        if (exStart <= start && exEnd >= end) { blocked = true; break; }
-                        if (exStart > start && exStart < end) end = exStart;
-                        if (exEnd > start && exEnd < end) start = exEnd;
+                        if (ex.StartTime is null || ex.EndTime is null) { segments.Clear(); break; }
+                        segments = Subtract(segments, ex.StartTime.Value, ex.EndTime.Value);
+                        if (segments.Count == 0) break;
                     }
                 }
-                if (blocked || end <= start) continue;
-
-                var slot = sch.SlotDurationMinutes > 0 ? sch.SlotDurationMinutes : dc.ConsultationDurationMinutes;
-                var slotCount = Math.Max(1, (int)((end - start).TotalMinutes / Math.Max(1, slot)));
-                // A configured cap can lower capacity, but a partial-day block reduces the slots available.
-                var capacity = sch.MaxPatients is int cap && cap > 0 ? Math.Min(cap, slotCount) : slotCount;
-                desired[(sch.DoctorID, sch.ClinicID, date, start)] = new DesiredSession(
-                    sch.DoctorID, sch.ClinicID, date, start, end, capacity, sch.ScheduleID);
+                // B-36: capacity derives from consultation duration (what BookCore sells),
+                // not the possibly-different slot duration.
+                var duration = dc.ConsultationDurationMinutes is >= 5 and <= 240
+                    ? dc.ConsultationDurationMinutes : 30;
+                foreach (var (start, end) in segments)
+                {
+                    var slotCount = (int)((end - start).TotalMinutes / duration);
+                    if (slotCount <= 0) continue;
+                    var capacity = sch.MaxPatients is int cap && cap > 0 ? Math.Min(cap, slotCount) : slotCount;
+                    // B-32: first schedule wins a key collision deterministically.
+                    desired.TryAdd((sch.DoctorID, sch.ClinicID, date, start), new DesiredSession(
+                        sch.DoctorID, sch.ClinicID, date, start, end, capacity, sch.ScheduleID));
+                }
             }
         }
 
-        // Extra shifts: available exceptions with explicit hours generate an extra session.
-        foreach (var ex in exceptions)
+        // Extra shifts: available exceptions with explicit hours generate an extra session,
+        // unless a block covers them or the doctor already has a desired session then (B-31).
+        foreach (var ex in exceptions.OrderBy(e => e.ExceptionID))
         {
             if (!ex.IsAvailable || ex.StartTime is null || ex.EndTime is null) continue;
             if (!assignmentByKey.TryGetValue((ex.DoctorID, ex.ClinicID), out var dc)) continue;
-            var start = ex.StartTime.Value;
-            var end = ex.EndTime.Value;
-            if (end <= start) continue;
-            var slot = Math.Max(1, dc.ConsultationDurationMinutes);
-            var capacity = Math.Max(1, (int)((end - start).TotalMinutes / slot));
-            var key = (ex.DoctorID, ex.ClinicID, ex.ExceptionDate, start);
-            if (!desired.ContainsKey(key))
-                desired[key] = new DesiredSession(ex.DoctorID, ex.ClinicID, ex.ExceptionDate, start, end, capacity, null);
+            var segments = new List<(TimeOnly Start, TimeOnly End)> { (ex.StartTime.Value, ex.EndTime.Value) };
+            if (exceptionsByDay.TryGetValue((ex.DoctorID, ex.ClinicID, ex.ExceptionDate), out var sameDay))
+            {
+                foreach (var block in sameDay.Where(e => !e.IsAvailable))
+                {
+                    if (block.StartTime is null || block.EndTime is null) { segments.Clear(); break; }
+                    segments = Subtract(segments, block.StartTime.Value, block.EndTime.Value);
+                }
+            }
+            var duration = dc.ConsultationDurationMinutes is >= 5 and <= 240
+                ? dc.ConsultationDurationMinutes : 30;
+            foreach (var (start, end) in segments)
+            {
+                if (end <= start) continue;
+                var overlapsDesired = desired.Values.Any(d => d.DoctorID == ex.DoctorID &&
+                    d.Date == ex.ExceptionDate && d.Start < end && start < d.End);
+                if (overlapsDesired) continue;
+                var capacity = (int)((end - start).TotalMinutes / duration);
+                if (capacity <= 0) continue;
+                desired.TryAdd((ex.DoctorID, ex.ClinicID, ex.ExceptionDate, start),
+                    new DesiredSession(ex.DoctorID, ex.ClinicID, ex.ExceptionDate, start, end, capacity, null));
+            }
         }
 
         var existing = await db.DoctorSessions
@@ -160,9 +173,11 @@ public static class SchedulingService
                 {
                     // no-op: keep the link only when it still belongs to a schedule
                 }
-                if (!session.IsActive)
+                // B-32: a manually deactivated session is not silently reactivated;
+                // B-05: desired sessions are bookable again.
+                if (session.IsActive && !session.IsBookable)
                 {
-                    session.IsActive = true;
+                    session.IsBookable = true;
                     dirty = true;
                 }
                 if (dirty)
@@ -174,12 +189,20 @@ public static class SchedulingService
                 continue;
             }
 
-            // No longer generated. Never touch a session that has bookings or is manual.
+            // No longer generated. Schedule-managed with no bookings: remove.
+            // With bookings: keep the row/history but stop selling seats (B-05).
+            // Manual sessions (ScheduleID null) are explicit and stay bookable.
             if (session.ScheduleID is not null && session.IsActive && !bookedSessionIds.Contains(session.SessionID))
             {
                 db.DoctorSessions.Remove(session);
                 removed++;
                 continue;
+            }
+            if (session.ScheduleID is not null && session.IsBookable)
+            {
+                session.IsBookable = false;
+                session.UpdatedAt = now;
+                updated++;
             }
             kept++;
         }
@@ -196,6 +219,7 @@ public static class SchedulingService
                 MaxPatients = want.Capacity,
                 ScheduleID = want.ScheduleID,
                 IsActive = true,
+                IsBookable = true,
                 CreatedAt = now
             });
             added++;
@@ -248,50 +272,102 @@ public static class SchedulingService
         return 7;
     }
 
-    /// <summary>Cancel pending-payment holds past HoldExpiresAt and release their slots.</summary>
+    private static List<(TimeOnly Start, TimeOnly End)> Subtract(
+        List<(TimeOnly Start, TimeOnly End)> segments, TimeOnly blockStart, TimeOnly blockEnd)
+    {
+        var result = new List<(TimeOnly, TimeOnly)>();
+        foreach (var (start, end) in segments)
+        {
+            if (blockEnd <= start || blockStart >= end) { result.Add((start, end)); continue; }
+            if (blockStart > start) result.Add((start, blockStart));
+            if (blockEnd < end) result.Add((blockEnd, end));
+        }
+        return result;
+    }
+
+    /// <summary>Cancel pending-payment holds past HoldExpiresAt and release their slots.
+    /// B-07: bounded batches of 200, each hold isolated in its own transaction so one
+    /// poison row cannot freeze every expiry; failures are counted and skipped.</summary>
     public static async Task<int> ExpireHoldsAsync(AppDbContext db, string trigger = "hold_expiry", TimeProvider? clock = null)
     {
-        await using var tx = db.Database.CurrentTransaction is null
-            ? await db.Database.BeginTransactionAsync() : null;
         var now = (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
-        var holds = await db.Appointments
-            .Include(a => a.Patient)
-            .Include(a => a.Payments)
+        if (db.Database.CurrentTransaction is not null)
+        {
+            // Caller owns the transaction: still bound the batch.
+            var ids = await ExpiredHoldIdsAsync(db, now);
+            var done = 0;
+            foreach (var id in ids) if (await ExpireOneAsync(db, id, now, trigger)) done++;
+            return done;
+        }
+        var total = 0;
+        for (var batch = 0; batch < 50; batch++)
+        {
+            var ids = await ExpiredHoldIdsAsync(db, now);
+            if (ids.Count == 0) break;
+            var progressed = false;
+            foreach (var id in ids)
+            {
+                try
+                {
+                    await using var tx = await db.Database.BeginTransactionAsync();
+                    if (await ExpireOneAsync(db, id, now, trigger))
+                    {
+                        await tx.CommitAsync();
+                        total++;
+                        progressed = true;
+                    }
+                    else await tx.RollbackAsync();
+                }
+                catch (Exception)
+                {
+                    // Isolate the poison row; next poll retries it, others proceed.
+                    db.ChangeTracker.Clear();
+                }
+            }
+            if (!progressed) break; // only poison rows remain; do not spin
+        }
+        return total;
+    }
+
+    private static Task<List<int>> ExpiredHoldIdsAsync(AppDbContext db, DateTime now) =>
+        db.Appointments.AsNoTracking()
             .Where(a => a.BookingStatusID == Lookup.Pending
                         && a.HoldExpiresAt != null && a.HoldExpiresAt <= now)
-            .ToListAsync();
-        if (holds.Count == 0) return 0;
+            .OrderBy(a => a.HoldExpiresAt).ThenBy(a => a.AppointmentID)
+            .Select(a => a.AppointmentID).Take(200).ToListAsync();
 
+    private static async Task<bool> ExpireOneAsync(AppDbContext db, int appointmentId, DateTime now, string trigger)
+    {
+        db.ChangeTracker.Clear();
+        var a = await db.Appointments.Include(x => x.Patient).Include(x => x.Payments)
+            .FirstOrDefaultAsync(x => x.AppointmentID == appointmentId &&
+                x.BookingStatusID == Lookup.Pending && x.HoldExpiresAt != null && x.HoldExpiresAt <= now);
+        if (a is null) return false;
         var audit = new AuditService(db, user: null);
-        foreach (var a in holds)
+        a.BookingStatusID = Lookup.Cancelled;
+        a.HoldExpiresAt = null;
+        a.UpdatedAt = now;
+        foreach (var p in a.Payments.Where(p => p.PaymentStatusID == Lookup.PayPending))
         {
-            a.BookingStatusID = Lookup.Cancelled;
-            a.HoldExpiresAt = null;
-            a.UpdatedAt = now;
-            foreach (var p in a.Payments.Where(p => p.PaymentStatusID == Lookup.PayPending))
-            {
-                p.PaymentStatusID = Lookup.PayCancelled;
-                p.UpdatedAt = now;
-            }
-            Mapping.History(db, a.AppointmentID, Lookup.Cancelled, null, "Hold expired");
-            await FollowUpReconciler.ReconcileAppointmentAsync(db, a.AppointmentID,
-                FollowUpReconciler.CancelledKind, now, audit);
-            Mapping.Notify(db, a.Patient.OwnerUserID, "انتهت مهلة الدفع",
-                $"انتهت مهلة دفع الحجز رقم {a.AppointmentID} وتم تحرير الموعد.", a.AppointmentID);
-            // System-actor audit entry shares the same SaveChanges/transaction as the expiry.
-            audit.RecordSystem(AuditActions.AppointmentHoldExpired, "Appointment", a.AppointmentID.ToString(),
-                AuditOutcomes.Success,
-                new Dictionary<string, object?>
-                {
-                    ["appointmentId"] = a.AppointmentID,
-                    ["previousStatus"] = "Pending",
-                    ["newStatus"] = "Cancelled",
-                    ["trigger"] = trigger,
-                });
+            p.PaymentStatusID = Lookup.PayCancelled;
+            p.UpdatedAt = now;
         }
+        Mapping.History(db, a.AppointmentID, Lookup.Cancelled, null, "Hold expired");
+        await FollowUpReconciler.ReconcileAppointmentAsync(db, a.AppointmentID,
+            FollowUpReconciler.CancelledKind, now, audit);
+        Mapping.Notify(db, a.Patient.OwnerUserID, "انتهت مهلة الدفع",
+            $"انتهت مهلة دفع الحجز رقم {a.AppointmentID} وتم تحرير الموعد.", a.AppointmentID);
+        audit.RecordSystem(AuditActions.AppointmentHoldExpired, "Appointment", a.AppointmentID.ToString(),
+            AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["appointmentId"] = a.AppointmentID,
+                ["previousStatus"] = "Pending",
+                ["newStatus"] = "Cancelled",
+                ["trigger"] = trigger,
+            });
         await db.SaveChangesAsync();
-        if (tx is not null) await tx.CommitAsync();
-        return holds.Count;
+        return true;
     }
 
     private sealed record DesiredSession(

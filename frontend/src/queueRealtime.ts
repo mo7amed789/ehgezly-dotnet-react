@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import * as signalR from '@microsoft/signalr';
-import { decideQueueVersion } from './queueVersion';
+import type * as signalR from '@microsoft/signalr';
+import { VersionTracker } from './queueVersion';
 
-export { decideQueueVersion } from './queueVersion';
+export { decideQueueVersion, VersionTracker } from './queueVersion';
 export type { VersionDecision } from './queueVersion';
 
 export type QueueConnectionStatus = 'Connected' | 'Reconnecting' | 'Disconnected';
@@ -45,49 +45,45 @@ interface ListenerCallbacks {
   onReconnected: () => void;
 }
 
-interface ListenerEntry {
-  token: string;
-  callbacks: ListenerCallbacks;
-}
-
 const STAFF_EVENT = 'staffQueueUpdated';
 const PATIENT_EVENT = 'patientQueueUpdated';
+const RETRY_AFTER_CLOSE_MS = 15000;
 
 /**
  * Single shared SignalR connection for every mounted queue view. Views acquire a
  * listener and reference-counted group subscriptions; the connection stops when the
- * last view unmounts. Tokens stay in memory (never logged) and errors are sanitized.
+ * last view unmounts. Authentication is the same-origin HttpOnly cookie (H1/M3):
+ * no access token is read, stored, or logged by JS.
  */
 class QueueRealtimeManager {
   private connection: signalR.HubConnection | null = null;
-  private connectionToken: string | null = null;
   private generation = 0;
   private starting = false;
-  private startingToken: string | null = null;
   private nextListenerId = 1;
-  private listeners = new Map<number, ListenerEntry>();
+  private listeners = new Map<number, ListenerCallbacks>();
   private staffCounts = new Map<number, number>();
   private patientCounts = new Map<number, number>();
   private subscribedStaff = new Set<number>();
   private subscribedPatient = new Set<number>();
   private status: QueueConnectionStatus = 'Disconnected';
+  private syncChain: Promise<void> = Promise.resolve();
+  private retryTimer: number | undefined;
 
-  addListener(token: string, callbacks: ListenerCallbacks): () => void {
+  addListener(callbacks: ListenerCallbacks): () => void {
     const id = this.nextListenerId++;
-    this.listeners.set(id, { token, callbacks });
+    this.listeners.set(id, callbacks);
     callbacks.onStatus(this.status);
     this.ensureConnection();
     return () => {
       if (!this.listeners.delete(id)) return;
       if (this.listeners.size === 0) void this.shutdown();
-      else this.ensureConnection();
     };
   }
 
   addStaffGroup(sessionId: number): void {
     if (!Number.isFinite(sessionId)) return;
     this.staffCounts.set(sessionId, (this.staffCounts.get(sessionId) ?? 0) + 1);
-    if (this.connection?.state === signalR.HubConnectionState.Connected) {
+    if (this.connection?.state === 'Connected') {
       void this.syncSubscriptions(this.generation);
     }
   }
@@ -101,7 +97,7 @@ class QueueRealtimeManager {
     this.staffCounts.delete(sessionId);
     if (this.subscribedStaff.delete(sessionId)) {
       const connection = this.connection;
-      if (connection?.state === signalR.HubConnectionState.Connected) {
+      if (connection?.state === 'Connected') {
         void connection.invoke('UnsubscribeSession', sessionId).catch(() => {});
       }
     }
@@ -110,7 +106,7 @@ class QueueRealtimeManager {
   addPatientGroup(appointmentId: number): void {
     if (!Number.isFinite(appointmentId)) return;
     this.patientCounts.set(appointmentId, (this.patientCounts.get(appointmentId) ?? 0) + 1);
-    if (this.connection?.state === signalR.HubConnectionState.Connected) {
+    if (this.connection?.state === 'Connected') {
       void this.syncSubscriptions(this.generation);
     }
   }
@@ -124,7 +120,7 @@ class QueueRealtimeManager {
     this.patientCounts.delete(appointmentId);
     if (this.subscribedPatient.delete(appointmentId)) {
       const connection = this.connection;
-      if (connection?.state === signalR.HubConnectionState.Connected) {
+      if (connection?.state === 'Connected') {
         void connection.invoke('UnsubscribeAppointment', appointmentId).catch(() => {});
       }
     }
@@ -132,59 +128,78 @@ class QueueRealtimeManager {
 
   retry(): void {
     if (this.listeners.size === 0 || this.starting) return;
-    if (this.connection?.state === signalR.HubConnectionState.Connected) return;
-    const token = this.listeners.values().next().value?.token ?? null;
-    if (token) void this.restart(token);
+    if (this.connection?.state === 'Connected') return;
+    void this.restart();
   }
 
   private ensureConnection(): void {
-    const token = this.listeners.values().next().value?.token ?? null;
-    if (!token) {
+    if (this.listeners.size === 0) {
       this.setStatus('Disconnected');
       return;
     }
-    if (this.connectionToken === token && this.connection &&
-        this.connection.state !== signalR.HubConnectionState.Disconnected) return;
-    if (this.starting && this.startingToken === token) return;
-    void this.restart(token);
+    if (this.connection &&
+        this.connection.state !== 'Disconnected') return;
+    if (this.starting) return;
+    void this.restart();
   }
 
-  private async restart(token: string): Promise<void> {
+  private scheduleRetry(): void {
+    if (this.retryTimer !== undefined || this.listeners.size === 0) return;
+    // Automatic reconnect gives up eventually; keep retrying periodically while
+    // any view is mounted so a long outage recovers without a page reload (M3).
+    this.retryTimer = window.setTimeout(() => {
+      this.retryTimer = undefined;
+      this.ensureConnection();
+    }, RETRY_AFTER_CLOSE_MS);
+  }
+
+  private async restart(): Promise<void> {
     const gen = ++this.generation;
     this.starting = true;
-    this.startingToken = token;
+    if (this.retryTimer !== undefined) {
+      window.clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
     const old = this.connection;
     this.connection = null;
-    this.connectionToken = token;
     this.subscribedStaff.clear();
     this.subscribedPatient.clear();
     if (old) {
       try { await old.stop(); } catch { /* already stopped */ }
     }
     if (gen !== this.generation) return;
-    await this.startConnection(token, gen);
+    await this.startConnection(gen);
   }
 
-  private async startConnection(token: string, gen: number): Promise<void> {
+  private async startConnection(gen: number): Promise<void> {
+    // SignalR is code-split: portal visitors who never open a queue view
+    // do not download the transport bundle (M6).
+    const signalR = await import('@microsoft/signalr');
+    if (gen !== this.generation) { this.starting = false; return; }
     const connection = new signalR.HubConnectionBuilder()
-      .withUrl('/hubs/queue', { accessTokenFactory: () => token })
+      // Cookie auth only: no accessTokenFactory, no token in the query string.
+      .withUrl('/hubs/queue', { withCredentials: true })
       .withAutomaticReconnect({
         nextRetryDelayInMilliseconds: (ctx) => {
-          if (ctx.previousRetryCount >= 5) return null;
+          if (ctx.previousRetryCount >= 10) return null;
           return Math.min(30000, 1000 * Math.pow(2, ctx.previousRetryCount));
         },
       })
-      // Never log tokens or payloads from the transport.
+      // Never log payloads from the transport.
       .configureLogging(signalR.LogLevel.None)
       .build();
 
     connection.on(STAFF_EVENT, (payload: StaffQueueUpdated) => {
       if (gen !== this.generation) return;
-      this.listeners.forEach((listener) => listener.callbacks.onStaff(payload));
+      if (!payload || typeof payload.sessionId !== 'number'
+        || typeof payload.queueVersion !== 'number') return;
+      this.listeners.forEach((listener) => listener.onStaff(payload));
     });
     connection.on(PATIENT_EVENT, (payload: PatientQueueUpdated) => {
       if (gen !== this.generation) return;
-      this.listeners.forEach((listener) => listener.callbacks.onPatient(payload));
+      if (!payload || typeof payload.appointmentId !== 'number'
+        || typeof payload.queueVersion !== 'number') return;
+      this.listeners.forEach((listener) => listener.onPatient(payload));
     });
     connection.onreconnecting(() => {
       if (gen !== this.generation) return;
@@ -196,11 +211,15 @@ class QueueRealtimeManager {
       if (gen !== this.generation) return;
       this.setStatus('Connected');
       void this.syncSubscriptions(gen);
-      this.listeners.forEach((listener) => listener.callbacks.onReconnected());
+      this.listeners.forEach((listener) => listener.onReconnected());
     });
     connection.onclose(() => {
       if (gen !== this.generation) return;
+      this.connection = null;
+      this.subscribedStaff.clear();
+      this.subscribedPatient.clear();
       this.setStatus('Disconnected');
+      this.scheduleRetry();
     });
 
     try {
@@ -208,10 +227,9 @@ class QueueRealtimeManager {
     } catch {
       if (gen === this.generation) {
         this.starting = false;
-        this.startingToken = null;
         this.connection = null;
-        this.connectionToken = null;
         this.setStatus('Disconnected');
+        this.scheduleRetry();
       }
       return;
     }
@@ -220,48 +238,71 @@ class QueueRealtimeManager {
       return;
     }
     this.starting = false;
-    this.startingToken = null;
     this.connection = connection;
-    this.connectionToken = token;
     this.setStatus('Connected');
     await this.syncSubscriptions(gen);
   }
 
-  private async syncSubscriptions(gen: number): Promise<void> {
-    const connection = this.connection;
-    if (!connection || gen !== this.generation ||
-        connection.state !== signalR.HubConnectionState.Connected) return;
-    for (const [sessionId, count] of [...this.staffCounts]) {
-      if (count <= 0 || this.subscribedStaff.has(sessionId)) continue;
-      try {
-        const snapshot = await connection.invoke<StaffQueueUpdated>('SubscribeSession', sessionId);
-        if (gen !== this.generation) return;
-        this.subscribedStaff.add(sessionId);
-        this.listeners.forEach((listener) => listener.callbacks.onStaff(snapshot));
-      } catch {
-        // Forbidden or transient: the view keeps working through REST snapshots.
+  /**
+   * Serialized subscription sync (M4): concurrent calls queue on one chain, so a
+   * group is never subscribed twice; membership is re-checked after every await
+   * and a group removed mid-invoke is unsubscribed immediately.
+   */
+  private syncSubscriptions(gen: number): Promise<void> {
+    const run = async () => {
+      const connection = this.connection;
+      if (!connection || gen !== this.generation ||
+          connection.state !== 'Connected') return;
+      for (const sessionId of [...this.staffCounts.keys()]) {
+        if ((this.staffCounts.get(sessionId) ?? 0) <= 0
+          || this.subscribedStaff.has(sessionId)) continue;
+        try {
+          const snapshot = await connection.invoke<StaffQueueUpdated>('SubscribeSession', sessionId);
+          if (gen !== this.generation) return;
+          if ((this.staffCounts.get(sessionId) ?? 0) <= 0) {
+            await connection.invoke('UnsubscribeSession', sessionId).catch(() => {});
+            continue;
+          }
+          this.subscribedStaff.add(sessionId);
+          if (snapshot && typeof snapshot.queueVersion === 'number') {
+            this.listeners.forEach((listener) => listener.onStaff(snapshot));
+          }
+        } catch {
+          // Forbidden or transient: the view keeps working through REST snapshots.
+        }
       }
-    }
-    for (const [appointmentId, count] of [...this.patientCounts]) {
-      if (count <= 0 || this.subscribedPatient.has(appointmentId)) continue;
-      try {
-        const snapshot = await connection.invoke<PatientQueueUpdated>('SubscribeAppointment', appointmentId);
-        if (gen !== this.generation) return;
-        this.subscribedPatient.add(appointmentId);
-        this.listeners.forEach((listener) => listener.callbacks.onPatient(snapshot));
-      } catch {
-        // Forbidden or transient: the view keeps working through REST snapshots.
+      for (const appointmentId of [...this.patientCounts.keys()]) {
+        if ((this.patientCounts.get(appointmentId) ?? 0) <= 0
+          || this.subscribedPatient.has(appointmentId)) continue;
+        try {
+          const snapshot = await connection.invoke<PatientQueueUpdated>('SubscribeAppointment', appointmentId);
+          if (gen !== this.generation) return;
+          if ((this.patientCounts.get(appointmentId) ?? 0) <= 0) {
+            await connection.invoke('UnsubscribeAppointment', appointmentId).catch(() => {});
+            continue;
+          }
+          this.subscribedPatient.add(appointmentId);
+          if (snapshot && typeof snapshot.queueVersion === 'number') {
+            this.listeners.forEach((listener) => listener.onPatient(snapshot));
+          }
+        } catch {
+          // Forbidden or transient: the view keeps working through REST snapshots.
+        }
       }
-    }
+    };
+    this.syncChain = this.syncChain.then(run, run);
+    return this.syncChain;
   }
 
   private async shutdown(): Promise<void> {
     this.generation++;
     this.starting = false;
-    this.startingToken = null;
+    if (this.retryTimer !== undefined) {
+      window.clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
     const old = this.connection;
     this.connection = null;
-    this.connectionToken = null;
     this.subscribedStaff.clear();
     this.subscribedPatient.clear();
     this.setStatus('Disconnected');
@@ -273,14 +314,15 @@ class QueueRealtimeManager {
   private setStatus(status: QueueConnectionStatus): void {
     if (this.status === status) return;
     this.status = status;
-    this.listeners.forEach((listener) => listener.callbacks.onStatus(status));
+    this.listeners.forEach((listener) => listener.onStatus(status));
   }
 }
 
 const manager = new QueueRealtimeManager();
 
 export interface UseQueueRealtimeOptions {
-  token: string | null;
+  /** Connect only while a user is signed in (cookie session exists). */
+  enabled: boolean;
   /** Staff session group (doctor/receptionist/admin dashboards). */
   sessionId?: number | null;
   /** Multiple staff session groups for pages that aggregate several sessions. */
@@ -301,47 +343,50 @@ export interface QueueRealtimeState {
 
 /**
  * Shared queue realtime hook. Multiple mounted views share one connection; group
- * subscriptions are reference-counted and cleaned up on unmount.
+ * subscriptions are reference-counted and cleaned up on unmount. Versions are
+ * tracked per session/appointment (H4) and resyncs are deduped (M4).
  */
 export function useQueueRealtime(options: UseQueueRealtimeOptions): QueueRealtimeState {
-  const { token, sessionId = null, sessionIds, appointmentId = null } = options;
+  const { enabled, sessionId = null, sessionIds, appointmentId = null } = options;
   const [status, setStatus] = useState<QueueConnectionStatus>('Disconnected');
   const handlersRef = useRef(options);
-  handlersRef.current = options;
+  useEffect(() => { handlersRef.current = options; });
   const activeRef = useRef(true);
-  const staffVersionRef = useRef<number | null>(null);
-  const patientVersionRef = useRef<number | null>(null);
+  const staffVersionsRef = useRef(new VersionTracker());
+  const patientVersionsRef = useRef(new VersionTracker());
+  const resyncInFlightRef = useRef<Promise<void> | null>(null);
   const sessionKey = (sessionIds ?? (sessionId == null ? [] : [sessionId]))
     .filter((id) => Number.isFinite(id))
     .join(',');
 
   useEffect(() => {
-    staffVersionRef.current = null;
-  }, [sessionKey]);
-  useEffect(() => {
-    patientVersionRef.current = null;
-  }, [appointmentId]);
-
-  useEffect(() => {
-    if (!token) {
+    if (!enabled) {
       setStatus('Disconnected');
       return;
     }
     activeRef.current = true;
-    const resync = async (setVersion: (v: number) => void) => {
-      const current = handlersRef.current;
-      if (!current.onResync) return;
-      try {
-        const version = await current.onResync();
-        if (activeRef.current && typeof version === 'number' && Number.isFinite(version)) {
-          setVersion(version);
+    const resync = (adopt: (v: number) => void): Promise<void> => {
+      // Dedupe: one in-flight resync at a time; later gaps reuse it (M4).
+      if (resyncInFlightRef.current) return resyncInFlightRef.current;
+      const run = (async () => {
+        const current = handlersRef.current;
+        if (!current.onResync) return;
+        try {
+          const version = await current.onResync();
+          if (activeRef.current && typeof version === 'number' && Number.isFinite(version)) {
+            adopt(version);
+          }
+        } catch {
+          // REST reconciliation failure keeps the last applied version; the polling
+          // fallback and the next event/reconnect will try again.
+        } finally {
+          resyncInFlightRef.current = null;
         }
-      } catch {
-        // REST reconciliation failure keeps the last applied version; the polling
-        // fallback and the next event/reconnect will try again.
-      }
+      })();
+      resyncInFlightRef.current = run;
+      return run;
     };
-    const release = manager.addListener(token, {
+    const release = manager.addListener({
       onStatus: (next) => {
         if (activeRef.current) setStatus(next);
       },
@@ -349,14 +394,12 @@ export function useQueueRealtime(options: UseQueueRealtimeOptions): QueueRealtim
         const current = handlersRef.current;
         const wanted = current.sessionIds ?? (current.sessionId == null ? [] : [current.sessionId]);
         if (!wanted.includes(payload.sessionId)) return;
-        const decision = decideQueueVersion(staffVersionRef.current, payload.queueVersion);
+        const decision = staffVersionsRef.current.decide(payload.sessionId, payload.queueVersion);
         if (decision === 'ignore') return;
-        // Both hub payloads and REST snapshots are full state, not deltas. On a gap we
-        // adopt the newest seen version, skip the out-of-order payload and ask the view
-        // to reconcile through REST; this prevents a repeated resync loop.
-        staffVersionRef.current = payload.queueVersion;
         if (decision === 'resync') {
-          void resync((v) => { staffVersionRef.current = v; });
+          // Adopt the newest seen version for THIS session, skip the out-of-order
+          // payload, and reconcile through REST.
+          void resync((v) => { staffVersionsRef.current.adopt(payload.sessionId, v); });
           return;
         }
         current.onStaffUpdate?.(payload);
@@ -364,11 +407,10 @@ export function useQueueRealtime(options: UseQueueRealtimeOptions): QueueRealtim
       onPatient: (payload) => {
         const current = handlersRef.current;
         if (current.appointmentId == null || payload.appointmentId !== current.appointmentId) return;
-        const decision = decideQueueVersion(patientVersionRef.current, payload.queueVersion);
+        const decision = patientVersionsRef.current.decide(payload.appointmentId, payload.queueVersion);
         if (decision === 'ignore') return;
-        patientVersionRef.current = payload.queueVersion;
         if (decision === 'resync') {
-          void resync((v) => { patientVersionRef.current = v; });
+          void resync((v) => { patientVersionsRef.current.adopt(payload.appointmentId, v); });
           return;
         }
         current.onPatientUpdate?.(payload);
@@ -377,35 +419,35 @@ export function useQueueRealtime(options: UseQueueRealtimeOptions): QueueRealtim
         if (!activeRef.current) return;
         // The resubscribe acknowledgement carries the authoritative snapshot; reset the
         // trackers so it is always applied, then reconcile through REST as well.
-        staffVersionRef.current = null;
-        patientVersionRef.current = null;
-        void resync((v) => { staffVersionRef.current = v; });
+        staffVersionsRef.current.reset();
+        patientVersionsRef.current.reset();
+        void resync(() => {});
       },
     });
     return () => {
       activeRef.current = false;
       release();
     };
-  }, [token]);
+  }, [enabled]);
 
   useEffect(() => {
-    if (!token || sessionKey === '') return;
+    if (!enabled || sessionKey === '') return;
     const ids = sessionKey.split(',').map(Number);
     for (const id of ids) manager.addStaffGroup(id);
     return () => {
       for (const id of ids) manager.removeStaffGroup(id);
     };
-  }, [token, sessionKey]);
+  }, [enabled, sessionKey]);
 
   useEffect(() => {
-    if (!token || appointmentId == null) return;
+    if (!enabled || appointmentId == null) return;
     manager.addPatientGroup(appointmentId);
     return () => manager.removePatientGroup(appointmentId);
-  }, [token, appointmentId]);
+  }, [enabled, appointmentId]);
 
   const refresh = useCallback(() => {
     manager.retry();
-    handlersRef.current.onResync?.();
+    void handlersRef.current.onResync?.();
   }, []);
 
   return { status, refresh };

@@ -1,0 +1,63 @@
+# EhGezly Docker build context exclusions.
+# SECURITY: the live SQLite DB, WAL/SHM, and Data Protection keys must NEVER enter
+# the build context, layer cache, or any registry. Keep this file in sync with
+# .gitignore and run scripts/check-package-clean.ps1 before packaging a release.
+
+# VCS / IDE / OS
+.git
+.git/**
+.vs
+.vscode
+.idea
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+
+# Dependencies and build output (rebuilt inside the image)
+**/node_modules
+**/bin
+**/obj
+frontend/dist
+backend/EhGezly.Api/wwwroot
+TestResults
+**/TestResults
+release
+artifacts
+
+# Databases and SQLite sidecars — anywhere in the tree
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+work
+backups
+**/backups
+
+# Data Protection keys and other key material
+data-protection-keys
+**/data-protection-keys
+**/*.pfx
+**/*.p12
+**/*.pem
+**/*.key
+
+# Secrets / filled environment files (templates stay)
+.env
+.env.*
+!deploy/.env.production.example
+deploy/ehgezly.env
+deploy/backup.env
+**/appsettings.Production.json
+**/appsettings.Development.json
+
+# Design preview — NOT the app, never shipped in the image
+preview-ehgezly.html
+
+# Logs / temp
+**/*.log
+tmp

@@ -23,10 +23,14 @@ public static class QueueDisplayAuthentication
     public const string TokenPrefix = "egdisp_";
     public const string CookieName = "ehgezly-display";
     private const string PairingAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    private const int PairingCodeLength = 8;
+    public const int PairingCodeLength = 10; // ~50 bits (B-37)
 
     public static string Hash(string value) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+
+    /// <summary>Pairing codes are short-lived; domain-separated hash so a leaked
+    /// hash cannot be replayed against other EhGezly hash uses.</summary>
+    public static string PairingHash(string code) => Hash("ehgezly-pairing-v1:" + code);
 
     public static string NewToken()
     {
@@ -92,7 +96,7 @@ public static class QueueDisplayAuthentication
 
 /// <summary>
 /// Authenticates opaque display tokens from Authorization (native clients), a same-origin TV
-/// HttpOnly cookie, or SignalR access_token fallback. Non-display tokens return NoResult so the
+/// HttpOnly cookie only (no query-token fallback). Non-display tokens return NoResult so the
 /// normal JWT bearer scheme remains authoritative for staff/patients.
 /// </summary>
 public sealed class QueueDisplayAuthenticationHandler(
@@ -147,11 +151,7 @@ public sealed class QueueDisplayAuthenticationHandler(
         string? token = null;
         if (!string.IsNullOrWhiteSpace(header) && header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
             token = header[7..].Trim();
-        if (string.IsNullOrEmpty(token) && Request.Path.StartsWithSegments("/hubs/queue"))
-        {
-            var query = Request.Query["access_token"].ToString();
-            if (!string.IsNullOrEmpty(query)) token = query;
-        }
+        // B-37: no access_token query acceptance (logs/history leak).
         // Same-origin TV sessions use an HttpOnly cookie. Never let it authenticate staff,
         // patient, or financial routes, and never override an explicitly supplied credential.
         if (string.IsNullOrWhiteSpace(header) && string.IsNullOrEmpty(token) &&

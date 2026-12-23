@@ -1,16 +1,60 @@
+# EhGezly git exclusions — mirrors .dockerignore.
+# SECURITY: never commit the live SQLite DB, WAL/SHM, Data Protection keys,
+# filled env files, or key material. If any of these were ever committed,
+# treat them as exposed: rotate keys/passwords and rewrite history.
+# Run scripts/check-package-clean.ps1 before zipping/sharing the tree.
+
+# VCS / IDE / OS
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+
+# Dependencies and build output
+**/node_modules/
 **/bin/
 **/obj/
-**/node_modules/
-*.db
-*.db-shm
-*.db-wal
-backups/
-tmp/
-**/data-protection-keys/
-**/appsettings.*.local.json
-**/.env.local
-
-# build output / generated release artifacts
+frontend/dist/
+backend/EhGezly.Api/wwwroot/
+TestResults/
+**/TestResults/
 release/
-# local preview screenshots
-preview/
+artifacts/
+
+# Databases and SQLite sidecars — anywhere in the tree
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
+work/
+backups/
+**/backups/
+
+# Data Protection keys and other key material
+data-protection-keys/
+**/data-protection-keys/
+**/*.pfx
+**/*.p12
+**/*.pem
+**/*.key
+
+# Secrets / filled environment files (templates stay tracked)
+.env
+.env.*
+!deploy/.env.production.example
+deploy/ehgezly.env
+deploy/backup.env
+**/appsettings.Production.json
+# appsettings.Development.json may be tracked ONLY with non-secret dev flags (e.g. DemoMode);
+# never put Jwt:Key, Demo:Password, or SMTP credentials in it.
+
+# Design preview — NOT the app (already-tracked copies are unaffected by this
+# rule; do not add new copies or ship it as the product)
+preview-ehgezly.html
+
+# Logs / temp
+**/*.log
+tmp/

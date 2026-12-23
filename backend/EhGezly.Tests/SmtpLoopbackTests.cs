@@ -152,14 +152,14 @@ public sealed class SmtpLoopbackTests
 
         var arReset = decoded.Single(b => b.Contains("إعادة تعيين كلمة المرور", StringComparison.Ordinal) && b.Contains("dir=\"rtl\"", StringComparison.Ordinal));
         Assert.Contains("lang=\"ar\"", arReset, StringComparison.Ordinal);
-        Assert.Contains("https://app.example.test/reset-password?token=", arReset, StringComparison.Ordinal);
+        Assert.Contains("https://app.example.test/reset-password#token=", arReset, StringComparison.Ordinal);
         Assert.Contains("تنتهي صلاحيته خلال 30 دقيقة", arReset, StringComparison.Ordinal);
         Assert.Contains("مرحباً", arReset, StringComparison.Ordinal);
 
         var enReset = decoded.Single(b => b.Contains("Use this link to reset your password", StringComparison.Ordinal));
         Assert.Contains("dir=\"ltr\"", enReset, StringComparison.Ordinal);
         Assert.Contains("lang=\"en\"", enReset, StringComparison.Ordinal);
-        Assert.Contains("https://app.example.test/reset-password?token=", enReset, StringComparison.Ordinal);
+        Assert.Contains("https://app.example.test/reset-password#token=", enReset, StringComparison.Ordinal);
 
         Assert.Contains(decoded, b => b.Contains("Appointment confirmed", StringComparison.Ordinal) && b.Contains("Your cash appointment is confirmed.", StringComparison.Ordinal));
         Assert.Contains(decoded, b => b.Contains("تم تأكيد الموعد", StringComparison.Ordinal) && b.Contains("dir=\"rtl\"", StringComparison.Ordinal));

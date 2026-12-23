@@ -34,27 +34,30 @@ public static class FollowUpBooking
 
         var sessions = await db.DoctorSessions
             .Include(s => s.DoctorClinic)
-            .Where(s => s.IsActive && s.DoctorID == followUp.DoctorId && s.ClinicID == followUp.ClinicId &&
+            .Where(s => s.IsActive && s.IsBookable && s.DoctorID == followUp.DoctorId && s.ClinicID == followUp.ClinicId &&
                 s.SessionDate >= fromDate && s.SessionDate <= toDate &&
                 s.DoctorClinic.IsActive && s.DoctorClinic.Clinic.IsActive && s.DoctorClinic.Doctor.IsActive)
             .OrderBy(s => s.SessionDate).ThenBy(s => s.StartTime).ToListAsync();
         if (sessions.Count == 0) return new();
         var sessionIds = sessions.Select(s => s.SessionID).ToList();
         var occupying = Lookup.Occupying;
+        // B-31: mirror BookingEngine exactly — doctor overlap across every clinic,
+        // patient overlap, session capacity, and doctor+clinic daily cap.
         var appointments = await db.Appointments
             .Where(a => occupying.Contains(a.BookingStatusID) &&
-                (sessionIds.Contains(a.SessionID) ||
-                 (a.PatientID == followUp.PatientId && a.AppointmentDate >= fromDate && a.AppointmentDate <= toDate)))
-            .Select(a => new { a.SessionID, a.DoctorID, a.PatientID, a.AppointmentDate, a.AppointmentTime, a.DurationMinutes })
+                a.AppointmentDate >= fromDate && a.AppointmentDate <= toDate &&
+                (a.DoctorID == followUp.DoctorId || a.PatientID == followUp.PatientId))
+            .Select(a => new { a.SessionID, a.DoctorID, a.ClinicID, a.PatientID, a.AppointmentDate, a.AppointmentTime, a.DurationMinutes })
             .ToListAsync();
-        var dayCounts = appointments.Where(a => a.DoctorID == followUp.DoctorId)
+        var dayCounts = appointments
+            .Where(a => a.DoctorID == followUp.DoctorId && a.ClinicID == followUp.ClinicId)
             .GroupBy(a => a.AppointmentDate).ToDictionary(g => g.Key, g => g.Count());
 
         var slots = new List<FollowUpSlot>();
         foreach (var session in sessions)
         {
             var duration = session.DoctorClinic.ConsultationDurationMinutes;
-            if (duration <= 0) continue;
+            if (duration is < 5 or > 240) continue;
             var sessionAppointments = appointments.Where(a => a.SessionID == session.SessionID).ToList();
             if (session.MaxPatients.HasValue && sessionAppointments.Count >= session.MaxPatients.Value) continue;
             if (session.DoctorClinic.MaxPatientsPerDay.HasValue &&
@@ -65,7 +68,9 @@ public static class FollowUpBooking
             {
                 if (session.SessionDate == today && m <= nowMinutes) continue;
                 if (session.SessionDate == dueDate && m < dueMinutes) continue;
-                if (sessionAppointments.Any(a => Overlaps(a.AppointmentTime, a.DurationMinutes, m, duration))) continue;
+                if (appointments.Any(a => a.DoctorID == followUp.DoctorId &&
+                        a.AppointmentDate == session.SessionDate &&
+                        Overlaps(a.AppointmentTime, a.DurationMinutes, m, duration))) continue;
                 if (appointments.Any(a => a.PatientID == followUp.PatientId && a.AppointmentDate == session.SessionDate &&
                         Overlaps(a.AppointmentTime, a.DurationMinutes, m, duration))) continue;
                 slots.Add(new FollowUpSlot(session.SessionID, session.SessionDate, m, duration));
@@ -88,6 +93,9 @@ public static class FollowUpBooking
         var appointment = await BookingEngine.BookCoreAsync(db, clock, sessionId, startMinutes,
             followUp.PatientId, actorUserId);
         var previous = followUp.Status;
+        // B-35: the clinician's recommended due instant is immutable; DueAtUtc tracks
+        // the booked instant. Backfill RecommendedDueAtUtc once from the original due.
+        var recommended = followUp.RecommendedDueAtUtc ?? followUp.DueAtUtc;
         var newDue = CairoTime.ToUtc(session.SessionDate, new TimeOnly(startMinutes / 60, startMinutes % 60));
         var updated = await db.CareFollowUps
             .Where(f => f.Id == followUp.Id && f.BookedAppointmentId == null &&
@@ -96,6 +104,7 @@ public static class FollowUpBooking
             .ExecuteUpdateAsync(s => s
                 .SetProperty(f => f.BookedAppointmentId, appointment.AppointmentID)
                 .SetProperty(f => f.DueAtUtc, newDue)
+                .SetProperty(f => f.RecommendedDueAtUtc, recommended)
                 .SetProperty(f => f.Status, FollowUpStates.Scheduled)
                 .SetProperty(f => f.UpdatedAtUtc, now));
         if (updated != 1) throw new ApiException(409, "follow_up_not_schedulable");
@@ -104,6 +113,7 @@ public static class FollowUpBooking
         db.Entry(followUp).State = EntityState.Unchanged;
         followUp.BookedAppointmentId = appointment.AppointmentID;
         followUp.DueAtUtc = newDue;
+        followUp.RecommendedDueAtUtc = recommended;
         followUp.Status = FollowUpStates.Scheduled;
         followUp.UpdatedAtUtc = now;
         db.CareFollowUpEvents.Add(new CareFollowUpEvent
@@ -112,6 +122,12 @@ public static class FollowUpBooking
             ToStatus = FollowUpStates.Scheduled, AppointmentId = appointment.AppointmentID,
             ActorUserId = actorUserId, CreatedAtUtc = now
         });
+        // B-35: patient is notified whoever booked (doctor/receptionist/patient).
+        var ownerId = await db.Patients.Where(p => p.PatientID == followUp.PatientId)
+            .Select(p => p.OwnerUserID).FirstOrDefaultAsync();
+        Mapping.Notify(db, ownerId, "تم حجز موعد المتابعة",
+            $"تم حجز موعد المتابعة رقم {appointment.AppointmentID}، ورقمك في الدور {appointment.QueueNumber}.",
+            appointment.AppointmentID);
         audit.Record(AuditActions.FollowUpBooked, "CareFollowUp", followUp.Id.ToString(), AuditOutcomes.Success,
             new Dictionary<string, object?>
             {

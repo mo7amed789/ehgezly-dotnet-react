@@ -35,7 +35,7 @@ internal sealed class NotificationTestHost : IAsyncDisposable
         {
             ["ConnectionStrings:Default"] = $"Data Source={file.Path}",
             ["Database:MigrateOnStartup"] = "true", ["Database:Provider"] = "Sqlite",
-            ["DemoMode"] = "false", ["BackgroundJobs"] = jobs.ToString(),
+            ["DemoMode"] = "false", ["Demo:Password"] = TestKit.DemoPassword, ["BackgroundJobs"] = jobs.ToString(),
             ["Email:Enabled"] = enabled.ToString(), ["Email:Provider"] = enabled ? "Capture" : "Disabled",
             ["Email:PublicBaseUrl"] = "https://app.example.test", ["Email:PollIntervalSeconds"] = "1",
             ["Email:TimeoutSeconds"] = "30", ["Email:LeaseSeconds"] = "10",
@@ -64,10 +64,14 @@ internal sealed class NotificationTestHost : IAsyncDisposable
         await application.StartAsync();
         var address = application.Services.GetRequiredService<IServer>().Features
             .Get<IServerAddressesFeature>()!.Addresses.Single();
-        return new NotificationTestHost(application, new HttpClient(new HttpClientHandler { UseProxy = false })
+        var client = new HttpClient(new HttpClientHandler { UseProxy = false })
         {
             BaseAddress = new Uri(address)
-        });
+        };
+        // Bearer mode for token extraction in tests + CSRF header for cookie-auth mutations.
+        client.DefaultRequestHeaders.Add("X-Auth-Mode", "bearer");
+        client.DefaultRequestHeaders.Add("X-EhGezly-Client", "web");
+        return new NotificationTestHost(application, client);
     }
 
     public async Task DbAsync(Func<AppDbContext, Task> action)
@@ -76,7 +80,7 @@ internal sealed class NotificationTestHost : IAsyncDisposable
         await action(scope.ServiceProvider.GetRequiredService<AppDbContext>());
     }
 
-    public async Task<string> LoginAsync(string email, string password = Seed.DemoPassword)
+    public async Task<string> LoginAsync(string email, string password = TestKit.DemoPassword)
     {
         using var response = await Client.PostAsJsonAsync("/api/auth/login", new { email, password });
         if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"Synthetic login failed: {(int)response.StatusCode}");

@@ -19,6 +19,6 @@ if ($result.migrations -contains $round7bMigration) {
         -not $c.historyInserted -or -not $c.milestoneInserted -or -not $c.milestonePending) {
         throw 'Restore drill failed: Round 7B case/milestone probe did not pass on the restored copy.'
     }
-    if ($result.migrations.Count -lt 8) { throw 'Restore drill failed: Round 7B backup must report all 8 migrations.' }
+    if ($result.migrations.Count -lt 8) { throw 'Restore drill failed: Round 7B backup must report at least the 8 migrations through Round 7B.' }
 }
 $result | ConvertTo-Json -Depth 8

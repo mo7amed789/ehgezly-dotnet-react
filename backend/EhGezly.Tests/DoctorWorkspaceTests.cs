@@ -48,7 +48,14 @@ public sealed class DoctorWorkspaceTests
         var (status, json) = await Result(await Appointments(db, patientUserId, "Patient").Book(
             new BookDto { SessionID = sessionId, StartMinutes = startMinutes, PatientID = patientId }));
         Assert.Equal(200, status);
-        return json!.Value.GetProperty("id").GetInt32();
+        var id = json!.Value.GetProperty("id").GetInt32();
+        // Clinical file/writes require a met encounter since Round 8 (B-11/B-40):
+        // simulate check-in so workspace flows operate on a real encounter.
+        var appt = await db.Appointments.FirstAsync(a => a.AppointmentID == id);
+        appt.BookingStatusID = Lookup.CheckedIn;
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        return id;
     }
 
     private static DateTimeOffset CairoDue(DateOnly date, int hour, int minute) =>
@@ -403,8 +410,11 @@ public sealed class DoctorWorkspaceTests
             .Single(x => x.GetProperty("id").GetInt32() == followUpId)
             .GetProperty("isOverdue").GetBoolean());
 
-        // Close the case; closed cases reject new links, and closing twice is a conflict.
-        var closed = await Result(await doctor.CloseCase(caseId));
+        // Close the case (Version mandatory since Round 8); closed cases reject new
+        // links, and closing twice is a conflict.
+        var caseVersion = (await db.CareCases.AsNoTracking().SingleAsync(c => c.Id == caseId)).Version;
+        var closed = await Result(await doctor.CloseCase(caseId,
+            new CareCaseCloseRequest(caseVersion, "Recovered")));
         Assert.Equal(200, closed.Status);
         Assert.Equal(CareCaseStates.Closed, closed.Body!.Value.GetProperty("status").GetString());
         Assert.Equal(409, (await Result(await doctor.CloseCase(caseId))).Status);
@@ -541,7 +551,7 @@ public sealed class DoctorWorkspaceTests
             const string round6E = "20261222111050_Round6EDisplayAuth";
             await db.GetService<IMigrator>().MigrateAsync(round6E);
             var pending = await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true);
-            Assert.Equal(new[] { "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement" }, pending);
+            Assert.Equal(new[] { "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement", "20261223092546_Round8FixAllHardening" }, pending);
             Assert.Empty(await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true));
             var applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
             Assert.Contains("20261222155125_Round7ADoctorWorkspace", applied);

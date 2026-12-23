@@ -3,6 +3,12 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex, nofollow">
+<!-- NOT THE APP: static design preview with embedded demo data. It calls no API,
+     authenticates nobody, and must never be published as the product. It loads
+     Google Fonts, Lucide (unpkg), and Unsplash images from CDNs without SRI;
+     treat it as an offline design artifact only. The real app is the React
+     frontend in frontend/ served by the .NET API. -->
 <title>Eh Gezly | احجزلي — Healthcare Platform</title>
 
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1223,6 +1229,11 @@ footer{
 </head>
 
 <body>
+<div role="alert" style="position:fixed;inset:0 0 auto 0;z-index:99999;background:#b91c1c;color:#fff;font:700 14px/1.5 system-ui,sans-serif;text-align:center;padding:10px 16px">
+  NOT THE APP — static design preview with demo data. No API, no login, no real records.
+  Do not publish or share as the product.
+</div>
+<div style="height:52px"></div>
 
 <aside class="sidebar" id="sidebar"></aside>
 

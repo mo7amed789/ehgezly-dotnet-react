@@ -13,19 +13,29 @@ public static class BookingEngine
 {
     public static async Task<Appointment> BookCoreAsync(AppDbContext db, TimeProvider? clock,
         int sessionId, int startMinutes, int patientId, int bookedByUserId,
-        int? rescheduledFromId = null, string? visitReason = null, bool onlineHold = false)
+        int? rescheduledFromId = null, string? visitReason = null, bool onlineHold = false,
+        string? idempotencyKey = null)
     {
         var session = await db.DoctorSessions
             .Include(s => s.DoctorClinic).ThenInclude(dc => dc.Doctor).ThenInclude(d => d.User)
             .Include(s => s.DoctorClinic).ThenInclude(dc => dc.Clinic)
-            .FirstOrDefaultAsync(s => s.SessionID == sessionId && s.IsActive)
+            // B-05: IsBookable is separate from existence; a session whose schedule
+            // was removed / day blocked keeps old bookings but sells no new seats.
+            .FirstOrDefaultAsync(s => s.SessionID == sessionId && s.IsActive && s.IsBookable)
             ?? throw new ApiException(404, "الجلسة غير موجودة");
         var assignment = session.DoctorClinic;
         if (!assignment.IsActive) throw new ApiException(400, "الطبيب غير مرتبط بهذه العيادة حالياً");
-        if (!assignment.Doctor.IsActive || !assignment.Clinic.IsActive)
+        if (!assignment.Doctor.IsActive || !assignment.Clinic.IsActive || !assignment.Doctor.User.IsActive)
             throw new ApiException(404, "الجلسة غير موجودة");
+        if (!await db.Patients.AnyAsync(p => p.PatientID == patientId && p.IsActive))
+            throw new ApiException(404, "المريض غير موجود");
 
         var duration = assignment.ConsultationDurationMinutes;
+        // B-36: defensive guard — zero/negative duration must never reach modulo.
+        if (duration is < 5 or > 240)
+            throw new ApiException(400, "مدة الكشف غير صالحة؛ راجع إعدادات الطبيب");
+        if (startMinutes is < 0 or > 1439)
+            throw new ApiException(400, "موعد غير صالح داخل هذه الجلسة");
         var sessionStart = session.StartTime.Hour * 60 + session.StartTime.Minute;
         var sessionEnd = session.EndTime.Hour * 60 + session.EndTime.Minute;
         var endMinutes = startMinutes + duration;
@@ -96,6 +106,7 @@ public static class BookingEngine
             QueueNumber = queue,
             SessionID = sessionId,
             RescheduledFromAppointmentID = rescheduledFromId,
+            IdempotencyKey = idempotencyKey,
             VisitReason = visitReason,
             HoldExpiresAt = onlineHold ? (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime.AddMinutes(SchedulingService.OnlineHoldMinutes) : null
         };
@@ -110,7 +121,7 @@ public static class BookingEngine
         int sessionId, int startMinutes)
     {
         var session = await db.DoctorSessions.Include(s => s.DoctorClinic).ThenInclude(dc => dc.Clinic)
-            .SingleOrDefaultAsync(s => s.SessionID == sessionId && s.IsActive &&
+            .SingleOrDefaultAsync(s => s.SessionID == sessionId && s.IsActive && s.IsBookable &&
                 s.DoctorID == followUp.DoctorId && s.ClinicID == followUp.ClinicId &&
                 s.DoctorClinic.IsActive && s.DoctorClinic.Clinic.IsActive &&
                 s.DoctorClinic.Doctor.IsActive);

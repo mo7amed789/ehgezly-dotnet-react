@@ -41,7 +41,8 @@ public static class FollowUpReconciler
                 FromStatus = previous,
                 ToStatus = nextStatus,
                 AppointmentId = appointmentId,
-                ActorUserId = audit.ActorId ?? 0,
+                // B-07: never 0 (FK); system events attribute to the follow-up creator.
+                ActorUserId = audit.ActorId ?? followUp.CreatedByUserId,
                 CreatedAtUtc = nowUtc
             });
             audit.Record(AuditActions.FollowUpReconciled, "CareFollowUp", followUp.Id.ToString(),
@@ -53,6 +54,43 @@ public static class FollowUpReconciler
                     ["clinicId"] = followUp.ClinicId,
                     ["previousStatus"] = previous,
                     ["newStatus"] = nextStatus
+                });
+        }
+    }
+
+    /// <summary>B-06: rescheduling a follow-up's booked appointment relinks the
+    /// follow-up to the replacement instead of orphaning it on a dead appointment.</summary>
+    public static async Task RelinkRescheduledAsync(AppDbContext db, int oldAppointmentId,
+        Appointment replacement, DateTime nowUtc, AuditService audit)
+    {
+        var linked = await db.CareFollowUps
+            .Where(f => f.BookedAppointmentId == oldAppointmentId && f.Status == FollowUpStates.Scheduled)
+            .ToListAsync();
+        foreach (var followUp in linked)
+        {
+            followUp.RecommendedDueAtUtc ??= followUp.DueAtUtc;
+            followUp.BookedAppointmentId = replacement.AppointmentID;
+            followUp.DueAtUtc = CairoTime.ToUtc(replacement.AppointmentDate, replacement.AppointmentTime);
+            followUp.UpdatedAtUtc = nowUtc;
+            db.CareFollowUpEvents.Add(new CareFollowUpEvent
+            {
+                CareFollowUpId = followUp.Id,
+                EventType = "AppointmentRescheduled",
+                FromStatus = FollowUpStates.Scheduled,
+                ToStatus = FollowUpStates.Scheduled,
+                AppointmentId = replacement.AppointmentID,
+                ActorUserId = audit.ActorId ?? followUp.CreatedByUserId,
+                CreatedAtUtc = nowUtc
+            });
+            audit.Record(AuditActions.FollowUpReconciled, "CareFollowUp", followUp.Id.ToString(),
+                AuditOutcomes.Success,
+                new Dictionary<string, object?>
+                {
+                    ["followUpId"] = followUp.Id,
+                    ["appointmentId"] = replacement.AppointmentID,
+                    ["clinicId"] = followUp.ClinicId,
+                    ["previousStatus"] = FollowUpStates.Scheduled,
+                    ["newStatus"] = FollowUpStates.Scheduled
                 });
         }
     }

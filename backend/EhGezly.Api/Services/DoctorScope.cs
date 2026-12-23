@@ -30,6 +30,18 @@ public static class DoctorScope
             db.DoctorClinics.Any(dc => dc.DoctorID == f.DoctorId && dc.ClinicID == f.ClinicId &&
                 dc.IsActive && dc.Doctor.IsActive));
 
+    /// B-11: clinics where this doctor actually MET the patient (checked-in,
+    /// in-consultation or completed). A cancelled/future booking grants nothing.
+    public static readonly int[] MetStatuses = { Lookup.CheckedIn, Lookup.InConsultation, Lookup.Completed };
+
+    public static async Task<List<int>> MetClinicIdsAsync(AppDbContext db, int doctorId, int patientId) =>
+        await OwnAppointments(db, doctorId)
+            .Where(a => a.PatientID == patientId && MetStatuses.Contains(a.BookingStatusID))
+            .Select(a => a.ClinicID).Distinct().ToListAsync();
+
+    /// B-40: clinical writes only on a real encounter (not cancelled/future).
+    public static bool EncounterWritable(Appointment a) => MetStatuses.Contains(a.BookingStatusID);
+
     public static async Task<List<int>> ActiveClinicIdsAsync(AppDbContext db, int doctorId) =>
         await db.DoctorClinics.Where(dc => dc.DoctorID == doctorId && dc.IsActive &&
                 dc.Doctor.IsActive && dc.Clinic.IsActive)
@@ -42,7 +54,7 @@ public static class DoctorScope
         lastMissedAppointmentId = f.LastMissedAppointmentId, lastMissedAtUtc = Utc(f.LastMissedAtUtc),
         lastMissedKind = f.LastMissedKind,
         isMissed = f.Status is FollowUpStates.NeedsRescheduling or FollowUpStates.MissedAppointment,
-        dueAtUtc = Utc(f.DueAtUtc), plan = f.Plan, status = f.Status,
+        dueAtUtc = Utc(f.DueAtUtc), recommendedDueAtUtc = Utc(f.RecommendedDueAtUtc), plan = f.Plan, status = f.Status,
         isOverdue = FollowUpStates.Active.Contains(f.Status, StringComparer.Ordinal) && f.DueAtUtc < now,
         createdAtUtc = Utc(f.CreatedAtUtc), updatedAtUtc = Utc(f.UpdatedAtUtc)
     };

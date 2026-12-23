@@ -151,12 +151,13 @@ public sealed class Round41ReliabilityTests
             Assert.Equal("provider_failure", row.LastErrorCode);
             Assert.True(row.AvailableAtUtc > clock.UtcDateTime);
             Assert.DoesNotContain("secret", row.LastErrorCode!, StringComparison.OrdinalIgnoreCase);
-            Assert.Equal(clock.UtcDateTime.AddSeconds(60), row.AvailableAtUtc);
+            // Backoff has jitter since Round 8: 60s base x 0.8-1.2 = 48-72s.
+            Assert.InRange(row.AvailableAtUtc, clock.UtcDateTime.AddSeconds(48), clock.UtcDateTime.AddSeconds(72));
         }
         Assert.Equal(0, await harness.Worker.RunOnceAsync());
-        clock.Advance(TimeSpan.FromSeconds(59));
+        clock.Advance(TimeSpan.FromSeconds(47));
         Assert.Equal(0, await harness.Worker.RunOnceAsync());
-        clock.Advance(TimeSpan.FromSeconds(1));
+        clock.Advance(TimeSpan.FromSeconds(26));
         await harness.Worker.RunOnceAsync();
         await using var verify = file.NewContext();
         Assert.Equal("Sent", (await verify.NotificationOutbox.SingleAsync()).Status);
@@ -315,8 +316,8 @@ public sealed class Round41ReliabilityTests
             Assert.True(store.Messages.Count == 1, $"delivery status={row.Status} error={row.LastErrorCode} attempts={row.AttemptCount}");
         }
         var message = Assert.Single(store.Messages);
-        Assert.Contains("https://reset.example.test/reset-password?token=", message.TextBody, StringComparison.Ordinal);
-        var token = Regex.Match(message.TextBody, @"https://reset\.example\.test/reset-password\?token=(\S+)").Groups[1].Value;
+        Assert.Contains("https://reset.example.test/reset-password#token=", message.TextBody, StringComparison.Ordinal);
+        var token = Regex.Match(message.TextBody, @"https://reset\.example\.test/reset-password#token=(\S+)").Groups[1].Value;
         Assert.NotEmpty(token);
 
         await using var resetDb = file.NewContext();

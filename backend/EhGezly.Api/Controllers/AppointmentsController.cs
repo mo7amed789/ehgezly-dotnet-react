@@ -20,14 +20,17 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
     private AuditService? _audit = audit;
     private AuditService Audit => _audit ??= AuditService.ForHttp(db, HttpContext);
     private bool OnlinePaymentsEnabled =>
-        HttpContext?.RequestServices?.GetService<Microsoft.Extensions.Options.IOptions<PaymentGatewayOptions>>()?.Value.OnlineEnabled ?? true;
+        HttpContext?.RequestServices?.GetService<Microsoft.Extensions.Options.IOptions<PaymentGatewayOptions>>()?.Value.OnlineEnabled ?? false; // B-42 fail closed
 
     [HttpGet]
     public async Task<IActionResult> List()
     {
         var q = await Mapping.ScopedAppointments(db, User);
-        var list = await q.OrderBy(a => a.AppointmentDate).ThenBy(a => a.AppointmentTime)
-            .ToListAsync();
+        var (skip, take) = Pagination.From(HttpContext);
+        Pagination.SetTotal(HttpContext, await q.CountAsync());
+        var list = await q.AsNoTracking()
+            .OrderByDescending(a => a.AppointmentDate).ThenByDescending(a => a.AppointmentTime)
+            .Skip(skip).Take(take).ToListAsync();
         return Ok(list.Select(Mapping.AppointmentDto));
     }
 
@@ -35,15 +38,47 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
     /// price + duration snapshot, per-session queue number, history + notification.
     private Task<Appointment> BookCoreAsync(
         int sessionId, int startMinutes, int patientId, int bookedByUserId,
-        int? rescheduledFromId = null, string? visitReason = null, bool onlineHold = false) =>
+        int? rescheduledFromId = null, string? visitReason = null, bool onlineHold = false,
+        string? idempotencyKey = null) =>
         BookingEngine.BookCoreAsync(db, clock, sessionId, startMinutes, patientId, bookedByUserId,
-            rescheduledFromId, visitReason, onlineHold);
+            rescheduledFromId, visitReason, onlineHold, idempotencyKey);
 
     [HttpPost]
     [Authorize(Roles = "Patient,Receptionist")]
     public async Task<IActionResult> Book(BookDto dto)
     {
+        // B-30: payment method whitelist — unknown strings are not silently cash.
+        if (!string.IsNullOrWhiteSpace(dto.PaymentMethod) &&
+            !dto.PaymentMethod.Equals("Cash", StringComparison.OrdinalIgnoreCase) &&
+            !dto.PaymentMethod.Equals("Online", StringComparison.OrdinalIgnoreCase))
+            return BadRequest(new { error = "طريقة دفع غير صالحة", code = "invalid_payment_method" });
         var onlineHold = string.Equals(dto.PaymentMethod, "Online", StringComparison.OrdinalIgnoreCase);
+        // Booking idempotency (contracts): replay returns the existing appointment.
+        var idempotencyKey = string.IsNullOrWhiteSpace(dto.IdempotencyKey) ? null : dto.IdempotencyKey.Trim();
+        if (idempotencyKey is not null)
+        {
+            var existing = await db.WithDetails().AsNoTracking().FirstOrDefaultAsync(a =>
+                a.BookedByUserID == Uid && a.IdempotencyKey == idempotencyKey);
+            if (existing is not null) return Ok(Mapping.AppointmentDto(existing));
+        }
+        // Email-verification gate only when configured (contracts, default off).
+        var requireVerified = HttpContext?.RequestServices
+            ?.GetService<Microsoft.Extensions.Configuration.IConfiguration>()
+            ?.GetValue("Email:RequireVerification", false) ?? false;
+        if (requireVerified && User.IsInRole("Patient") &&
+            !await db.Users.AnyAsync(u => u.UserID == Uid && u.EmailConfirmed))
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new { error = "فعّل بريدك الإلكتروني قبل الحجز", code = "email_verification_required" });
+        // B-30: cap concurrent unpaid holds per owner (hold-abuse).
+        if (onlineHold)
+        {
+            var nowUtc = (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+            var activeHolds = await db.Appointments.CountAsync(a =>
+                a.BookedByUserID == Uid && a.BookingStatusID == Lookup.Pending &&
+                a.HoldExpiresAt != null && a.HoldExpiresAt > nowUtc);
+            if (activeHolds >= 3)
+                return Conflict(new { error = "لديك حجوزات مؤقتة غير مدفوعة كثيرة؛ أكمل الدفع أو انتظر انتهاءها", code = "too_many_holds" });
+        }
         if (onlineHold && !OnlinePaymentsEnabled)
             return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "online_payments_disabled" });
         if (onlineHold && !User.IsInRole("Patient"))
@@ -74,19 +109,29 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                 if (string.IsNullOrWhiteSpace(dto.WalkInName)
                     || string.IsNullOrWhiteSpace(dto.WalkInPhone))
                     return BadRequest(new { error = "اسم المريض ورقم الهاتف مطلوبان للحجز المباشر" });
-                var walkIn = new Patient
+                var walkInPhone = IdentityNormalize.Phone(dto.WalkInPhone);
+                if (walkInPhone is null)
+                    return BadRequest(new { error = "رقم هاتف المريض غير صالح", code = "invalid_phone" });
+                // B-30: reuse the walk-in patient row for the same normalized phone
+                // instead of minting a new patient on every visit.
+                var walkIn = await db.Patients.FirstOrDefaultAsync(p =>
+                    p.OwnerUserID == null && p.Phone == walkInPhone && p.IsActive);
+                if (walkIn is null)
                 {
-                    OwnerUserID = null, FullName = dto.WalkInName.Trim(),
-                    RelationshipType = "Other", Phone = dto.WalkInPhone.Trim()
-                };
-                db.Patients.Add(walkIn);
-                await db.SaveChangesAsync();
+                    walkIn = new Patient
+                    {
+                        OwnerUserID = null, FullName = dto.WalkInName.Trim(),
+                        RelationshipType = "Other", Phone = walkInPhone
+                    };
+                    db.Patients.Add(walkIn);
+                    await db.SaveChangesAsync();
+                }
                 patientId = walkIn.PatientID;
             }
 
             var appointment = await BookCoreAsync(
                 dto.SessionID, dto.StartMinutes, patientId, Uid, visitReason: dto.VisitReason,
-                onlineHold: onlineHold);
+                onlineHold: onlineHold, idempotencyKey: idempotencyKey);
 
             var patientRow = await db.Patients.FindAsync(patientId);
             if (onlineHold)
@@ -149,9 +194,16 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             await tx.RollbackAsync();
             return StatusCode(ex.Status, new { error = ex.Message });
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex) || DbErrors.IsTransientConflict(ex))
         {
             await tx.RollbackAsync();
+            db.ChangeTracker.Clear();
+            if (idempotencyKey is not null)
+            {
+                var existing = await db.WithDetails().AsNoTracking().FirstOrDefaultAsync(a =>
+                    a.BookedByUserID == Uid && a.IdempotencyKey == idempotencyKey);
+                if (existing is not null) return Ok(Mapping.AppointmentDto(existing));
+            }
             return Conflict(new { error = "هذا الموعد تم حجزه للتو، اختر موعداً آخر" });
         }
     }
@@ -239,15 +291,26 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                 {
                     await queue.TransitionAsync(entry.Id, "complete", Audit);
                 }
-                return Ok(Mapping.AppointmentDto(a));
+                db.ChangeTracker.Clear();
+                var fresh = await FindScopedAsync(id);
+                return Ok(Mapping.AppointmentDto(fresh ?? a));
             }
             catch (ApiException ex) { return StatusCode(ex.Status, new { error = ex.Message }); }
         }
 
+        // B-04: begin the write transaction first, clear the tracker, and re-read
+        // state + payment facts inside it — never decide on a pre-transaction read.
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.ChangeTracker.Clear();
+        a = await FindScopedAsync(id);
+        if (a is null) { await tx.RollbackAsync(); return NotFound(new { error = "الحجز غير متاح" }); }
+        // B-28: effective role from the account's relationship to THIS appointment.
+        var clinicIds = User.IsInRole("Receptionist") ? await Mapping.ReceptionistClinicIds(db, Uid) : new List<int>();
         var role = User.IsInRole("PlatformAdmin") ? "PlatformAdmin"
-            : User.IsInRole("Doctor") ? "Doctor"
-            : User.IsInRole("Receptionist") ? "Receptionist" : "Patient";
-        var current = Lookup.StatusName(a.BookingStatusID);
+            : a.Patient.OwnerUserID == Uid && User.IsInRole("Patient") ? "Patient"
+            : clinicIds.Contains(a.ClinicID) ? "Receptionist"
+            : User.IsInRole("Doctor") ? "Doctor" : "Patient";
+                var current = Lookup.StatusName(a.BookingStatusID);
         var today = CairoTime.Today;
         var startMinutes = a.AppointmentTime.Hour * 60 + a.AppointmentTime.Minute;
         var isFuture = a.AppointmentDate > today
@@ -263,7 +326,8 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             ("Receptionist", "Confirmed", "CheckedIn") => false,
             ("Receptionist", "Confirmed", "Cancelled") => !paid,
             ("Receptionist", "CheckedIn", "Cancelled") => !paid,
-            ("Receptionist", "Confirmed", "NoShow") => !isFuture,
+            ("Receptionist", "Confirmed", "NoShow") => a.AppointmentDate < today ||
+                (a.AppointmentDate == today && startMinutes < CairoTime.NowMinutes),
             // Doctor consultation transitions are handled by the persistent queue engine only.
             ("Doctor", "CheckedIn", "InConsultation") => false,
             ("Doctor", "InConsultation", "Completed") => false,
@@ -274,6 +338,7 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             var hint = dto.Status == "Cancelled" && paid
                 ? "الحجز المدفوع يحتاج إجراء استرداد قبل الإلغاء"
                 : "هذا الإجراء غير مسموح الآن";
+            await tx.RollbackAsync();
             return BadRequest(new { error = hint });
         }
 
@@ -287,7 +352,6 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             _ => 0
         };
         var now = (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
-        await using var tx = await db.Database.BeginTransactionAsync();
         a.BookingStatusID = newStatus;
         a.UpdatedAt = now;
         if (newStatus is Lookup.Cancelled or Lookup.NoShow)
@@ -335,7 +399,7 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                 });
         // Status change + history + notification + audit commit together.
         try { await db.SaveChangesAsync(); await tx.CommitAsync(); }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex))
         {
             await tx.RollbackAsync();
             return Conflict(new { error = "appointment_state_concurrency_conflict" });
@@ -359,9 +423,24 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             if (!Lookup.Occupying.Contains(a.BookingStatusID)
                 && a.BookingStatusID != Lookup.Completed)
                 return BadRequest(new { error = "الدفع غير مسموح لهذا الحجز" });
+            // B-33: an expired hold is not revived by cash; expire and require rebooking.
+            var nowCheck = (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+            if (a.BookingStatusID == Lookup.Pending &&
+                (a.HoldExpiresAt is null || a.HoldExpiresAt <= nowCheck))
+            {
+                await tx.RollbackAsync();
+                await SchedulingService.ExpireHoldsAsync(db, "pay_cash_expired", clock);
+                return Conflict(new { error = "انتهت مهلة الحجز المؤقت وتم تحرير الموعد، يرجى الحجز من جديد", code = "hold_expired" });
+            }
             var financial = PaymentFinancials.Summary(a);
             if (financial.OutstandingBalanceMinor <= 0)
-                return Conflict(new { error = "تم الدفع بالفعل" });
+            {
+                // B-33: idempotent replay returns the settled state, not an error.
+                await tx.RollbackAsync();
+                db.ChangeTracker.Clear();
+                var settled = await db.WithDetails().AsNoTracking().FirstAsync(x => x.AppointmentID == id);
+                return Ok(Mapping.AppointmentDto(settled));
+            }
             if (a.ConsultationPrice <= 0)
                 return BadRequest(new { error = "لا يوجد مبلغ مستحق" });
 
@@ -393,7 +472,7 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             Mapping.Notify(db, a.Patient.OwnerUserID, "تم استلام الدفع",
                 $"تم استلام الدفع النقدي لحجزك رقم {a.AppointmentID}.", a.AppointmentID);
             try { await db.SaveChangesAsync(); }
-            catch (DbUpdateException)
+            catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex))
             {
                 await tx.RollbackAsync();
                 return Conflict(new { error = "تم الدفع بالفعل" });
@@ -409,7 +488,12 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                     ["method"] = "Cash",
                     ["paymentStatus"] = "Paid",
                 });
-            await db.SaveChangesAsync();
+            try { await db.SaveChangesAsync(); }
+            catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex))
+            {
+                await tx.RollbackAsync();
+                return Conflict(new { error = "عملية دفع متزامنة؛ أعد المحاولة" });
+            }
             await tx.CommitAsync();
 
             var full = await db.WithDetails().FirstAsync(x => x.AppointmentID == id);
@@ -428,168 +512,72 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
     /// </summary>
     [HttpPost("{id:int}/pay-online")]
     [Authorize(Roles = "Patient")]
-    public async Task<IActionResult> PayOnline(int id, PayOnlineDto? dto)
+    public async Task<IActionResult> PayOnline(int id, PayOnlineDto? dto, CancellationToken ct = default)
     {
         if (!OnlinePaymentsEnabled)
             return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "online_payments_disabled" });
-        var service = paymentService ?? new PaymentService(db,
-            new PaymentGatewayResolver(new SimulatedPaymentGateway(),
-                Microsoft.Extensions.Options.Options.Create(new PaymentGatewayOptions())), clock ?? TimeProvider.System);
+        // B-42: no simulated-gateway fallback construction; DI must supply the service.
+        if (paymentService is null)
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "online_payments_disabled" });
+        // B-30: client idempotency key is required.
+        if (string.IsNullOrWhiteSpace(dto?.IdempotencyKey) || dto.IdempotencyKey.Trim().Length < 8)
+            return BadRequest(new { error = "مفتاح التكرار مطلوب", code = "idempotency_key_required" });
+        var service = paymentService;
         try
         {
-            // Keep expiry side-effects and legacy response semantics; no gateway call has happened yet.
-            var scoped = await FindScopedAsync(id);
-            if (scoped is null) return NotFound(new { error = "الحجز غير متاح" });
-            if (scoped.BookingStatusID == Lookup.Pending && (scoped.HoldExpiresAt is null || scoped.HoldExpiresAt <= (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime))
+            // Concurrent duplicates with the same key race the idempotency/active-checkout
+            // uniqueness and SQLite write lock. The winner commits one mutation; retrying
+            // resolves losers through the idempotent replay path (200, no second audit).
+            for (var tryNo = 1; ; tryNo++)
             {
-                await SchedulingService.ExpireHoldsAsync(db, "payment_attempt", clock);
-                return Conflict(new { error = "انتهت مهلة الدفع وتم تحرير الموعد، يرجى الحجز من جديد" });
+                try
+                {
+                    // Keep expiry side-effects and legacy response semantics; no gateway call has happened yet.
+                    var scoped = await FindScopedAsync(id);
+                    if (scoped is null) return NotFound(new { error = "الحجز غير متاح" });
+                    if (scoped.BookingStatusID == Lookup.Pending && (scoped.HoldExpiresAt is null || scoped.HoldExpiresAt <= (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime))
+                    {
+                        await SchedulingService.ExpireHoldsAsync(db, "payment_attempt", clock);
+                        return Conflict(new { error = "انتهت مهلة الدفع وتم تحرير الموعد، يرجى الحجز من جديد" });
+                    }
+                    var key = dto!.IdempotencyKey!.Trim();
+                    var attempt = await service.CreateCheckoutAsync(id, Uid, key, ct, Audit);
+                    await service.SimulateAsync(attempt, Audit);
+                    db.ChangeTracker.Clear();
+                    var full = await db.WithDetails().FirstAsync(x => x.AppointmentID == id);
+                    return Ok(Mapping.AppointmentDto(full));
+                }
+                catch (Exception ex) when (tryNo < 8 && IsTransientPaymentConflict(ex))
+                {
+                    db.ChangeTracker.Clear();
+                    await Task.Delay(25 * tryNo, ct);
+                }
             }
-            var key = string.IsNullOrWhiteSpace(dto?.IdempotencyKey) ? $"SIM-{Guid.NewGuid():N}" : dto.IdempotencyKey.Trim();
-            var attempt = await service.CreateCheckoutAsync(id, Uid, key);
-            await service.SimulateAsync(attempt, Audit);
-            db.ChangeTracker.Clear();
-            var full = await db.WithDetails().FirstAsync(x => x.AppointmentID == id);
-            return Ok(Mapping.AppointmentDto(full));
         }
         catch (ApiException ex)
         {
-            return StatusCode(ex.Status, new { error = ex.Message == "idempotency_conflict" ? "مفتاح التكرار مستخدم لطلب آخر" : ex.Message });
-        }
-    }
-
-    // Retained temporarily for comparison while the new finalization path is verified; not an HTTP endpoint.
-    private async Task<IActionResult> LegacyPayOnline(int id, PayOnlineDto? dto)
-    {
-        await using var tx = await db.Database.BeginTransactionAsync();
-        var key = string.IsNullOrWhiteSpace(dto?.IdempotencyKey) ? null : dto!.IdempotencyKey!.Trim();
-        var a = await FindScopedAsync(id);
-        if (a is null) return NotFound(new { error = "الحجز غير متاح" });
-
-        // Idempotent replay: the key already completed a payment.
-        if (key is not null)
-        {
-            var previous = await db.Payments.FirstOrDefaultAsync(p => p.TransactionReference == key);
-            if (previous is not null)
+            // B-30: never leak raw internal codes like checkout_already_active.
+            var message = ex.Message switch
             {
-                if (previous.AppointmentID != a.AppointmentID)
-                    return Conflict(new { error = "مفتاح التكرار مستخدم لطلب آخر" });
-                var same = await db.WithDetails().FirstAsync(x => x.AppointmentID == a.AppointmentID);
-                return Ok(Mapping.AppointmentDto(same));
-            }
-        }
-
-        if (a.Payments.Any(p => p.PaymentStatusID is Lookup.PayPaid or Lookup.PayPartial))
-            return Conflict(new { error = "تم دفع هذا الحجز بالفعل" });
-        if (a.ConsultationPrice <= 0)
-            return BadRequest(new { error = "لا يوجد مبلغ مستحق" });
-        if (a.BookingStatusID is Lookup.Cancelled or Lookup.NoShow or Lookup.Rescheduled)
-            return BadRequest(new { error = "لا يمكن دفع حجز ملغي" });
-
-        var now = DateTime.UtcNow;
-        if (a.BookingStatusID == Lookup.Pending)
-        {
-            if (a.HoldExpiresAt is null || a.HoldExpiresAt <= now)
-            {
-                // Hold already ran out: release it atomically before refusing payment.
-                a.BookingStatusID = Lookup.Cancelled;
-                a.HoldExpiresAt = null;
-                a.UpdatedAt = now;
-                foreach (var p in a.Payments.Where(p => p.PaymentStatusID == Lookup.PayPending))
-                {
-                    p.PaymentStatusID = Lookup.PayCancelled;
-                    p.UpdatedAt = now;
-                }
-                Mapping.History(db, a.AppointmentID, Lookup.Cancelled, null, "Hold expired");
-                Mapping.Notify(db, a.Patient.OwnerUserID, "انتهت مهلة الدفع",
-                    $"انتهت مهلة دفع الحجز رقم {a.AppointmentID} وتم تحرير الموعد.", a.AppointmentID);
-                Audit.Record(AuditActions.AppointmentHoldExpired, "Appointment", a.AppointmentID.ToString(),
-                    AuditOutcomes.Success,
-                    new Dictionary<string, object?>
-                    {
-                        ["appointmentId"] = a.AppointmentID,
-                        ["previousStatus"] = "Pending",
-                        ["newStatus"] = "Cancelled",
-                        ["trigger"] = "payment_attempt",
-                    });
-                await db.SaveChangesAsync();
-                await tx.CommitAsync();
-                return Conflict(new { error = "انتهت مهلة الدفع وتم تحرير الموعد، يرجى الحجز من جديد" });
-            }
-        }
-
-        var pending = a.Payments.FirstOrDefault(p =>
-            p.PaymentStatusID == Lookup.PayPending && p.PaymentMethodID == Lookup.MethodOnline);
-        var reference = key ?? $"SIM-{a.AppointmentID}-{Guid.NewGuid():N}";
-        Payment payment;
-        if (pending is not null)
-        {
-            pending.PaymentStatusID = Lookup.PayPaid;
-            pending.PaidAt = now;
-            pending.UpdatedAt = now;
-            pending.TransactionReference = reference;
-            payment = pending;
-        }
-        else
-        {
-            payment = new Payment
-            {
-                AppointmentID = a.AppointmentID,
-                PaymentMethodID = Lookup.MethodOnline,
-                PaymentStatusID = Lookup.PayPaid,
-                Amount = a.ConsultationPrice,
-                PaidAt = now,
-                TransactionReference = reference
+                "idempotency_conflict" => "مفتاح التكرار مستخدم لطلب آخر",
+                "checkout_already_active" or "checkout_busy_retry" or "payment_event_busy_retry"
+                    or "checkout_not_pending" => "عملية دفع جارية بالفعل؛ أعد المحاولة بعد لحظات",
+                _ => ex.Message
             };
-            db.Payments.Add(payment);
+            return StatusCode(ex.Status, new { error = message });
         }
-
-        if (a.BookingStatusID == Lookup.Pending)
-        {
-            a.BookingStatusID = Lookup.Confirmed;
-            a.HoldExpiresAt = null;
-            Mapping.History(db, a.AppointmentID, Lookup.Confirmed, Uid, "Online payment confirmed");
-        }
-        a.UpdatedAt = now;
-        Mapping.Notify(db, a.Patient.OwnerUserID, "تم الدفع أونلاين",
-            $"تم استلام دفعتك أونلاين لحجزك رقم {a.AppointmentID} وأصبح الحجز مؤكداً.", a.AppointmentID);
-
-        try { await db.SaveChangesAsync(); }
-        catch (DbUpdateException)
-        {
-            await tx.RollbackAsync();
-            // Concurrent duplicate request with the same key (or a second payer): return the stored
-            // state without writing a second success audit record.
-            if (key is not null)
-            {
-                db.ChangeTracker.Clear();
-                var previous = await db.Payments.FirstOrDefaultAsync(p => p.TransactionReference == key);
-                if (previous is not null && previous.AppointmentID == id)
-                {
-                    var same = await db.WithDetails().FirstAsync(x => x.AppointmentID == id);
-                    return Ok(Mapping.AppointmentDto(same));
-                }
-            }
-            return Conflict(new { error = "تم دفع هذا الحجز بالفعل" });
-        }
-
-        // Payment confirmation + audit commit atomically; a failed audit insert rolls the payment back.
-        Audit.Record(AuditActions.PaymentOnlineSucceeded, "Payment", payment.PaymentID.ToString(),
-            AuditOutcomes.Success,
-            new Dictionary<string, object?>
-            {
-                ["paymentId"] = payment.PaymentID,
-                ["appointmentId"] = a.AppointmentID,
-                ["amount"] = payment.Amount,
-                ["method"] = "Online",
-                ["paymentStatus"] = "Paid",
-            });
-        await db.SaveChangesAsync();
-        await tx.CommitAsync();
-
-        var full = await db.WithDetails().FirstAsync(x => x.AppointmentID == id);
-        return Ok(Mapping.AppointmentDto(full));
     }
+
+    private static bool IsTransientPaymentConflict(Exception ex) => ex switch
+    {
+        ApiException { Message: "checkout_busy_retry" } => true,
+        ApiException { Message: "payment_event_busy_retry" } => true,
+        ApiException { Message: "checkout_not_pending" } => true,
+        ApiException { Message: "checkout_already_active" } => true,
+        DbUpdateException dbe => DbErrors.IsTransientConflict(dbe) || DbErrors.IsUniqueViolation(dbe),
+        SqliteException s => s.SqliteErrorCode is 5 or 6,
+        _ => false,
+    };
 
     [HttpPost("{id:int}/review")]
     [Authorize(Roles = "Patient")]
@@ -606,7 +594,12 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             AppointmentID = id, Rating = (byte)dto.Rating,
             Comment = dto.Comment?.Trim()
         });
-        await db.SaveChangesAsync();
+        try { await db.SaveChangesAsync(); }
+        catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex))
+        {
+            db.ChangeTracker.Clear();
+            return Conflict(new { error = "تم تقييم هذه الزيارة بالفعل" });
+        }
         var full = await db.WithDetails().FirstAsync(x => x.AppointmentID == id);
         return Ok(Mapping.AppointmentDto(full));
     }
@@ -618,6 +611,9 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
     [Authorize(Roles = "Patient")]
     public async Task<IActionResult> Reschedule(int id, RescheduleDto dto)
     {
+        // B-04: transaction first, tracker cleared, state re-read inside.
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.ChangeTracker.Clear();
         var original = await FindScopedAsync(id);
         if (original is null) return NotFound(new { error = "الحجز غير متاح" });
         if (original.BookingStatusID != Lookup.Confirmed)
@@ -630,7 +626,6 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             || (original.AppointmentDate == today && startMinutes <= CairoTime.NowMinutes))
             return BadRequest(new { error = "لا يمكن إعادة جدولة حجز ماضٍ" });
 
-        await using var tx = await db.Database.BeginTransactionAsync();
         try
         {
             // Free the original slot first so the patient-overlap check passes
@@ -643,6 +638,9 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                 dto.SessionID, dto.StartMinutes, original.PatientID, Uid,
                 rescheduledFromId: original.AppointmentID,
                 visitReason: original.VisitReason);
+            // B-06: follow-up linked to the original moves to the replacement.
+            await FollowUpReconciler.RelinkRescheduledAsync(db, original.AppointmentID, replacement,
+                (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime, Audit);
             Mapping.History(db, original.AppointmentID, Lookup.Rescheduled, Uid,
                 $"Rescheduled to #{replacement.AppointmentID}");
             Mapping.Notify(db, original.Patient.OwnerUserID, "تمت إعادة الجدولة",
@@ -671,7 +669,7 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             await tx.RollbackAsync();
             return StatusCode(ex.Status, new { error = ex.Message });
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex) || DbErrors.IsTransientConflict(ex))
         {
             await tx.RollbackAsync();
             return Conflict(new { error = "هذا الموعد تم حجزه للتو، اختر موعداً آخر" });

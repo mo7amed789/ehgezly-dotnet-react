@@ -1,5 +1,9 @@
 # EhGezly V2.1 Round 5A.1 Final Report
 
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
+
 Date: 20 December 2026
 
 ## Outcome

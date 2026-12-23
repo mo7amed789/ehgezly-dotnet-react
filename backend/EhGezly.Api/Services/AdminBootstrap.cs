@@ -17,8 +17,8 @@ public static class AdminBootstrap
 
     public static string? ValidatePassword(string? password)
     {
-        if (string.IsNullOrEmpty(password) || password.Length is < 14 or > 512)
-            return "Password must be 14 to 512 characters.";
+        if (string.IsNullOrEmpty(password) || password.Length is < 14 or > 256)
+            return "Password must be 14 to 256 characters.";
         if (!password.Any(char.IsUpper) || !password.Any(char.IsLower) ||
             !password.Any(char.IsDigit) || !password.Any(c => !char.IsLetterOrDigit(c)))
             return "Password must contain upper-case, lower-case, digit, and symbol characters.";
@@ -29,19 +29,21 @@ public static class AdminBootstrap
         string? emailInput, string? password, string? fullNameInput, string? phoneInput,
         CancellationToken ct = default)
     {
-        var email = emailInput?.Trim().ToLowerInvariant();
+        // Existing active admin: no-op before credential validation, so a missing
+        // env var never crashes an already-provisioned deployment.
+        if (await db.UserRoles.AnyAsync(ur => ur.Role.RoleName == "PlatformAdmin" && ur.User.IsActive, ct))
+            return (false, 0);
+        var email = IdentityNormalize.Email(emailInput);
         var fullName = fullNameInput?.Trim();
-        var phone = phoneInput?.Trim();
+        var phone = IdentityNormalize.Phone(phoneInput);
         if (string.IsNullOrWhiteSpace(email) || !MailAddress.TryCreate(email, out var parsed) ||
             !string.Equals(parsed.Address, email, StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(fullName) || fullName.Length is < 2 or > 160 ||
-            string.IsNullOrWhiteSpace(phone) || phone.Length > 32 || ValidatePassword(password) is not null)
+            phone is null || ValidatePassword(password) is not null)
             throw new InvalidOperationException(
                 "Admin bootstrap requires EHGEZLY_BOOTSTRAP_ADMIN_EMAIL/NAME/PHONE and a strong EHGEZLY_BOOTSTRAP_ADMIN_PASSWORD (14+ chars with upper, lower, digit, symbol).");
 
-        if (await db.UserRoles.AnyAsync(ur => ur.Role.RoleName == "PlatformAdmin", ct))
-            return (false, 0);
-        if (await db.Users.AnyAsync(u => u.Email == email, ct))
+        if (await db.Users.AnyAsync(u => u.NormalizedEmail == email || u.NormalizedPhone == phone, ct))
             throw new InvalidOperationException("Bootstrap admin email already belongs to a non-admin account; resolve manually.");
         var role = await db.Roles.SingleOrDefaultAsync(r => r.RoleName == "PlatformAdmin", ct)
             ?? throw new InvalidOperationException("PlatformAdmin role is missing from the database.");
@@ -49,12 +51,25 @@ public static class AdminBootstrap
         var user = new User
         {
             FullName = fullName, Email = email, Phone = phone, IsActive = true,
+            NormalizedEmail = email, NormalizedPhone = phone!,
+            SecurityStamp = AuthCookies.NewStamp(), MustChangePassword = false,
             EmailConfirmed = true, PhoneConfirmed = true
         };
         user.PasswordHash = new PasswordHasher<User>().HashPassword(user, password!);
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        // Re-check inside the write transaction: two concurrent bootstraps race here.
+        if (await db.UserRoles.AnyAsync(ur => ur.Role.RoleName == "PlatformAdmin" && ur.User.IsActive, ct))
+            return (false, 0);
         db.Users.Add(user);
-        await db.SaveChangesAsync(ct);
+        try { await db.SaveChangesAsync(ct); }
+        catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex))
+        {
+            await transaction.RollbackAsync(ct);
+            db.ChangeTracker.Clear();
+            if (await db.UserRoles.AnyAsync(ur => ur.Role.RoleName == "PlatformAdmin" && ur.User.IsActive, ct))
+                return (false, 0);
+            throw new InvalidOperationException("Bootstrap admin email/phone already belongs to another account; resolve manually.");
+        }
         db.UserRoles.Add(new UserRole { UserID = user.UserID, RoleID = role.RoleID });
         db.AuditLogs.Add(new AuditLog
         {

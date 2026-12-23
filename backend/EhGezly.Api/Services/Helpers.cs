@@ -10,22 +10,44 @@ public static class CairoTime
     private static readonly TimeZoneInfo Tz = Load();
     private static TimeZoneInfo Load()
     {
+        // Low-3: try IANA then Windows id; the fixed UTC+2 fallback is wrong in
+        // summer (UTC+3), so it is only a last resort and is logged via stderr once.
         try { return TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo"); }
-        catch { return TimeZoneInfo.CreateCustomTimeZone("CairoFallback", TimeSpan.FromHours(2), "Cairo", "Cairo"); }
+        catch
+        {
+            try { return TimeZoneInfo.FindSystemTimeZoneById("Egypt Standard Time"); }
+            catch
+            {
+                Console.Error.WriteLine("WARNING: Africa/Cairo tzdata unavailable; using fixed UTC+2 (wrong during DST).");
+                return TimeZoneInfo.CreateCustomTimeZone("CairoFallback", TimeSpan.FromHours(2), "Cairo", "Cairo");
+            }
+        }
     }
     public static DateTime Now => TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, Tz);
     public static DateOnly Today => DateOnly.FromDateTime(Now);
     public static int NowMinutes => Now.Hour * 60 + Now.Minute;
-    public static DateTime ToUtc(DateOnly date, TimeOnly time) =>
-        TimeZoneInfo.ConvertTimeToUtc(date.ToDateTime(time, DateTimeKind.Unspecified), Tz);
+    public static DateTime ToUtc(DateOnly date, TimeOnly time)
+    {
+        var local = date.ToDateTime(time, DateTimeKind.Unspecified);
+        // Low-3: DST-gap times do not exist; shift forward to the first valid instant.
+        while (Tz.IsInvalidTime(local)) local = local.AddMinutes(15);
+        if (Tz.IsAmbiguousTime(local))
+        {
+            // Pick the earlier (DST) occurrence deterministically.
+            var offsets = Tz.GetAmbiguousTimeOffsets(local);
+            return DateTime.SpecifyKind(local - offsets.Max(), DateTimeKind.Utc);
+        }
+        return TimeZoneInfo.ConvertTimeToUtc(local, Tz);
+    }
     public static DateTime FromUtc(DateTime value) => TimeZoneInfo.ConvertTimeFromUtc(
-        DateTime.SpecifyKind(value, DateTimeKind.Utc), Tz);
+        value.Kind == DateTimeKind.Utc ? value : DateTime.SpecifyKind(value, DateTimeKind.Utc), Tz);
 }
 
 public static class CurrentUser
 {
+    // Low-12: malformed/absent claim -> 0 (callers turn that into 401/404), never 500.
     public static int Id(ClaimsPrincipal user) =>
-        int.Parse(user.FindFirstValue(ClaimTypes.NameIdentifier) ?? "0");
+        int.TryParse(user.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ? id : 0;
     public static bool Is(ClaimsPrincipal user, string role) => user.IsInRole(role);
 }
 
@@ -89,28 +111,33 @@ public static class Mapping
             .Include(a => a.Payments).ThenInclude(p => p.PaymentMethod)
             .Include(a => a.Review);
 
-    /// Resource scoping: patient = own family, doctor = own, receptionist = assigned clinics, admin = all.
+    /// Resource scoping (B-28): union of every role the account actually holds, so
+    /// multi-role accounts keep each capability; inactive clinic/doctor/patient
+    /// rows drop out of staff scopes (patient keeps own history).
     public static async Task<IQueryable<Appointment>> ScopedAppointments(
         AppDbContext db, ClaimsPrincipal user)
     {
         var q = db.WithDetails();
         var uid = CurrentUser.Id(user);
+        if (uid <= 0) return q.Where(a => false);
         if (user.IsInRole("PlatformAdmin")) return q;
-        if (user.IsInRole("Patient"))
-            return q.Where(a => a.Patient.OwnerUserID == uid);
-        if (user.IsInRole("Doctor"))
-            return q.Where(a => a.DoctorClinic.Doctor.UserID == uid);
-        if (user.IsInRole("Receptionist"))
-        {
-            var clinicIds = await ReceptionistClinicIds(db, uid);
-            return q.Where(a => clinicIds.Contains(a.ClinicID));
-        }
-        return q.Where(a => false);
+        var isPatient = user.IsInRole("Patient");
+        var isDoctor = user.IsInRole("Doctor");
+        var clinicIds = user.IsInRole("Receptionist")
+            ? await ReceptionistClinicIds(db, uid) : new List<int>();
+        if (!isPatient && !isDoctor && clinicIds.Count == 0) return q.Where(a => false);
+        return q.Where(a =>
+            (isPatient && a.Patient.OwnerUserID == uid) ||
+            (isDoctor && a.DoctorClinic.Doctor.UserID == uid && a.DoctorClinic.Doctor.IsActive &&
+                a.DoctorClinic.IsActive && a.DoctorClinic.Clinic.IsActive && a.Patient.IsActive) ||
+            (clinicIds.Contains(a.ClinicID) && a.DoctorClinic.Clinic.IsActive &&
+                a.DoctorClinic.Doctor.IsActive && a.Patient.IsActive));
     }
 
     public static async Task<List<int>> ReceptionistClinicIds(AppDbContext db, int userId) =>
         await db.ClinicReceptionists
-            .Where(cr => cr.Receptionist.UserID == userId && cr.IsActive)
+            .Where(cr => cr.Receptionist.UserID == userId && cr.IsActive &&
+                         cr.Receptionist.IsActive && cr.Clinic.IsActive)
             .Select(cr => cr.ClinicID).ToListAsync();
 
     public static void Notify(AppDbContext db, int? userId, string title, string body, int? appointmentId = null)
@@ -121,15 +148,18 @@ public static class Mapping
             UserID = userId.Value, Title = title, Body = body,
             RelatedAppointmentID = appointmentId
         });
-        var language = db.NotificationPreferences.Local.FirstOrDefault(p => p.UserID == userId.Value)?.PreferredLanguage
-            ?? db.NotificationPreferences.Where(p => p.UserID == userId.Value)
-                .Select(p => p.PreferredLanguage).FirstOrDefault() ?? "ar";
-        var updatesEnabled = db.NotificationPreferences.Local.FirstOrDefault(p => p.UserID == userId.Value)?.EmailUpdatesEnabled
-            ?? db.NotificationPreferences.Where(p => p.UserID == userId.Value)
-                .Select(p => (bool?)p.EmailUpdatesEnabled).FirstOrDefault() ?? true;
-        if (!updatesEnabled) return;
+        // B-46: single preference lookup (tracked local first, else one query).
+        var pref = db.NotificationPreferences.Local.FirstOrDefault(p => p.UserID == userId.Value)
+            ?? db.NotificationPreferences.AsNoTracking()
+                .FirstOrDefault(p => p.UserID == userId.Value);
+        if (pref is { EmailUpdatesEnabled: false }) return;
+        // Dedupe per user+appointment+title so a retried mutation does not re-email.
+        var dedupe = appointmentId is { } aid
+            ? $"notify:{userId.Value}:{aid}:{title.GetHashCode(StringComparison.Ordinal):X}"
+            : null;
         NotificationOutboxService.EnqueueEmail(db, userId, "InAppNotification", "generic_notification",
-            new { title, body, appointmentId }, language: language, deduplicationKey: null);
+            new { title, body, appointmentId }, language: pref?.PreferredLanguage ?? "ar",
+            deduplicationKey: dedupe);
     }
 
     public static void History(AppDbContext db, int appointmentId, int statusId, int? byUserId, string? reason = null)

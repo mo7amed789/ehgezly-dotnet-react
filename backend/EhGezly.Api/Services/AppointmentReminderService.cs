@@ -17,7 +17,7 @@ public sealed class AppointmentReminderService(
 {
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private static readonly TimeSpan[] ReminderOffsets = [TimeSpan.FromHours(24), TimeSpan.FromHours(2)];
-    private static TimeZoneInfo CairoZone => LoadCairoZone();
+
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -38,26 +38,30 @@ public sealed class AppointmentReminderService(
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         var now = _clock.GetUtcNow().UtcDateTime;
-        var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(now, CairoZone));
+        var today = DateOnly.FromDateTime(CairoTime.FromUtc(now));
         var appointments = await db.Appointments
             .Include(a => a.Patient)
             .Where(a => a.BookingStatusID == Lookup.Confirmed && a.Patient.OwnerUserID != null &&
                         a.AppointmentDate >= today && a.AppointmentDate <= today.AddDays(2))
-            .OrderBy(a => a.AppointmentID).ToListAsync(ct);
+            .OrderBy(a => a.AppointmentID).Take(500).ToListAsync(ct);
+        var ownerIds = appointments.Select(a => a.Patient.OwnerUserID!.Value).Distinct().ToList();
+        var prefs = await db.NotificationPreferences.Where(p => ownerIds.Contains(p.UserID))
+            .ToDictionaryAsync(p => p.UserID, ct);
         foreach (var appointment in appointments)
         {
             var local = appointment.AppointmentDate.ToDateTime(appointment.AppointmentTime);
-            if (CairoZone.IsInvalidTime(local) || CairoZone.IsAmbiguousTime(local)) continue;
-            var appointmentUtc = TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(local, DateTimeKind.Unspecified), CairoZone);
+            // CairoTime resolves DST gaps/ambiguity deterministically (no skip).
+            var appointmentUtc = CairoTime.ToUtc(appointment.AppointmentDate, appointment.AppointmentTime);
             var until = appointmentUtc - now;
             foreach (var offset in ReminderOffsets)
             {
-                if (until > offset || until <= offset - TimeSpan.FromMinutes(15)) continue;
-                var key = $"appointment:{appointment.AppointmentID}:reminder:{(int)offset.TotalHours}h";
-                var language = await db.NotificationPreferences.Where(p => p.UserID == appointment.Patient.OwnerUserID)
-                    .Select(p => p.PreferredLanguage).FirstOrDefaultAsync(ct) ?? "ar";
-                var enabled = await db.NotificationPreferences.Where(p => p.UserID == appointment.Patient.OwnerUserID)
-                    .Select(p => (bool?)p.EmailRemindersEnabled).FirstOrDefaultAsync(ct) ?? true;
+                // 2h catch-up window so a worker outage does not drop reminders.
+                if (until > offset || until <= offset - TimeSpan.FromHours(2) || until <= TimeSpan.Zero) continue;
+                // Dedupe includes the scheduled instant: a reschedule gets a corrected reminder.
+                var key = $"appointment:{appointment.AppointmentID}:reminder:{(int)offset.TotalHours}h:{appointmentUtc.Ticks}";
+                var pref = prefs.GetValueOrDefault(appointment.Patient.OwnerUserID!.Value);
+                var language = pref?.PreferredLanguage ?? "ar";
+                var enabled = pref?.EmailRemindersEnabled ?? true;
                 if (!enabled) continue;
                 var title = language == "en" ? "Appointment reminder" : "تذكير بالموعد";
                 var body = language == "en"
@@ -70,16 +74,12 @@ public sealed class AppointmentReminderService(
             }
         }
         var added = db.ChangeTracker.Entries<NotificationOutbox>().Count(x => x.State == EntityState.Added);
-        await db.SaveChangesAsync(ct);
-        return added;
-    }
-
-    private static TimeZoneInfo LoadCairoZone()
-    {
-        try { return TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo"); }
-        catch
+        try { await db.SaveChangesAsync(ct); }
+        catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex))
         {
-            return TimeZoneInfo.FindSystemTimeZoneById("Egypt Standard Time");
+            db.ChangeTracker.Clear(); // another worker enqueued the same reminder
+            return 0;
         }
+        return added;
     }
 }

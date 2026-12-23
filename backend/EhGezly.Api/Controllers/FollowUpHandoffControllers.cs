@@ -22,8 +22,7 @@ public sealed class ReceptionFollowUpsController(AppDbContext db, TimeProvider c
     private int Uid => CurrentUser.Id(User);
     private AuditService Audit => audit ?? AuditService.ForHttp(db, HttpContext);
     private static bool IsBusy(Exception ex) =>
-        ex is DbUpdateException || ex is DbUpdateConcurrencyException ||
-        ex is SqliteException { SqliteErrorCode: 5 or 6 or 517 };
+        DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex);
 
     private Task<List<int>> ClinicIdsAsync() => db.ClinicReceptionists
         .Where(cr => cr.Receptionist.UserID == Uid && cr.IsActive && cr.Clinic.IsActive)
@@ -35,7 +34,7 @@ public sealed class ReceptionFollowUpsController(AppDbContext db, TimeProvider c
                 dc.IsActive && dc.Doctor.IsActive && dc.Clinic.IsActive));
 
     [HttpGet]
-    public async Task<IActionResult> Queue(int? clinicId = null)
+    public async Task<IActionResult> Queue(int? clinicId = null, int? skip = null, int? take = null)
     {
         var clinicIds = await ClinicIdsAsync();
         if (clinicId is int requested && !clinicIds.Contains(requested))
@@ -45,19 +44,25 @@ public sealed class ReceptionFollowUpsController(AppDbContext db, TimeProvider c
                         f.Status == FollowUpStates.NeedsRescheduling ||
                         f.Status == FollowUpStates.MissedAppointment);
         if (clinicId is int cid) query = query.Where(f => f.ClinicId == cid);
+        var total = await query.CountAsync();
+        var (pageSkip, pageTake) = Pagination.From(HttpContext); _ = skip; _ = take;
+        Pagination.SetTotal(HttpContext, total);
         var rows = await query
-            .OrderBy(f => f.DueAtUtc).ThenBy(f => f.Id).Take(200)
+            .OrderBy(f => f.DueAtUtc).ThenBy(f => f.Id).Skip(pageSkip).Take(pageTake)
             .Select(f => new
             {
                 followUpId = f.Id, clinicId = f.ClinicId, doctorId = f.DoctorId,
                 patientId = f.PatientId, patientName = f.Patient.FullName, patientPhone = f.Patient.Phone,
-                recommendedAtUtc = DateTime.SpecifyKind(f.DueAtUtc, DateTimeKind.Utc),
+                recommendedAtUtc = DateTime.SpecifyKind(f.RecommendedDueAtUtc ?? f.DueAtUtc, DateTimeKind.Utc),
                 status = f.Status, linkedAppointmentId = f.BookedAppointmentId
             }).ToListAsync();
         var doctorIds = rows.Select(r => r.doctorId).Distinct().ToList();
         var doctorNames = await db.Doctors.Where(d => doctorIds.Contains(d.DoctorID))
             .Select(d => new { d.DoctorID, d.User.FullName })
             .ToDictionaryAsync(x => x.DoctorID, x => x.FullName);
+        var auditEntry = Audit.Record(AuditActions.PiiListViewed, "CareFollowUp", "reception-queue", AuditOutcomes.Success,
+            new Dictionary<string, object?> { ["count"] = rows.Count });
+        await Audit.TrySaveStandaloneAsync(auditEntry);
         // Explicit projection: scheduling identifiers only, never clinical content.
         return Ok(rows.Select(r => new
         {
@@ -102,6 +107,12 @@ public sealed class ReceptionFollowUpsController(AppDbContext db, TimeProvider c
         await using var tx = await db.Database.BeginTransactionAsync();
         try
         {
+            db.ChangeTracker.Clear();
+            followUp = await db.CareFollowUps.SingleOrDefaultAsync(f => f.Id == followUpId)
+                ?? throw new ApiException(404, "follow_up_not_found");
+            if (!FollowUpStates.Schedulable.Contains(followUp.Status, StringComparer.Ordinal) &&
+                followUp.Status != FollowUpStates.MissedAppointment || followUp.BookedAppointmentId is not null)
+                throw new ApiException(409, "follow_up_not_schedulable");
             var appointment = await FollowUpBooking.BookInTransactionAsync(db, clock, Audit, followUp,
                 dto.SessionId, dto.StartMinutes, Uid, "Cash");
             await tx.CommitAsync();
@@ -137,8 +148,7 @@ public sealed class PatientFollowUpsController(AppDbContext db, TimeProvider clo
     private int Uid => CurrentUser.Id(User);
     private AuditService Audit => audit ?? AuditService.ForHttp(db, HttpContext);
     private static bool IsBusy(Exception ex) =>
-        ex is DbUpdateException || ex is DbUpdateConcurrencyException ||
-        ex is SqliteException { SqliteErrorCode: 5 or 6 or 517 };
+        DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex);
 
     private static IQueryable<CareFollowUp> Scoped(AppDbContext db, int uid) =>
         db.CareFollowUps.Where(f => f.Patient.OwnerUserID == uid && f.Patient.IsActive && f.Clinic.IsActive &&
@@ -150,13 +160,14 @@ public sealed class PatientFollowUpsController(AppDbContext db, TimeProvider clo
     {
         var rows = await Scoped(db, Uid)
             .Where(f => f.Status == FollowUpStates.NeedsScheduling ||
-                        f.Status == FollowUpStates.NeedsRescheduling || f.Status == FollowUpStates.Scheduled)
+                        f.Status == FollowUpStates.NeedsRescheduling || f.Status == FollowUpStates.Scheduled ||
+                        f.Status == FollowUpStates.MissedAppointment)
             .OrderBy(f => f.DueAtUtc).ThenBy(f => f.Id).Take(100)
             .Select(f => new
             {
                 followUpId = f.Id, clinicId = f.ClinicId, clinicName = f.Clinic.Name,
                 doctorId = f.DoctorId,
-                recommendedAtUtc = DateTime.SpecifyKind(f.DueAtUtc, DateTimeKind.Utc),
+                recommendedAtUtc = DateTime.SpecifyKind(f.RecommendedDueAtUtc ?? f.DueAtUtc, DateTimeKind.Utc),
                 status = f.Status, linkedAppointmentId = f.BookedAppointmentId
             }).ToListAsync();
         var doctorIds = rows.Select(r => r.doctorId).Distinct().ToList();
@@ -178,7 +189,7 @@ public sealed class PatientFollowUpsController(AppDbContext db, TimeProvider clo
         if (days is < 1 or > 31) return BadRequest(new { error = "days_invalid" });
         var followUp = await Scoped(db, Uid).SingleOrDefaultAsync(f => f.Id == followUpId);
         if (followUp is null) return NotFound(new { error = "follow_up_not_found" });
-        if (followUp.Status is not (FollowUpStates.NeedsScheduling or FollowUpStates.NeedsRescheduling) ||
+        if (followUp.Status is not (FollowUpStates.NeedsScheduling or FollowUpStates.NeedsRescheduling or FollowUpStates.MissedAppointment) ||
             followUp.BookedAppointmentId is not null)
             return Conflict(new { error = "follow_up_not_schedulable" });
         var slots = await FollowUpBooking.AvailableSlotsAsync(db, clock, followUp, days);
@@ -198,12 +209,18 @@ public sealed class PatientFollowUpsController(AppDbContext db, TimeProvider clo
     {
         var followUp = await Scoped(db, Uid).SingleOrDefaultAsync(f => f.Id == followUpId);
         if (followUp is null) return NotFound(new { error = "follow_up_not_found" });
-        if (followUp.Status is not (FollowUpStates.NeedsScheduling or FollowUpStates.NeedsRescheduling) ||
+        if (followUp.Status is not (FollowUpStates.NeedsScheduling or FollowUpStates.NeedsRescheduling or FollowUpStates.MissedAppointment) ||
             followUp.BookedAppointmentId is not null)
             return Conflict(new { error = "follow_up_not_schedulable" });
         await using var tx = await db.Database.BeginTransactionAsync();
         try
         {
+            db.ChangeTracker.Clear();
+            followUp = await db.CareFollowUps.SingleOrDefaultAsync(f => f.Id == followUpId)
+                ?? throw new ApiException(404, "follow_up_not_found");
+            if (!FollowUpStates.Schedulable.Contains(followUp.Status, StringComparer.Ordinal) &&
+                followUp.Status != FollowUpStates.MissedAppointment || followUp.BookedAppointmentId is not null)
+                throw new ApiException(409, "follow_up_not_schedulable");
             var appointment = await FollowUpBooking.BookInTransactionAsync(db, clock, Audit, followUp,
                 dto.SessionId, dto.StartMinutes, Uid, "Cash");
             await tx.CommitAsync();

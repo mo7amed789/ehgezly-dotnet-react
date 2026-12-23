@@ -7,22 +7,34 @@ namespace EhGezly.Api.Services;
 
 public sealed class PaymentService(AppDbContext db, PaymentGatewayResolver gateways, TimeProvider clock)
 {
-    public async Task<PaymentAttempt> CreateCheckoutAsync(int appointmentId, int userId, string key, CancellationToken ct = default)
+    public async Task<PaymentAttempt> CreateCheckoutAsync(int appointmentId, int userId, string key, CancellationToken ct = default,
+        AuditService? audit = null)
     {
-        if (string.IsNullOrWhiteSpace(key) || key.Length > 100 || !System.Text.RegularExpressions.Regex.IsMatch(key, "^[A-Za-z0-9_.:-]+$"))
+        if (string.IsNullOrWhiteSpace(key) || key.Trim().Length < 8 || key.Length > 100 ||
+            !System.Text.RegularExpressions.Regex.IsMatch(key.Trim(), "^[A-Za-z0-9_.:-]+$"))
             throw new ApiException(400, "invalid_idempotency_key");
+        key = key.Trim();
         var gateway = gateways.Resolve();
         PaymentAttempt attempt;
         try
         {
             await using (var tx = await db.Database.BeginTransactionAsync(ct))
             {
+                // B-13: write-lock first so active-checkout check + insert serialize.
+                await db.Appointments.Where(x => x.AppointmentID == appointmentId)
+                    .ExecuteUpdateAsync(x => x.SetProperty(a => a.UpdatedAt, clock.GetUtcNow().UtcDateTime), ct);
+                db.ChangeTracker.Clear();
                 var a = await db.WithDetails().SingleOrDefaultAsync(x => x.AppointmentID == appointmentId && x.Patient.OwnerUserID == userId, ct)
                     ?? throw new ApiException(404, "appointment_not_found");
                 var previous = await db.PaymentAttempts.SingleOrDefaultAsync(x => x.IdempotencyKey == key, ct);
                 if (previous is not null)
                 {
-                    if (previous.AppointmentID != appointmentId || previous.Provider != gateway.Provider)
+                    // B-44: replay is scoped to this appointment/provider and amount.
+                    var expectedAmount = PaymentFinancials.Summary(a) is var f0
+                        ? (a.FinancialTerms?.CollectionModel == PaymentModels.Deposit
+                            ? f0.RequiredOnlineAmountMinor : f0.ConsultationAmountMinor) : 0;
+                    if (previous.AppointmentID != appointmentId || previous.Provider != gateway.Provider ||
+                        previous.AmountMinor != expectedAmount)
                         throw new ApiException(409, "idempotency_conflict");
                     return previous; // Never blindly initialize an interrupted checkout a second time.
                 }
@@ -35,6 +47,12 @@ public sealed class PaymentService(AppDbContext db, PaymentGatewayResolver gatew
                 if ((deposit && a.BookingStatusID != Lookup.Pending) ||
                     (!deposit && a.BookingStatusID is not (Lookup.Pending or Lookup.Confirmed)) || f.HasCapturedFunds)
                     throw new ApiException(409, "appointment_not_payable");
+                // B-44: sweep expired attempts so a stale checkout cannot block forever.
+                await db.PaymentAttempts.Where(x => x.AppointmentID == appointmentId &&
+                        (x.Status == "Created" || x.Status == "Pending") && x.ExpiresAtUtc <= now)
+                    .ExecuteUpdateAsync(x => x.SetProperty(a2 => a2.Status, "Failed")
+                        .SetProperty(a2 => a2.FailureCode, "checkout_expired")
+                        .SetProperty(a2 => a2.UpdatedAtUtc, now), ct);
                 if (await db.PaymentAttempts.AnyAsync(x => x.AppointmentID == appointmentId &&
                     (x.Status == "Created" || x.Status == "Pending" || x.Status == "RequiresReconciliation"), ct))
                     throw new ApiException(409, "checkout_already_active");
@@ -49,10 +67,20 @@ public sealed class PaymentService(AppDbContext db, PaymentGatewayResolver gatew
                 };
                 db.PaymentAttempts.Add(attempt);
                 await db.SaveChangesAsync(ct);
+                // B-41: checkout creation is audited in the same transaction.
+                audit?.Record(AuditActions.PaymentCheckoutCreated, "PaymentAttempt", attempt.Id.ToString(),
+                    AuditOutcomes.Success,
+                    new Dictionary<string, object?>
+                    {
+                        ["appointmentId"] = appointmentId,
+                        ["amount"] = Money.Major(attempt.AmountMinor),
+                        ["method"] = "Online",
+                    });
+                await db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
             }
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex) || DbErrors.IsTransientConflict(ex))
         {
             // Another independent request may have won the idempotency or active-obligation
             // uniqueness race. Resolve the committed row instead of leaking a 500.
@@ -90,11 +118,20 @@ public sealed class PaymentService(AppDbContext db, PaymentGatewayResolver gatew
             throw new ApiException(503, "checkout_outcome_unknown");
         }
         if (result.Status != "Pending" || string.IsNullOrWhiteSpace(result.OrderReference) || result.OrderReference.Length > 160 || result.CheckoutUrl is not null)
+        {
+            // B-44: an unusable gateway result goes to reconciliation, never freezes as Created.
+            await db.PaymentAttempts.Where(x => x.Id == attempt.Id && x.Status == "Created")
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "RequiresReconciliation")
+                    .SetProperty(x => x.ReconciliationStatus, "PendingReview")
+                    .SetProperty(x => x.FailureCode, "unsupported_checkout_result"), CancellationToken.None);
+            db.ChangeTracker.Clear();
             throw new ApiException(503, "unsupported_checkout_result");
-        await db.PaymentAttempts.Where(x => x.Id == attempt.Id && x.Status == "Created")
+        }
+        var updatedRows = await db.PaymentAttempts.Where(x => x.Id == attempt.Id && x.Status == "Created")
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Pending")
                 .SetProperty(x => x.ProviderOrderReference, result.OrderReference)
                 .SetProperty(x => x.UpdatedAtUtc, clock.GetUtcNow().UtcDateTime), ct);
+        if (updatedRows != 1) throw new ApiException(409, "checkout_busy_retry");
         db.ChangeTracker.Clear();
         return await db.PaymentAttempts.SingleAsync(x => x.Id == attempt.Id, ct);
     }
@@ -102,6 +139,10 @@ public sealed class PaymentService(AppDbContext db, PaymentGatewayResolver gatew
     public async Task SimulateAsync(PaymentAttempt attempt, AuditService audit, CancellationToken ct = default)
     {
         var gateway = gateways.Resolve();
+        // Low-9: never trust a caller-supplied entity; reload authoritative state.
+        db.ChangeTracker.Clear();
+        attempt = await db.PaymentAttempts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == attempt.Id, ct)
+            ?? throw new ApiException(404, "checkout_not_found");
         if (gateway.Provider != "Simulated" || attempt.Provider != "Simulated") throw new ApiException(409, "simulation_not_enabled");
         if (attempt.Status == "Succeeded") return;
         if (attempt.Status != "Pending" || attempt.ProviderOrderReference is null) throw new ApiException(409, "checkout_not_pending");
@@ -136,9 +177,15 @@ public sealed class PaymentReconciliationService(AppDbContext db, TimeProvider c
                     ProviderOrderReference = incoming.OrderReference, AmountMinor = incoming.AmountMinor,
                     Currency = incoming.Currency, EventType = incoming.Type, ReceivedAtUtc = clock.GetUtcNow().UtcDateTime
                 });
-                await db.SaveChangesAsync(ct);
+                try { await db.SaveChangesAsync(ct); }
+                catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex) || DbErrors.IsTransientConflict(ex))
+                {
+                    // B-44: concurrent duplicate delivery; winner's receipt stands.
+                    await receipt.RollbackAsync(ct);
+                    db.ChangeTracker.Clear();
+                }
             }
-            await receipt.CommitAsync(ct);
+            if (db.Database.CurrentTransaction is not null) await receipt.CommitAsync(ct);
         }
         try
         {
@@ -168,10 +215,27 @@ public sealed class PaymentReconciliationService(AppDbContext db, TimeProvider c
                 x.ProviderTransactionReference == incoming.TransactionReference, ct)) failure = "transaction_reference_reused";
             if (failure is not null)
             {
-                // A second reported successful charge is evidence requiring review even if its
-                // transaction reference conflicts with an already settled attempt.
-                e.ProcessingStatus = incoming.Type == "Succeeded" && failure == "transaction_reference_mismatch"
-                    ? "RequiresReconciliation" : "Rejected";
+                // B-15: ANY captured (Succeeded) event that fails matching is money
+                // taken somewhere — reconciliation + audit, never a silent reject.
+                if (incoming.Type == "Succeeded")
+                {
+                    e.ProcessingStatus = "RequiresReconciliation";
+                    if (attempt is not null && attempt.Status != "Succeeded")
+                    {
+                        attempt.Status = "RequiresReconciliation";
+                        attempt.ReconciliationStatus = "PendingReview";
+                        attempt.FailureCode = failure;
+                        attempt.UpdatedAtUtc = now;
+                    }
+                    audit.RecordSystem(AuditActions.PaymentReconciliationRequired, "PaymentProviderEvent",
+                        e.Id.ToString(), AuditOutcomes.Failure,
+                        new Dictionary<string, object?>
+                        {
+                            ["appointmentId"] = attempt?.AppointmentID ?? 0,
+                            ["amount"] = Money.Major(incoming.AmountMinor),
+                        });
+                }
+                else e.ProcessingStatus = "Rejected";
                 e.FailureCode = failure;
             }
             else if (attempt!.Status == "Succeeded" || attempt.ReconciliationStatus == "PendingReview")
@@ -180,9 +244,32 @@ public sealed class PaymentReconciliationService(AppDbContext db, TimeProvider c
             }
             else if (incoming.Type != "Succeeded")
             {
-                if (incoming.Type != "Pending" || attempt.Status is "Created" or "Pending") attempt.Status = incoming.Type;
-                attempt.UpdatedAtUtc = now;
+                // B-44: terminal attempts never flip; Pending never downgrades.
+                if (attempt.Status is "Created" or "Pending")
+                {
+                    if (incoming.Type != "Pending") { attempt.Status = incoming.Type; attempt.FailureCode = incoming.Type.ToLowerInvariant(); }
+                    attempt.UpdatedAtUtc = now;
+                }
                 e.ProcessingStatus = "Processed";
+            }
+            else if (attempt.Status is "Failed" or "Cancelled")
+            {
+                // B-44: success arriving after a terminal failure (a second checkout
+                // may already exist) is reconciliation, not silent settlement.
+                attempt.Status = "RequiresReconciliation";
+                attempt.ReconciliationStatus = "PendingReview";
+                attempt.FailureCode = "succeeded_after_terminal";
+                attempt.ProviderTransactionReference = incoming.TransactionReference;
+                attempt.UpdatedAtUtc = now;
+                e.ProcessingStatus = "RequiresReconciliation";
+                e.FailureCode = "succeeded_after_terminal";
+                audit.RecordSystem(AuditActions.PaymentReconciliationRequired, "PaymentAttempt",
+                    attempt.Id.ToString(), AuditOutcomes.Failure,
+                    new Dictionary<string, object?>
+                    {
+                        ["appointmentId"] = attempt.AppointmentID,
+                        ["amount"] = Money.Major(attempt.AmountMinor),
+                    });
             }
             else
             {
@@ -218,7 +305,8 @@ public sealed class PaymentReconciliationService(AppDbContext db, TimeProvider c
                     payment.PaymentStatusID = Lookup.PayPaid;
                     payment.PaidAt = now;
                     payment.UpdatedAt = now;
-                    payment.TransactionReference = attempt.IdempotencyKey; // Existing API reference/replay compatibility.
+                    payment.TransactionReference = incoming.TransactionReference; // B-14 provider reference
+                    payment.RefundedAmount = 0; // B-44 placeholder reuse resets refund state
                     if (a.BookingStatusID == Lookup.Pending)
                     {
                         a.BookingStatusID = Lookup.Confirmed;
@@ -242,7 +330,7 @@ public sealed class PaymentReconciliationService(AppDbContext db, TimeProvider c
             await tx.CommitAsync(ct);
             return e;
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex) || DbErrors.IsTransientConflict(ex))
         {
             // Same normalized provider event can arrive concurrently. The unique inbox key makes
             // the committed winner authoritative; return it as an idempotent replay.

@@ -1,9 +1,31 @@
+export type Role = 'Patient' | 'Doctor' | 'Receptionist' | 'PlatformAdmin';
+
 export interface UserInfo {
   id: number;
   fullName: string;
   email: string;
   roles: string[];
+  mustChangePassword?: boolean;
+  phone?: string;
 }
+
+/** Login/register/demo response: session lives in the HttpOnly cookie, no token in body. */
+export interface AuthResponse {
+  user: UserInfo;
+}
+
+export type AppointmentStatus =
+  | 'Pending' | 'Confirmed' | 'CheckedIn' | 'InConsultation'
+  | 'Completed' | 'Cancelled' | 'NoShow' | 'Rescheduled';
+export type QueueStatus = 'NotStarted' | 'Open' | 'Paused' | 'Closed';
+export type QueueEntryStatus =
+  | 'Waiting' | 'Called' | 'InConsultation' | 'Completed' | 'Cancelled' | 'NoShow' | 'Skipped';
+export type PaymentStatus =
+  | 'Pending' | 'Paid' | 'Failed' | 'Cancelled' | 'Refunded' | 'PartiallyRefunded';
+export type FollowUpStatus =
+  | 'Scheduled' | 'NeedsScheduling' | 'NeedsRescheduling'
+  | 'MissedAppointment' | 'Completed' | 'Cancelled';
+export type DisplayDeviceStatus = 'Pending' | 'Active' | 'Expired' | 'Revoked';
 
 export interface DoctorCard {
   doctorId: number;
@@ -75,10 +97,10 @@ export interface Appointment {
   durationMinutes: number;
   price: number;
   queueNumber: number | null;
-  status: string;
+  status: AppointmentStatus;
   paymentId: number | null;
   paymentMethod: string | null;
-  paymentStatus: string | null;
+  paymentStatus: PaymentStatus | null;
   paid: boolean;
   hasCapturedFunds: boolean;
   paymentAmount: number | null;
@@ -104,7 +126,7 @@ export interface Appointment {
 
 export interface DoctorQueuePatient {
   appointmentId: number; patientId: number; clinicId: number; patientName: string; clinicName: string;
-  startMinutes: number; ticketNumber: number; entryStatus: string;
+  startMinutes: number; ticketNumber: number; entryStatus: QueueEntryStatus;
 }
 
 export interface DoctorWorkspaceOverview {
@@ -112,8 +134,8 @@ export interface DoctorWorkspaceOverview {
   date: string;
   appointments: {
     appointmentId: number; patientId: number; clinicId: number; patientName: string; clinicName: string;
-    date: string; startMinutes: number; status: string; queueNumber: number | null;
-    queueEntryStatus: string | null;
+    date: string; startMinutes: number; status: AppointmentStatus; queueNumber: number | null;
+    queueEntryStatus: QueueEntryStatus | null;
   }[];
   queue: { current: DoctorQueuePatient | null; next: DoctorQueuePatient[] };
   followUps: { patientName: string; patientId: number; item: DoctorFollowUp }[];
@@ -125,7 +147,7 @@ export interface DoctorFollowUp {
   id: number; caseId: number | null; patientId: number; doctorId: number; clinicId: number;
   sourceAppointmentId: number; bookedAppointmentId: number | null;
   lastMissedAppointmentId?: number | null; lastMissedAtUtc?: string | null; lastMissedKind?: string | null;
-  dueAtUtc: string; plan: string; status: string; isMissed?: boolean; isOverdue: boolean;
+  dueAtUtc: string; plan: string; status: FollowUpStatus; isMissed?: boolean; isOverdue: boolean;
   createdAtUtc: string; updatedAtUtc: string;
 }
 
@@ -145,14 +167,14 @@ export interface DoctorTimeline {
 }
 
 export interface QueueWaitEstimate {
-  queueStatus: string;
-  entryStatus: string;
+  queueStatus: QueueStatus;
+  entryStatus: QueueEntryStatus;
   ticketNumber: number;
   patientsAhead: number;
   minWaitMinutes: number | null;
   expectedWaitMinutes: number | null;
   maxWaitMinutes: number | null;
-  confidence: 'high' | 'low' | 'none' | string;
+  confidence: 'high' | 'low' | 'none';
   generatedAtUtc: string;
   queueVersion: number;
   timezone: string;
@@ -161,7 +183,7 @@ export interface QueueWaitEstimate {
 export interface QueueEntrySnapshot {
   id: number;
   ticketNumber: number;
-  status: string;
+  status: QueueEntryStatus;
   appointmentId: number;
   joinedAtUtc: string;
   waitEstimate: QueueWaitEstimate;
@@ -170,7 +192,7 @@ export interface QueueEntrySnapshot {
 export interface QueueSnapshot {
   id: number;
   doctorSessionId: number;
-  status: string;
+  status: QueueStatus;
   version: number;
   queueVersion: number;
   nextTicketNumber: number;
@@ -183,13 +205,13 @@ export interface QueueSnapshot {
 export interface QueueDisplaySnapshot {
   sessionId: number;
   queueVersion: number;
-  queueStatus: string;
+  queueStatus: QueueStatus;
   updatedAtUtc: string;
   clinicName: string;
   doctorName: string;
   roomLabel: string | null;
   currentTicketNumber: number | null;
-  currentEntryStatus: string | null;
+  currentEntryStatus: QueueEntryStatus | null;
   upcomingTicketNumbers: number[];
 }
 
@@ -201,7 +223,7 @@ export interface QueueDisplayDeviceRow {
   expiresAtUtc: string | null;
   revokedAtUtc: string | null;
   lastSeenAtUtc: string | null;
-  status: 'Pending' | 'Active' | 'Expired' | 'Revoked' | string;
+  status: DisplayDeviceStatus;
 }
 
 export interface DisplayPairingCreated {
@@ -216,6 +238,23 @@ export interface PatientProfile {
   fullName: string;
   relationshipType: string | null;
   phone: string | null;
+}
+
+export interface PatientHistory {
+  patients: PatientProfile[];
+  patient: PatientProfile | null;
+  encounters: {
+    appointmentId: number; date: string; startMinutes: number; doctorName: string;
+    clinicName: string; reason: string | null; status: string;
+  }[];
+  notes: {
+    appointmentId: number; body: string; finalizedAtUtc: string;
+    addenda: { body: string; createdAtUtc: string }[];
+  }[];
+  followUps: {
+    id: number; dueAtUtc: string; plan: string; status: string; doctorName: string;
+    clinicName: string; bookedAppointmentId: number | null;
+  }[];
 }
 
 export interface AppNotification {
@@ -395,9 +434,9 @@ export interface PaymentRow {
   clinicName: string | null;
   date: string | null;
   startMinutes: number;
-  appointmentStatus: string | null;
+  appointmentStatus: AppointmentStatus | null;
   method: string | null;
-  status: string;
+  status: PaymentStatus;
   amount: number;
   refundedAmount: number;
   refundableAmount: number;
@@ -503,44 +542,163 @@ export interface AuditLogsResponse {
   items: AuditLogItem[];
 }
 
-const TOKEN_KEY = 'ehgezly-token';
+// ----- Session transport: HttpOnly cookie `ehgezly-auth` set by the server (H1). -----
+// No token is ever stored in localStorage/sessionStorage or read by JS. Every
+// request sends same-origin credentials plus the CSRF header the server requires
+// for cookie-authenticated mutations.
 
-export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
-export function setToken(token: string | null) {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
+export class ApiError extends Error {
+  status: number;
+  code: string;
+  constructor(code: string, status: number) {
+    super(code);
+    this.name = 'ApiError';
+    this.code = code;
+    this.status = status;
+  }
 }
 
-export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const token = getToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(path, { ...options, headers });
-  const data = await res.json().catch(() => ({}));
+type UnauthorizedHandler = () => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+/** App registers the central 401 handler (clear user state, show login, toast) (H2). */
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
+export interface ApiOptions extends RequestInit {
+  /** Per-request timeout; default 30s (M2). */
+  timeoutMs?: number;
+  /** Bootstrap/auth calls handle 401 themselves and must not trigger the central handler. */
+  suppressUnauthorizedHandler?: boolean;
+}
+
+const DEFAULT_TIMEOUT_MS = 30000;
+
+async function requestJson<T>(path: string, options: ApiOptions): Promise<T> {
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, suppressUnauthorizedHandler, signal, ...init } = options;
+  const headers = new Headers(init.headers);
+  headers.set('X-EhGezly-Client', 'web');
+  const hasBody = init.body != null && init.body !== '';
+  if (hasBody && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  const onCallerAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...init,
+      headers,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+  } catch (e) {
+    if (timedOut) throw new ApiError('timeout', 0);
+    if (e instanceof DOMException && e.name === 'AbortError') throw e;
+    throw new ApiError('network_error', 0);
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onCallerAbort);
+  }
+
+  if (res.status === 204) return undefined as T;
+  const data: unknown = await res.json().catch(() => null);
   if (!res.ok) {
-    const msg =
-      (data as { error?: string }).error ??
-      Object.values((data as { errors?: Record<string, string[]> }).errors ?? {})
-        .flat()
-        .join(' ') ??
-      `Request failed (${res.status})`;
-    throw new Error(msg || `Request failed (${res.status})`);
+    const record = (data && typeof data === 'object') ? data as Record<string, unknown> : {};
+    const code = typeof record.code === 'string' && record.code
+      ? record.code
+      : typeof record.error === 'string' && record.error
+        ? record.error
+        : res.status === 401 ? 'unauthorized'
+          : res.status === 403 ? 'forbidden'
+            : res.status === 404 ? 'not_found'
+              : 'request_failed';
+    if (res.status === 401 && !suppressUnauthorizedHandler) unauthorizedHandler?.();
+    throw new ApiError(code, res.status);
   }
   return data as T;
 }
 
-export const post = <T,>(path: string, body: unknown) =>
-  api<T>(path, { method: 'POST', body: JSON.stringify(body) });
+export function api<T>(path: string, options: ApiOptions = {}): Promise<T> {
+  return requestJson<T>(path, options);
+}
 
-export const put = <T,>(path: string, body: unknown) =>
-  api<T>(path, { method: 'PUT', body: JSON.stringify(body) });
+export const post = <T,>(path: string, body: unknown, options: ApiOptions = {}) =>
+  api<T>(path, { ...options, method: 'POST', body: JSON.stringify(body) });
 
-export const del = <T,>(path: string) =>
-  api<T>(path, { method: 'DELETE' });
+export const put = <T,>(path: string, body: unknown, options: ApiOptions = {}) =>
+  api<T>(path, { ...options, method: 'PUT', body: JSON.stringify(body) });
 
-// ----- Round 6E: waiting-room display credential storage and REST helpers -----
+export const del = <T,>(path: string, options: ApiOptions = {}) =>
+  api<T>(path, { ...options, method: 'DELETE' });
+
+// ----- Runtime validation at critical boundaries (M14) -----
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+export function parseUserInfo(data: unknown): UserInfo {
+  if (!isRecord(data)
+    || typeof data.id !== 'number'
+    || typeof data.fullName !== 'string'
+    || typeof data.email !== 'string'
+    || !Array.isArray(data.roles)
+    || !data.roles.every((r) => typeof r === 'string')) {
+    throw new ApiError('invalid_response', 0);
+  }
+  return {
+    id: data.id,
+    fullName: data.fullName,
+    email: data.email,
+    roles: data.roles as string[],
+    mustChangePassword: data.mustChangePassword === true,
+    phone: typeof data.phone === 'string' ? data.phone : undefined,
+  };
+}
+
+export function parseAuthResponse(data: unknown): AuthResponse {
+  if (!isRecord(data)) throw new ApiError('invalid_response', 0);
+  return { user: parseUserInfo(data.user) };
+}
+
+/** Bootstrap: 401 = logged out; network/timeout errors propagate so the UI can retry. */
+export async function fetchMe(): Promise<UserInfo> {
+  const data = await api<unknown>('/api/me', { suppressUnauthorizedHandler: true });
+  return parseUserInfo(data);
+}
+
+export function parseQueueSnapshot(data: unknown): QueueSnapshot {
+  if (!isRecord(data)
+    || typeof data.doctorSessionId !== 'number'
+    || typeof data.queueVersion !== 'number'
+    || typeof data.status !== 'string'
+    || !Array.isArray(data.entries)) {
+    throw new ApiError('invalid_response', 0);
+  }
+  return data as unknown as QueueSnapshot;
+}
+
+export function parseDisplaySnapshot(data: unknown): QueueDisplaySnapshot {
+  if (!isRecord(data)
+    || typeof data.sessionId !== 'number'
+    || typeof data.queueVersion !== 'number'
+    || typeof data.queueStatus !== 'string'
+    || !Array.isArray(data.upcomingTicketNumbers)) {
+    throw new ApiError('invalid_response', 0);
+  }
+  return data as unknown as QueueDisplaySnapshot;
+}
+
+// ----- Round 6E: waiting-room display session metadata and REST helpers -----
 // Only non-secret display session metadata is held here. Credential: same-origin HttpOnly cookie.
 let displayAuthMemory: DisplayAuthState | null = null;
 
@@ -557,33 +715,30 @@ export function setDisplayAuth(auth: DisplayAuthState | null): void {
   displayAuthMemory = auth;
 }
 
-/** Error carrying the HTTP status; never includes credentials or request headers. */
-export class DisplayApiError extends Error {
-  status: number;
+/** Display errors share the unified ApiError shape (status + code). */
+export class DisplayApiError extends ApiError {
   constructor(message: string, status: number) {
-    super(message);
+    super(message, status);
     this.name = 'DisplayApiError';
-    this.status = status;
   }
 }
 
-/** Display-only REST request. It sends same-origin cookies, never staff/patient bearer auth. */
+/** Display-only REST request: same-origin cookie, CSRF header, timeout; never a staff credential. */
 export async function displayRequest<T>(
   path: string,
-  options: RequestInit = {},
+  options: ApiOptions = {},
 ): Promise<T> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const res = await fetch(path, { ...options, headers, cache: 'no-store', credentials: 'same-origin' });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const msg = (data as { error?: string }).error ?? `Request failed (${res.status})`;
-    throw new DisplayApiError(msg, res.status);
+  try {
+    return await requestJson<T>(path, { ...options, suppressUnauthorizedHandler: true });
+  } catch (e) {
+    if (e instanceof ApiError) throw new DisplayApiError(e.code, e.status);
+    throw e;
   }
-  return data as T;
 }
 
-export function fetchDisplaySnapshot(): Promise<QueueDisplaySnapshot> {
-  return displayRequest<QueueDisplaySnapshot>('/api/display/snapshot', { method: 'GET' });
+export async function fetchDisplaySnapshot(): Promise<QueueDisplaySnapshot> {
+  const data = await displayRequest<unknown>('/api/display/snapshot', { method: 'GET' });
+  return parseDisplaySnapshot(data);
 }
 
 // ----- Round 7B: longitudinal case management, follow-up reconciliation, safe handoffs -----

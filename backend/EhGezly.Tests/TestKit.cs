@@ -8,6 +8,10 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
+using EhGezly.Api.Services;
 
 namespace EhGezly.Tests;
 
@@ -24,7 +28,9 @@ public sealed class TestDb : IDisposable
         var options = new DbContextOptionsBuilder<AppDbContext>().UseSqlite(_connection).Options;
         Db = new AppDbContext(options);
         Db.Database.Migrate(); // schema comes only from EF Core migrations (Round 3 Task C)
-        Seed.RunAsync(Db).GetAwaiter().GetResult();
+        // EF SQLite table rebuilds drop triggers; the app re-installs them on startup.
+        DatabaseMigrator.EnsureTriggersAsync(Db).GetAwaiter().GetResult();
+        Seed.RunAsync(Db, includeDemoData: true, demoPassword: TestKit.DemoPassword, isDevelopment: true).GetAwaiter().GetResult();
         Db.ChangeTracker.Clear();
     }
 
@@ -56,7 +62,8 @@ public sealed class FileTestDb : IDisposable
             .Options;
         using var db = NewContext();
         db.Database.Migrate(); // schema comes only from EF Core migrations (Round 3 Task C)
-        Seed.RunAsync(db).GetAwaiter().GetResult();
+        DatabaseMigrator.EnsureTriggersAsync(db).GetAwaiter().GetResult();
+        Seed.RunAsync(db, includeDemoData: true, demoPassword: TestKit.DemoPassword, isDevelopment: true).GetAwaiter().GetResult();
     }
 
     public AppDbContext NewContext()
@@ -69,7 +76,7 @@ public sealed class FileTestDb : IDisposable
     public void Dispose()
     {
         foreach (var db in _contexts) db.Dispose();
-        SqliteConnection.ClearAllPools();
+        using (var pool = new SqliteConnection($"Data Source={Path}")) SqliteConnection.ClearPool(pool);
         foreach (var suffix in new[] { "", "-wal", "-shm" })
         {
             try { File.Delete(Path + suffix); } catch { /* best effort temp cleanup */ }
@@ -79,6 +86,9 @@ public sealed class FileTestDb : IDisposable
 
 public static class TestKit
 {
+    /// <summary>Test-only demo seed password (production code has no demo password constant;
+    /// demo users are seeded only in Development with Demo:Password configured).</summary>
+    public const string DemoPassword = "TestOnly-Demo!Pass#2026";
     // Seeded user IDs (insertion order in Seed.RunAsync).
     public const int AdminUserId = 1, PatientUserId = 2, ReceptionUserId = 3, DoctorUserId = 4;
     public const int PatientSelfId = 1, PatientSonId = 2;
@@ -91,8 +101,28 @@ public static class TestKit
             ["Jwt:Key"] = "test-only-signing-key-for-ehg ezly-unit-tests-0123456789-abcdefghijklmnopqrstuvwxyz",
             ["Jwt:Issuer"] = "EhGezly",
             ["Jwt:Audience"] = "EhGezly",
-            ["DemoMode"] = "true"
+            ["DemoMode"] = "true",
+            ["Demo:Password"] = DemoPassword
         }).Build();
+
+    /// <summary>RequestServices for direct-controller tests: controllers fail closed when
+    /// payment options are absent (B-42), so tests supply Development-shaped options/config.</summary>
+    private static readonly IServiceProvider TestServices = new ServiceCollection()
+        .AddSingleton<IOptions<PaymentGatewayOptions>>(Options.Create(
+            new PaymentGatewayOptions { Provider = "Simulated", OnlineEnabled = true }))
+        .AddSingleton<IConfiguration>(Config())
+        .AddSingleton<IHostEnvironment>(new TestHostEnvironment())
+        .AddSingleton(TimeProvider.System)
+        .BuildServiceProvider();
+
+    private sealed class TestHostEnvironment : IHostEnvironment
+    {
+        public string EnvironmentName { get; set; } = Environments.Development;
+        public string ApplicationName { get; set; } = "EhGezly.Tests";
+        public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
+        public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } =
+            new Microsoft.Extensions.FileProviders.NullFileProvider();
+    }
 
     public static T As<T>(T controller, int userId, params string[] roles) where T : ControllerBase
     {
@@ -102,9 +132,22 @@ public static class TestKit
         {
             HttpContext = new DefaultHttpContext
             {
-                User = new ClaimsPrincipal(new ClaimsIdentity(claims, "test"))
+                User = new ClaimsPrincipal(new ClaimsIdentity(claims, "test")),
+                RequestServices = TestServices
             }
         };
+        controller.HttpContext.Request.Headers["X-EhGezly-Client"] = "web";
+        controller.HttpContext.Request.Headers["X-Auth-Mode"] = "bearer";
+        return controller;
+    }
+
+    /// <summary>Attach a bare HttpContext (CSRF/bearer headers, loopback) to a controller
+    /// constructed directly in tests.</summary>
+    public static T WithHttp<T>(T controller) where T : ControllerBase
+    {
+        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { RequestServices = TestServices } };
+        controller.HttpContext.Request.Headers["X-EhGezly-Client"] = "web";
+        controller.HttpContext.Request.Headers["X-Auth-Mode"] = "bearer";
         return controller;
     }
 
@@ -112,10 +155,16 @@ public static class TestKit
     {
         var status = result switch
         {
+            ForbidResult => 403,
+            UnauthorizedResult => 401,
+            NotFoundResult => 404,
+            BadRequestResult => 400,
+            ConflictResult => 409,
+            NoContentResult => 204,
             ObjectResult o => o.StatusCode ?? 200,
             StatusCodeResult s => s.StatusCode,
-            ForbidResult => 403,
-            _ => 200
+            _ => throw new InvalidOperationException(
+                $"TestKit.Result cannot map {result.GetType().Name}; extend the mapping explicitly instead of assuming 200.")
         };
         if (result is ObjectResult obj && obj.Value is not null)
         {
@@ -127,17 +176,46 @@ public static class TestKit
         return (status, null);
     }
 
+    /// <summary>Minimal demo-shaped rows via raw SQL using only baseline columns, for
+    /// migration-upgrade tests that seed on an intermediate schema where the current EF
+    /// model has columns that do not exist yet.</summary>
+    public static async Task SeedLegacyDemoRowsAsync(AppDbContext db)
+    {
+        await db.Database.ExecuteSqlRawAsync("""
+            INSERT INTO BookingStatuses (BookingStatusID, StatusName, SortOrder, IsActive) VALUES (2, 'Confirmed', 2, 1);
+            INSERT INTO Users (UserID, FullName, Phone, Email, PasswordHash, IsActive, EmailConfirmed, PhoneConfirmed, CreatedAt) VALUES
+              (1, 'Admin', '01000000001', 'admin@ehgezly.local', 'x', 1, 0, 0, '2026-01-01'),
+              (2, 'Patient', '01000000002', 'patient@ehgezly.local', 'x', 1, 0, 0, '2026-01-01'),
+              (4, 'Doctor', '01000000004', 'doctor@ehgezly.local', 'x', 1, 0, 0, '2026-01-01');
+            INSERT INTO Specializations (SpecializationID, Name, IsActive, CreatedAt) VALUES (1, 'Cardiology', 1, '2026-01-01');
+            INSERT INTO Clinics (ClinicID, Name, Address, IsActive, CreatedAt) VALUES (1, 'Clinic', 'Cairo', 1, '2026-01-01');
+            INSERT INTO Doctors (DoctorID, UserID, SpecializationID, IsActive, CreatedAt) VALUES (1, 4, 1, 1, '2026-01-01');
+            INSERT INTO DoctorClinics (DoctorID, ClinicID, ConsultationPrice, ConsultationDurationMinutes, IsActive, CreatedAt)
+              VALUES (1, 1, '450.0', 30, 1, '2026-01-01');
+            INSERT INTO Patients (PatientID, OwnerUserID, FullName, RelationshipType, Phone, IsActive, CreatedAt)
+              VALUES (1, 2, 'Patient', 'Self', '01000000002', 1, '2026-01-01');
+            INSERT INTO DoctorSessions (SessionID, DoctorID, ClinicID, ScheduleID, SessionDate, StartTime, EndTime, MaxPatients, IsActive, CreatedAt)
+              VALUES (1, 1, 1, NULL, '2099-01-01', '09:00:00', '21:00:00', 24, 1, '2026-01-01');
+            """);
+        db.ChangeTracker.Clear();
+    }
+
+    public static PaymentGatewayResolver TestGateways() => new(new SimulatedPaymentGateway(),
+        Options.Create(new PaymentGatewayOptions { Provider = "Simulated", OnlineEnabled = true }));
+
     public static AppointmentsController Appointments(AppDbContext db, int userId, params string[] roles) =>
-        As(new AppointmentsController(db), userId, roles);
-    public static PublicController Public(AppDbContext db) => new(db);
-    public static AuthController Auth(AppDbContext db) => new(db, Config());
+        As(new AppointmentsController(db, null,
+            new PaymentService(db, TestGateways(), TimeProvider.System)), userId, roles);
+    public static PublicController Public(AppDbContext db) => WithHttp(new PublicController(db));
+    public static AuthController Auth(AppDbContext db) => WithHttp(new AuthController(db, Config()));
     public static AdminController Admin(AppDbContext db) => As(new AdminController(db), AdminUserId, "PlatformAdmin");
     public static AdminExtrasController AdminExtras(AppDbContext db) =>
         As(new AdminExtrasController(db), AdminUserId, "PlatformAdmin");
     public static AdminSchedulesController AdminSchedules(AppDbContext db) =>
         As(new AdminSchedulesController(db), AdminUserId, "PlatformAdmin");
     public static AdminPaymentsController AdminPayments(AppDbContext db) =>
-        As(new AdminPaymentsController(db), AdminUserId, "PlatformAdmin");
+        As(new AdminPaymentsController(db, null,
+            new PaymentRefundService(db, TestGateways(), TimeProvider.System)), AdminUserId, "PlatformAdmin");
     public static SchedulesController Schedules(AppDbContext db, int userId, params string[] roles) =>
         As(new SchedulesController(db), userId, roles);
 }

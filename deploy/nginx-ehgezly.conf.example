@@ -1,8 +1,21 @@
-# Include this file from nginx's http {} context. Placeholder template: replace
-# app.example.invalid, TLS certificate paths, and confirm the API listens on 127.0.0.1:5080.
-# Log $uri only (never $request_uri or $request), so access_token, reset tokens and display
-# pairing codes in query strings are never written to access logs. Do not log request bodies,
-# Authorization headers, or cookies.
+# Include this file from nginx's http {} context. Placeholder template.
+#
+# REQUIRED TLS STEP — this template will NOT pass `nginx -t` on 443 until you:
+#   1. Replace app.example.invalid with the real domain (DNS must point here).
+#   2. Obtain certificates, e.g. certbot:
+#        certbot certonly --webroot -w /var/www/acme -d app.example.invalid
+#      (or your host's certificate manager / ACME client of choice).
+#   3. Uncomment ssl_certificate / ssl_certificate_key below and point them at
+#      the issued fullchain/privkey (privkey mode 0600, root-owned).
+#   4. Run `nginx -t` and only then reload. Set up automatic renewal + reload hook.
+# TLS domain/certificates are an operator input; none are bundled in this repo.
+#
+# Topology: nginx on the host, API on 127.0.0.1:5080, API configured with
+# ForwardedHeaders__KnownProxies__0=127.0.0.1. For the compose topology use the
+# Caddy proxy service instead (see docker-compose.prod.example.yml header).
+#
+# Log $uri only (never $request_uri or $request), so tokens/codes in query strings
+# are never written to access logs. Do not log bodies, Authorization, or cookies.
 log_format ehgezly_safe '$remote_addr $request_method $uri $status $body_bytes_sent';
 map $http_upgrade $ehgezly_connection_upgrade {
     default upgrade;
@@ -12,7 +25,9 @@ map $http_upgrade $ehgezly_connection_upgrade {
 server {
     listen 80;
     server_name app.example.invalid;
-    return 301 https://$host$request_uri;
+    # Drop the query string on the HTTP->HTTPS redirect so a token that arrived
+    # over plain HTTP is not preserved/replayed into logs and history.
+    return 301 https://$host$uri;
 }
 
 server {
@@ -20,19 +35,33 @@ server {
     server_name app.example.invalid;
     server_tokens off;
 
-    # TLS certificate directives are supplied by the host's certificate manager.
+    # TLS certificate directives — REQUIRED, see header. Uncomment after issuing:
     # ssl_certificate     /etc/ssl/ehgezly/fullchain.pem;
     # ssl_certificate_key /etc/ssl/ehgezly/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:EhGezlySSL:10m;
+    ssl_session_timeout 1d;
+    # Enable once certificates + chain are verified:
+    # ssl_stapling on;
+    # ssl_stapling_verify on;
+    # resolver 1.1.1.1 8.8.8.8 valid=300s;
+    # resolver_timeout 5s;
 
     client_max_body_size 2m;
     access_log /var/log/nginx/ehgezly-access.log ehgezly_safe;
 
-    # API already emits CSP, HSTS, X-Content-Type-Options and other security headers.
-    # Keep X-Content-Type-Options here as defense in depth.
+    # The API emits CSP; do not add a second Content-Security-Policy here
+    # (browsers intersect multiple CSP headers). HSTS/frame/nosniff are repeated
+    # as defense in depth. Note: add_header in a location block replaces these,
+    # so locations below repeat the set.
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
 
-    # WebSockets for SignalR. Only these paths use Connection: upgrade.
+    # WebSockets / long-polling for SignalR. Only these paths use Connection: upgrade.
     location /hubs/ {
         proxy_pass http://127.0.0.1:5080;
         proxy_http_version 1.1;
@@ -42,8 +71,13 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $ehgezly_connection_upgrade;
-        proxy_read_timeout 75s;
-        proxy_send_timeout 75s;
+        # SignalR connections are long-lived; 75s defaults cut idle sockets.
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
     }
 
     location / {
@@ -56,6 +90,7 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header Upgrade "";
         proxy_set_header Connection "";
-        proxy_read_timeout 75s;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
     }
 }

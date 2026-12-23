@@ -1,5 +1,9 @@
 # Round 6C/6D — Queue wait estimates and dashboards
 
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
+
 ## Estimate behavior and formula
 
 The estimate is operational guidance, not a promise or a guaranteed appointment time. It is computed when a queue REST snapshot is read and is never persisted. Every response includes `queueVersion`, `generatedAtUtc` (UTC), and timezone `Africa/Cairo`.

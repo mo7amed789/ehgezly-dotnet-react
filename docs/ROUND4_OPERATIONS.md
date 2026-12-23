@@ -1,4 +1,8 @@
-﻿# EhGezly Round 4 Operations — Notifications and Email
+# EhGezly Round 4 Operations — Notifications and Email
+
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
 
 ## Scope
 

@@ -10,7 +10,7 @@ namespace EhGezly.Api.Controllers;
 public sealed class CheckoutInput
 {
     [Range(1, int.MaxValue)] public int AppointmentId { get; set; }
-    [Required, StringLength(100, MinimumLength = 1)] public string IdempotencyKey { get; set; } = "";
+    [Required, StringLength(100, MinimumLength = 8)] public string IdempotencyKey { get; set; } = "";
 }
 
 [ApiController, Route("api/payments"), Authorize(Roles = "Patient")]
@@ -21,7 +21,8 @@ public sealed class PatientPaymentsController(AppDbContext db, PaymentService pa
     {
         try
         {
-            var attempt = await payments.CreateCheckoutAsync(input.AppointmentId, CurrentUser.Id(User), input.IdempotencyKey, ct);
+            var attempt = await payments.CreateCheckoutAsync(input.AppointmentId, CurrentUser.Id(User), input.IdempotencyKey, ct,
+                AuditService.ForHttp(db, HttpContext));
             return Ok(View(attempt));
         }
         catch (ApiException ex) { return StatusCode(ex.Status, new { error = ex.Message }); }
@@ -35,10 +36,11 @@ public sealed class PatientPaymentsController(AppDbContext db, PaymentService pa
         return attempt is null ? NotFound() : Ok(View(attempt));
     }
 
+    // Low-9: patient view hides provider/failure/reconciliation internals.
     private static object View(Models.PaymentAttempt a) => new
     {
-        attemptId = a.Id, a.AppointmentID, a.Provider, a.Status, a.Purpose, a.AmountMinor, a.Currency,
-        checkoutUrl = (string?)null, a.ExpiresAtUtc, a.ReconciliationStatus, a.FailureCode
+        attemptId = a.Id, a.AppointmentID, a.Status, a.Purpose, a.AmountMinor, a.Currency,
+        checkoutUrl = (string?)null, a.ExpiresAtUtc
     };
 }
 
@@ -46,8 +48,23 @@ public sealed class PatientPaymentsController(AppDbContext db, PaymentService pa
 public sealed class ClinicPaymentPoliciesController(AppDbContext db, ClinicPaymentPolicyService policies) : ControllerBase
 {
     [HttpGet]
-    public async Task<IActionResult> List(int clinicId) => Ok(await db.ClinicPaymentPolicies.AsNoTracking()
-        .Where(x => x.ClinicID == clinicId).OrderByDescending(x => x.Version).ToListAsync());
+    public async Task<IActionResult> List(int clinicId)
+    {
+        if (!await db.Clinics.AnyAsync(c => c.ClinicID == clinicId))
+            return NotFound(new { error = "clinic_not_found" });
+        var (skip, take) = Pagination.From(HttpContext);
+        var q = db.ClinicPaymentPolicies.AsNoTracking().Where(x => x.ClinicID == clinicId);
+        Pagination.SetTotal(HttpContext, await q.CountAsync());
+        var rows = await q.OrderByDescending(x => x.Version).Skip(skip).Take(take)
+            .Select(x => new
+            {
+                id = x.Id, clinicId = x.ClinicID, collectionModel = x.CollectionModel,
+                depositCalculationType = x.DepositCalculationType, fixedDepositMinor = x.FixedDepositMinor,
+                currency = x.Currency, cashBookingEnabled = x.CashBookingEnabled,
+                onlineBookingEnabled = x.OnlineBookingEnabled, version = x.Version, isActive = x.IsActive
+            }).ToListAsync();
+        return Ok(rows);
+    }
 
     [HttpPost]
     public async Task<IActionResult> Create(int clinicId, PaymentPolicyInput input, CancellationToken ct)

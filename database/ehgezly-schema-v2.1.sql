@@ -1,4 +1,14 @@
 /* ============================================================
+   HISTORICAL REFERENCE ONLY - DO NOT RUN.
+   This is the original V2.1 design specification (22 tables,
+   SQL Server dialect). The shipped schema is SQLite, owned
+   exclusively by EF Core migrations in
+   backend/EhGezly.Api/Data/Migrations (44+ tables). Running
+   this file builds an incomplete, incompatible database.
+   Kept only to trace design intent (checks/uniques) that the
+   EF model mirrors.
+   ============================================================ */
+/* ============================================================
    Eh Gezly - Database Design Specification v2.1 (SQL Server)
    Doctor-linked appointments, schedules + exceptions + sessions,
    per-doctor-clinic pricing, family patients, Roles/UserRoles,

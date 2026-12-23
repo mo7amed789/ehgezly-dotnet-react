@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   api, post,
   type Availability, type CaseDetail, type DoctorFollowUp, type DoctorTimeline,
@@ -15,9 +15,12 @@ import {
 export function useFollowUpPresets(): FollowUpPreset[] {
   const [presets, setPresets] = useState<FollowUpPreset[]>([]);
   useEffect(() => {
-    void api<FollowUpPresetsResponse>('/api/doctor-workspace/follow-ups/presets')
+    const abort = new AbortController();
+    void api<FollowUpPresetsResponse>('/api/doctor-workspace/follow-ups/presets',
+      { signal: abort.signal })
       .then((r) => setPresets(r.presets))
       .catch(() => { /* keep local fallback empty */ });
+    return () => abort.abort();
   }, []);
   return presets;
 }
@@ -29,7 +32,7 @@ export function presetKeyLabel(key: string, t: Dict): string {
     case 'plus2w': return t.preset2w;
     case 'plus1m': return t.preset1m;
     case 'plus3m': return t.preset3m;
-    default: return key;
+    default: return t.unknownStatus;
   }
 }
 
@@ -94,7 +97,7 @@ export function PreVisitBriefCard({ t, lang, patientId, refreshToken }: {
     let active = true;
     setLoading(true); setFailed(false);
     void api<PatientBrief>(`/api/doctor-workspace/patients/${patientId}/brief`)
-      .then((data) => { if (active) setBrief(data); })
+      .then((data) => { if (active && data.patient.id === patientId) setBrief(data); })
       .catch(() => { if (active) { setFailed(true); setBrief(null); } })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
@@ -354,7 +357,7 @@ export function VisitWrapUpPanel({ t, lang, doctorId, clinicId, appointmentId, c
     if (!/^\d+$/.test(caseChoice)) return;
     let active = true;
     void api<CaseDetail>(`/api/doctor-workspace/cases/${caseChoice}`)
-      .then((d) => { if (active) setCaseDetail(d); })
+      .then((d) => { if (active && d.header.caseId === Number(caseChoice)) setCaseDetail(d); })
       .catch(() => { if (active) setCaseDetail(null); });
     return () => { active = false; };
   }, [caseChoice]);

@@ -2,13 +2,19 @@
 // have the same top-level keys. Prints keys present in one but missing in the other.
 // Exit code 1 if anything is missing; 0 when parity is OK.
 //
-// Usage:  node scripts/check-i18n.mjs
-// No external dependencies; reads the TypeScript source without executing it.
+// Usage:  node scripts/check-i18n.mjs   (also wired as `npm run check-i18n` in frontend/)
+// Requires Node >=22.5 (24 LTS recommended). No external dependencies; reads the
+// TypeScript source without executing it.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 5)) {
+  console.error(`Node >=22.5 required (24 LTS recommended); found ${process.versions.node}`);
+  process.exit(1);
+}
 const here = path.dirname(fileURLToPath(import.meta.url));
 const file = path.resolve(here, '..', 'frontend', 'src', 'i18n.ts');
 if (!fs.existsSync(file)) {

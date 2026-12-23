@@ -34,7 +34,7 @@ function queueStateCue(status: string): string {
 function entryStateLabel(status: string | null, t: Dict): string {
   if (status === 'Called') return t.called;
   if (status === 'InConsultation') return t.inConsultation;
-  return status ?? '';
+  return status ? t.unknownStatus : '';
 }
 
 function formatClock(ms: number, lang: Lang): string {
@@ -54,7 +54,7 @@ export default function QueueDisplayPage() {
   const t = dict[lang];
   const [auth, setAuth] = useState<DisplayAuthState | null>(() => getDisplayAuth());
   const authRef = useRef<DisplayAuthState | null>(auth);
-  authRef.current = auth;
+  useEffect(() => { authRef.current = auth; }, [auth]);
   const [data, setData] = useState<QueueDisplaySnapshot | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [notice, setNotice] = useState<'revoked' | 'expired' | null>(null);
@@ -116,8 +116,9 @@ export default function QueueDisplayPage() {
     setNotice(null);
   }, []);
 
-  const onAccessDenied = useCallback((reason: 'revoked' | 'expired') => {
-    void displayRequest<void>('/api/display/session', { method: 'DELETE' }).catch(() => {});
+  const onAccessDenied = useCallback(async (reason: 'revoked' | 'expired') => {
+    // Await the delete so it can never land after a subsequent pairing POST (H5).
+    await displayRequest<void>('/api/display/session', { method: 'DELETE' }).catch(() => {});
     setDisplayAuth(null);
     setAuth(null);
     setData(null);
@@ -135,8 +136,11 @@ export default function QueueDisplayPage() {
   async function submitPair(event: React.FormEvent) {
     event.preventDefault();
     setPairError('');
-    // Drop the previous same-origin session cookie and data before attempting a new pairing.
-    void displayRequest<void>('/api/display/session', { method: 'DELETE' }).catch(() => {});
+    // Drop the previous same-origin session cookie and data before attempting a new
+    // pairing. The DELETE is awaited: if it landed after the pairing POST it would
+    // delete the brand-new session cookie (H5).
+    setPairing(true);
+    await displayRequest<void>('/api/display/session', { method: 'DELETE' }).catch(() => {});
     setDisplayAuth(null);
     setAuth(null);
     setData(null);
@@ -145,9 +149,9 @@ export default function QueueDisplayPage() {
     const normalized = normalizeCode(code);
     if (normalized.length !== 8) {
       setPairError(t.displayInvalidCode);
+      setPairing(false);
       return;
     }
-    setPairing(true);
     try {
       const paired = await displayRequest<DisplayAuthState>(
         '/api/display/session',

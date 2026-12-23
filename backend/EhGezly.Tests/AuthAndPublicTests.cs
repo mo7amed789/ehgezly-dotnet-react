@@ -43,7 +43,7 @@ public class AuthAndPublicTests
         Assert.Equal(200, ok);
 
         // Old password fails, new password works.
-        var (oldLogin, _) = await Result(await Auth(db).Login(new LoginDto { Email = email, Password = Seed.DemoPassword }));
+        var (oldLogin, _) = await Result(await Auth(db).Login(new LoginDto { Email = email, Password = TestKit.DemoPassword }));
         Assert.Equal(401, oldLogin);
         var (newLogin, newBody) = await Result(await Auth(db).Login(new LoginDto { Email = email, Password = "NewPass@1234" }));
         Assert.Equal(200, newLogin);
@@ -62,11 +62,11 @@ public class AuthAndPublicTests
             .Body!.Value.GetProperty("demo").GetProperty("token").GetString();
         Assert.Equal(200, (await Result(await Auth(db).ResetPassword(new ResetPasswordDto
         {
-            Token = token2!, NewPassword = "Third@1234"
+            Token = token2!, NewPassword = "Third@1234Zz9!"
         }))).Status);
         Assert.Equal(400, (await Result(await Auth(db).ResetPassword(new ResetPasswordDto
         {
-            Token = token2!, NewPassword = "Fourth@1234"
+            Token = token2!, NewPassword = "Fourth@1234Zz9!"
         }))).Status);
     }
 

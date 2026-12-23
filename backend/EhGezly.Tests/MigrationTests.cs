@@ -24,10 +24,10 @@ public class MigrationTests
         using var c = new SqliteConnection("Data Source=:memory:");
         await c.OpenAsync();
         using var db = Context(c);
-        Assert.Equal(8, (await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true)).Length);
+        Assert.Equal(db.Database.GetMigrations().Count(), (await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true)).Length);
         Assert.Empty(await db.Users.ToListAsync());
         Assert.Empty(await db.AuditLogs.ToListAsync());
-        await Seed.RunAsync(db);
+        await Seed.RunAsync(db, includeDemoData: true, demoPassword: TestKit.DemoPassword, isDevelopment: true);
         var users = await db.Users.CountAsync();
         var sessions = await db.DoctorSessions.CountAsync();
         await DatabaseMigrator.InitializeAsync(db, false, true);
@@ -63,7 +63,7 @@ public class MigrationTests
         await db.Database.ExecuteSqlRawAsync("INSERT INTO Clinics (ClinicID,Name,Address,IsActive,CreatedAt) VALUES (51,'preserved','address',1,'2026-01-01');");
         await Assert.ThrowsAsync<InvalidOperationException>(() => DatabaseMigrator.ApplyPendingMigrationsAsync(db, false));
         Assert.Single(await db.Database.GetAppliedMigrationsAsync());
-        Assert.Equal(new[] { "20261219112536_Round3AuditLogs", Round4, Round5, Round6, Round6E, Round7A, Round7B },
+        Assert.Equal(db.Database.GetMigrations().Skip(1).ToArray(),
             await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true));
         Assert.Equal(51, (await db.Clinics.SingleAsync()).ClinicID);
     }
@@ -80,7 +80,7 @@ public class MigrationTests
         await Assert.ThrowsAsync<SqliteException>(() => DatabaseMigrator.ApplyPendingMigrationsAsync(db, true));
         Assert.Single(await db.Database.GetAppliedMigrationsAsync());
         await db.Database.ExecuteSqlRawAsync("DROP TABLE AuditLogs;");
-        Assert.Equal(new[] { "20261219112536_Round3AuditLogs", Round4, Round5, Round6, Round6E, Round7A, Round7B },
+        Assert.Equal(db.Database.GetMigrations().Skip(1).ToArray(),
             await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true));
         Assert.Empty(await db.AuditLogs.ToListAsync());
     }

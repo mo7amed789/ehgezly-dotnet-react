@@ -1,5 +1,9 @@
 # Round 6A Final Report — Persistent Clinic Queue Engine
 
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
+
 **Outcome:** Round 6A is implemented and migrated to the Development SQLite database. Appointment lifecycle remains authoritative; persistent queue tickets are issued at check-in. Round 6B realtime delivery and later waiting-time/dashboard/display stages were not started.
 
 ## Requested 24-category completion matrix

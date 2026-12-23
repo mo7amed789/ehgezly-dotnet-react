@@ -24,6 +24,7 @@ export function PatientFollowUpsCard({ t, lang, showToast, refresh }: {
     try {
       const data = await api<{ followUpId: number; slots: FollowUpSlot[] }>(
         `/api/patients/me/follow-ups/${item.followUpId}/slots`);
+      if (data.followUpId !== item.followUpId) return;
       setOpenId(item.followUpId);
       setSlots(data.slots);
       setSelected(null);
@@ -121,6 +122,7 @@ export function ReceptionFollowUpQueue({ t, lang, clinics, showToast, refresh }:
     try {
       const data = await api<{ followUpId: number; slots: FollowUpSlot[] }>(
         `/api/reception/follow-ups/${row.followUpId}/slots`);
+      if (data.followUpId !== row.followUpId) return;
       setOpenId(row.followUpId);
       setSlots(data.slots);
       setSelected(null);

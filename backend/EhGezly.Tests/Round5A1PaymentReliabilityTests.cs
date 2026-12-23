@@ -272,7 +272,9 @@ public sealed partial class Round5A1PaymentReliabilityTests
         var attempt = await new PaymentService(db, Gateway(), TimeProvider.System)
             .CreateCheckoutAsync(id, PatientUserId, "late-payment");
         var appointment = await db.Appointments.SingleAsync(x => x.AppointmentID == id);
+        appointment.CreatedAt = DateTime.UtcNow.AddMinutes(-30);
         appointment.HoldExpiresAt = DateTime.UtcNow.AddMinutes(-1);
+        
         await db.SaveChangesAsync();
         Assert.Equal(1, await SchedulingService.ExpireHoldsAsync(db));
         var rebook = await Result(await Appointments(db, PatientUserId, "Patient").Book(new BookDto

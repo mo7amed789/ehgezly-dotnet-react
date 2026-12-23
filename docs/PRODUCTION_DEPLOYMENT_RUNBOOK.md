@@ -40,35 +40,49 @@ placeholder-only and contain no live secrets:
 | `deploy/ehgezly.service.example` | Hardened systemd unit for `/opt/ehgezly` |
 | `deploy/Caddyfile.example` | HTTPS reverse proxy with WebSockets and redacted access logs |
 | `deploy/nginx-ehgezly.conf.example` | nginx HTTPS reverse proxy with WebSocket map and safe log format |
-| `deploy/docker-compose.prod.example.yml` | Single-instance compose example (loopback-published port) |
+| `deploy/docker-compose.prod.example.yml` | Single-instance compose example (Caddy proxy inside the compose network; API publishes no host port) |
+| `deploy/ehgezly-backup.service.example` + `deploy/ehgezly-backup.timer.example` | Daily encrypted off-host backup (systemd) |
+| `scripts/register-backup-task.ps1` | Daily encrypted off-host backup (Windows Task Scheduler) |
+| `scripts/check-package-clean.ps1` | Refuses packaging a tree/zip containing DB/WAL/SHM, Data Protection keys, or filled env files |
+| `docs/INDEX.md` / `docs/OBSERVABILITY.md` | Current-vs-historical doc index; health/log/alert guide |
 | `Dockerfile` | Multi-stage frontend + .NET 10 Release image, non-root runtime |
 
 Never commit a filled environment file, `Jwt:Key`, SMTP credentials, bootstrap password, or
-database file. The Docker image is only packaged here; build it on a host with a running Docker
+database file. `.gitignore`/`.dockerignore` exclude DB/WAL/SHM, `data-protection-keys/`,
+`node_modules`, `bin/obj`, built `wwwroot`, `work/`, and `preview-ehgezly.html`; before
+zipping or sharing any tree run
+`powershell -ExecutionPolicy Bypass -File scripts\check-package-clean.ps1` and fix every hit. The Docker image is only packaged here; build it on a host with a running Docker
 daemon and scan/sign it before use.
 
 ## 3. Host controls and required configuration
 
-- Supported .NET 10 runtime and Node.js 26 for database tooling (`scripts/db-tool.mjs` requires
-  Node 26).
+- Supported .NET 10 runtime (SDK pinned by `global.json`: 10.0.405, `rollForward:
+  latestPatch`) and Node.js >=22.5 (24 LTS recommended) for the frontend build and
+  database tooling (`scripts/db-tool.mjs`, `node:sqlite`).
 - Dedicated unprivileged `ehgezly` account; app files read-only to it; `/var/lib/ehgezly` writable
   only by that account (directories 0700, files 0600). Environment file `root:ehgezly` mode 0640.
 - TLS terminates at a maintained reverse proxy (Caddy/nginx) bound publicly; the API listens on
   `127.0.0.1:5080` only. Restrict direct API port access with host firewall rules.
 - Host firewall, OS patching, time sync, disk monitoring, alerting and a named operator/on-call
   owner are external launch prerequisites.
-- Disk and backup storage encryption are host/storage responsibilities; application-level
-  encryption at rest is **not** implemented.
+- Disk encryption is a host/storage responsibility. Backups are encrypted at the
+  application level (AES-256-GCM, passphrase from `EHGEZLY_BACKUP_PASSPHRASE`) before
+  leaving the host; the live DB/Data Protection keys still rely on host disk encryption
+  and file permissions.
 
 ### Fail-fast startup gates (Production)
 
 Production startup refuses to run when any of these is unsafe:
 
-- `Jwt:Key` is missing, the Development default, a placeholder (`REPLACE`, `EXAMPLE`,
-  `CHANGE-ME`, `PLACEHOLDER`, `DEV-ONLY`, `YOUR_SECRET`, etc.), shorter than 32 characters, or
-  has too little character variety.
-- `DemoMode=true` in a non-Development environment. Demo accounts/data are never seeded outside
-  Development and `/api/auth/demo` returns 404 when demo mode is inactive.
+- `Jwt:Key` is missing/empty (the committed `appsettings.json` ships it empty), a
+  placeholder (`REPLACE`, `EXAMPLE`, `CHANGE-ME`, `PLACEHOLDER`, `DEV-ONLY`,
+  `YOUR_SECRET`, etc.), shorter than 64 bytes (base64-decoded when base64-looking) /
+  64 characters, or has too little entropy. There is no committed development key:
+  Development+DemoMode generates an ephemeral per-run key when none is configured.
+- `DemoMode=true` in a non-Development environment. Demo accounts/data are seeded only in
+  Development with `DemoMode` on, a loopback request, and `Demo:Password`
+  (env `Demo__Password`) set — without that env var no demo users are seeded and no
+  demo password exists anywhere in the repo. `/api/auth/demo` returns 404 otherwise.
 - `Payments:OnlineEnabled=true` with `Payments:Provider=Simulated` (or a provider that is not a
   real configured integration).
 - `Email:Provider=Capture` outside Development, `Email:PublicBaseUrl` is not an absolute HTTPS
@@ -81,9 +95,16 @@ Production startup refuses to run when any of these is unsafe:
 ### HTTP security boundary
 
 - **Forwarded headers:** only explicitly configured `ForwardedHeaders:KnownProxies` /
-  `KnownNetworks` are trusted. Framework loopback defaults are cleared. Set
-  `ForwardedHeaders__KnownProxies__0=127.0.0.1` when the reverse proxy is on the same host and
-  never trust arbitrary internet `X-Forwarded-*` values. `ForwardLimit=1`.
+  `KnownNetworks` are trusted. Framework loopback defaults are cleared. Host proxy +
+  loopback API (systemd/nginx/Caddy on the host): `ForwardedHeaders__KnownProxies__0=127.0.0.1`.
+  Compose proxy (default example): the proxy runs inside the compose network and the API
+  trusts that fixed subnet via `ForwardedHeaders__KnownNetworks__0` — a host proxy in
+  front of a container-published port is seen by the container as the Docker bridge
+  gateway, NOT 127.0.0.1, so trusting 127.0.0.1 there silently breaks HSTS and per-IP
+  rate limits. Never trust arbitrary internet `X-Forwarded-*` values. `ForwardLimit=1`.
+  Acceptance check on the target host: HTTPS request shows HSTS and logs/rate limits
+  see the real client IP, while a spoofed `X-Forwarded-Proto` from an untrusted source
+  does not activate HSTS.
 - **CORS:** exact HTTPS origins in `Cors:AllowedOrigins`; explicit methods/headers with
   credentials enabled. Include every origin used by the browser and `/display`; `/hubs/queue`
   uses the same policy.
@@ -98,6 +119,28 @@ Production startup refuses to run when any of these is unsafe:
   display pairing/session endpoints; `public-contact` on contact submissions. Rejections return
   429 `{"error":"rate_limited"}` and create one sanitized audit row per IP/endpoint/minute.
 - **Body size:** Kestrel `MaxRequestBodySize` is 2 MB; proxy templates also cap at 2 MB.
+- **Auth transport:** login/register/demo set an HttpOnly `ehgezly-auth` cookie
+  (Path=/, SameSite=Lax, Secure on HTTPS/Production, MaxAge = `Jwt:LifetimeMinutes`,
+  default 120, clamped 15..720). The response body contains no token unless the client
+  sends `X-Auth-Mode: bearer` (non-browser clients/tests). Bearer headers are still
+  accepted; SignalR authenticates by cookie — `access_token` query strings are NOT
+  accepted. Logout (`POST /api/auth/logout`) clears the cookie. Sessions are revocable:
+  a security-stamp claim is checked per request and bumped on password change/reset,
+  role change, and deactivation/reactivation.
+- **CSRF:** cookie-authenticated mutating requests (POST/PUT/PATCH/DELETE) must send
+  `X-EhGezly-Client: web` (any non-empty value) or receive
+  `403 {"error":"csrf_header_required"}`. Bearer requests are exempt.
+- **MustChangePassword:** admin-created doctors/receptionists require an explicit
+  password (min 12) and must change it at first login; until then only `/api/me`,
+  `/api/auth/change-password`, and `/api/auth/logout` are reachable
+  (`403 {"error":"password_change_required"}` otherwise).
+- **Password policy / lockout:** min 12 / max 256, offline common-password denylist;
+  5 consecutive login failures lock the account for 15 minutes (429). Password-reset
+  links carry the token in the URL fragment (`#token=`), never the query string;
+  `PasswordReset:Key` may be set separately, otherwise it is derived from `Jwt:Key`
+  via HMAC (rotating `Jwt:Key` then invalidates pending reset tokens).
+- **Email verification:** `POST /api/auth/verify-email` + resend exist; booking is
+  gated only when `Email:RequireVerification=true` (default false).
 - **Log hygiene:** do not enable request-line/URL logging. Proxies log `$uri` (no query string)
   or filter `access_token`, `token`, `code`, `Authorization` and `Cookie`. Application logs never
   include JWTs, `access_token` query strings, display pairing codes/tokens, reset tokens,
@@ -109,7 +152,7 @@ Production startup refuses to run when any of these is unsafe:
 - Store `Jwt__Key`, SMTP credentials, and bootstrap variables in a host secret manager or a
   root-only environment file; never in appsettings committed to source, command arguments,
   process listings, or logs.
-- Use a unique random `Jwt:Key` of at least 32 characters per environment. Rotating it invalidates
+- Use a unique random `Jwt:Key` of at least 64 characters/bytes of entropy per environment. Rotating it invalidates
   all active JWTs and pending password-reset tokens; schedule rotation with operator notice.
 - Rotate SMTP credentials by updating the secret store and restarting the service; SMTP
   passwords are never echoed by the bootstrap or email code.
@@ -121,11 +164,18 @@ Production startup refuses to run when any of these is unsafe:
 
 ## 5. Database migrations and startup
 
-Production never applies migrations automatically. Apply all seven migrations explicitly before
+Production never applies migrations automatically. Apply all nine migrations explicitly before
 starting the API:
 
+> **Pre-migration backup warning:** the migrator takes an automatic SQLite online backup
+> (`backups/pre-migration-<timestamp>.db`, `VACUUM INTO`) before applying pending
+> migrations and fails startup if that backup fails (unless
+> `Database:SkipPreMigrationBackup=true` — do not set this in Production). That is a
+> safety net, not a substitute for step 2: take and verify your own encrypted off-host
+> backup first, and confirm you can restore it before migrating real data.
+
 1. Stop the service and confirm no other process has the SQLite database open.
-2. Create and verify an off-host backup (§6).
+2. Create and verify an encrypted off-host backup (§7).
 3. Review pending migrations. On Windows:
 
    ```powershell
@@ -143,12 +193,18 @@ starting the API:
    `20261219110358_Round3Baseline`, `20261219112536_Round3AuditLogs`,
    `20261219143408_Round4Notifications`, `20261219205607_Round5APaymentArchitecture`,
    `20261221200522_Round6AClinicQueues`, `20261222111050_Round6EDisplayAuth`,
-   `20261222155125_Round7ADoctorWorkspace`.
-4. Verify schema integrity, foreign keys and triggers (`node scripts/db-tool.mjs verify <db>`),
-   including the four Round 7A immutability triggers:
-   `trg_ClinicalNotes_Finalized_NoUpdate`, `trg_ClinicalNotes_Finalized_NoDelete`,
-   `trg_ClinicalNoteAddenda_NoUpdate`, `trg_ClinicalNoteAddenda_NoDelete`.
-5. Start the service and confirm `GET /api/health` reports `status=ok` and `db=ok`.
+   `20261222155125_Round7ADoctorWorkspace`, `20261223035544_Round7BCaseManagement`,
+   `20261223092546_Round8FixAllHardening`.
+4. Start the API once. EF Core SQLite table rebuilds in the Round 8 migration drop
+   pre-existing triggers on rebuilt tables; the API re-installs the full trigger set
+   idempotently on startup (`DatabaseMigrator.EnsureTriggersAsync`) before serving.
+5. Verify schema integrity, foreign keys and triggers (`node scripts/db-tool.mjs verify <db>`),
+   including the Round 7A immutability triggers and the Round 8 patient-overlap /
+   append-only triggers. A `verify` run between `dotnet ef database update` and the first
+   API start will report those triggers missing; that is expected, not corruption.
+6. Confirm `GET /api/health/ready` is 200 and `GET /api/health`
+   reports `status=ok` and `db=ok` (`GET /api/health/live` is process liveness only;
+   see `docs/OBSERVABILITY.md`).
 
 If startup reports pending migrations, do not change configuration to auto-migrate. Stop,
 back up, apply explicitly, and restart.
@@ -186,11 +242,23 @@ environment variables; disable it and remove the variables immediately after suc
 ## 7. Backup, off-host sync, restore and retention
 
 All backups contain clinical notes, follow-up details, patient personal data, account data and
-audit records. They **must** be stored on protected, access-controlled storage and ideally
-encrypted. Application-level encryption at rest is **not** implemented; host/storage encryption
-and physical/access controls are external requirements.
+audit records. They **must** be encrypted before leaving the host and stored on protected,
+access-controlled storage in a separate failure domain. Backup encryption is AES-256-GCM
+with the passphrase from `EHGEZLY_BACKUP_PASSPHRASE` (env/secret manager only, never
+committed, offline copy required — without it backups are unrecoverable). Off-host copy
+refuses plaintext unless `-AllowPlaintext` is explicitly passed (never schedule that).
+The off-host destination and passphrase are operator inputs that must be supplied before
+real data; this repo cannot verify any real external storage service.
 
-Use the WAL-aware SQLite tooling (Node 26):
+**Scheduling (do not rely on manual runs):** Linux — install
+`deploy/ehgezly-backup.service.example` + `deploy/ehgezly-backup.timer.example`
+(daily, `Persistent=true`) with `/etc/ehgezly/backup.env` (root:ehgezly 0640) holding
+`EHGEZLY_BACKUP_PASSPHRASE` and `EHGEZLY_BACKUP_OFFHOST_DIR`. Windows — run
+`scripts\register-backup-task.ps1 -Database <db> -OffHostDirectory <off-host>` once to
+create the daily `EhGezlyBackup` task. Alert if no successful backup in 26 hours
+(`docs/OBSERVABILITY.md`).
+
+Use the WAL-aware SQLite tooling (Node >=22.5, 24 LTS recommended):
 
 ```powershell
 # WAL-safe online backup + verification + local retention (default newest 14 managed backups)
@@ -205,11 +273,11 @@ powershell -ExecutionPolicy Bypass -File scripts\restore-drill.ps1 -Backup '\\ba
 ```
 
 `scripts/db-tool.mjs` refuses to target live data for restore drills; the drill copies the backup
-to a temp directory and cleans it up. Run off-host sync on a schedule (for example hourly) and
-record the emitted SHA-256, UTC timestamp, destination and drill result in the operator backup
-log. Do not let backup sync overwrite or delete the only copy; off-host retention/pruning and
-immutable/versioned storage are operator-controlled. Test with a disposable destination only;
-the repository does not verify any real external storage service.
+to a temp directory and cleans it up. The scheduled units above run the encrypted off-host
+backup daily; record the emitted SHA-256, UTC timestamp, destination and drill result in the
+operator backup log. Do not let backup sync overwrite or delete the only copy; off-host
+retention/pruning and immutable/versioned storage are operator-controlled. Test with a
+disposable destination only; the repository does not verify any real external storage service.
 
 For a real restore: stop the service, preserve the failed DB for investigation, verify the backup
 hash, restore to a new path, run `restore-drill.ps1`, confirm migration history and operational
@@ -218,8 +286,10 @@ or restore over a running database. Test restores at least quarterly and after s
 
 ## 8. Monitoring, health checks and incident response
 
-- Probe `GET /api/health`; alert on non-200, degraded DB status, restart loops, disk/WAL growth,
-  backup failures or missing scheduled off-host sync.
+- Probe `GET /api/health/live` (liveness) and `GET /api/health/ready` (DB/schema
+  readiness); `GET /api/health` is the combined check used by Docker/compose. Alert on
+  non-200, degraded DB status, restart loops, disk/WAL growth, backup failures or a
+  missing daily backup. Full guide: `docs/OBSERVABILITY.md`.
 - Admin-only notification-delivery status exposes outbox counters and allowlisted error codes;
   do not expose it publicly.
 - Watch sanitized error codes (for example `smtp_rejected`, `smtp_provider_failure`,
@@ -261,7 +331,7 @@ or restore over a running database. Test restores at least quarterly and after s
 - Do not place clinical notes or follow-up content in public notifications, emails, display
   snapshots, queue payloads or logs. The notification templates only carry generic titles/bodies
   or password-reset links; synthetic marker scans are part of the release verification.
-- Backups contain clinical/PII data; encrypt at rest externally, restrict keys, log access and
+- Backups contain clinical/PII data; they are AES-256-GCM encrypted before leaving the host — restrict the passphrase, log access and
   follow retention/disposal policy. Clinical, privacy and legal review (including applicable
   health-data regulations, consent, retention and breach notification) is a human prerequisite
   not provided by this repository.
@@ -278,8 +348,9 @@ Before any real clinic/pilot use, a human owner must supply and verify:
 2. Real external SMTP provider/domain configuration (SPF/DKIM/DMARC), bounce/suppression and
    consent checks, credentials injected by secret manager. Local loopback SMTP tests do not
    verify external delivery.
-3. Encrypted, access-controlled off-host backup storage in a separate failure domain, retention
-   policy, sync schedule and a named restore operator.
+3. Encrypted, access-controlled off-host backup storage in a separate failure domain
+   (destination + `EHGEZLY_BACKUP_PASSPHRASE` supplied by the operator), retention
+   policy, the scheduled timer/task enabled, and a named restore operator.
 4. Secret manager or protected environment file, JWT key creation/rotation runbook, admin
    identity provisioning and removal of bootstrap secrets.
 5. Privacy/legal review for clinical notes and patient data, consent/retention policy, clinic
@@ -303,9 +374,11 @@ Production.
   across restart, log-redaction tests and loopback SMTP wire tests are covered by
   `backend/EhGezly.Tests/ProductionStage1Tests.cs` and
   `backend/EhGezly.Tests/SmtpLoopbackTests.cs`.
-- A disposable Production-mode dry run against the published Release output, WAL-safe backup,
-  off-host copy and restore drill is executed with `scripts/production-dry-run.mjs` on an isolated
-  port/DB. See `docs/STAGE1_PRODUCTION_DRYRUN.md` for the recorded run results; any item not
-  executed there or in the final report is **NOT VERIFIED**.
+- Backend test suite: {{TESTCOUNT}} tests. A disposable Production-mode dry run against the
+  published Release output, WAL-safe backup, off-host copy and restore drill is executed
+  with `scripts/production-dry-run.mjs` on an isolated port/DB (docs are overwritten only
+  with `--write-doc`; PowerShell/Playwright sections skip with a clear message where
+  unavailable). See `docs/STAGE1_PRODUCTION_DRYRUN.md` for the recorded run results; any
+  item not executed there or in the final report is **NOT VERIFIED**.
 - No real external SMTP, payment, cloud, domain, Docker daemon, or production deployment is used
   or verified by these checks.

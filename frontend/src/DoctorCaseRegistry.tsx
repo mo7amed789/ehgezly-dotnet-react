@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   api, post, put,
   type CaseDetail, type CaseListResponse, type CaseMilestone, type DoctorTimeline,
@@ -7,8 +7,9 @@ import type { Dict, Lang } from './i18n';
 import {
   cairoDateLabel, cairoDateTime, cairoTime,
   caseErrorText, caseEventLabel, casePriorityBadge, casePriorityLabel,
-  caseStatusBadge, caseStatusLabel, followUpBadge, followUpLabel, milestoneStatusLabel,
+  caseStatusBadge, caseStatusLabel, followUpLabel, milestoneStatusLabel,
 } from './caseHelpers';
+import { cairoToday } from './time';
 
 export interface DoctorCaseRegistryProps {
   t: Dict;
@@ -17,14 +18,6 @@ export interface DoctorCaseRegistryProps {
   onOpenPatient: (patientId: number, appointmentId?: number) => void;
   onRefreshWorkspace: () => Promise<void> | void;
   initialCaseId?: number | null;
-}
-
-function cairoToday(): string {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(new Date());
-  const get = (type: string) => parts.find((part) => part.type === type)?.value ?? '00';
-  return `${get('year')}-${get('month')}-${get('day')}`;
 }
 
 export function DoctorCaseRegistry(props: DoctorCaseRegistryProps) {
@@ -66,7 +59,9 @@ export function DoctorCaseRegistry(props: DoctorCaseRegistryProps) {
     return () => window.clearTimeout(timer);
   }, [filters.q]);
 
+  const listRequestRef = useRef(0);
   const loadCases = useCallback(async () => {
+    const requestId = ++listRequestRef.current;
     setListLoading(true);
     setListError(false);
     try {
@@ -76,12 +71,15 @@ export function DoctorCaseRegistry(props: DoctorCaseRegistryProps) {
       if (filters.priority) params.set('priority', filters.priority);
       if (query) params.set('q', query);
       const qs = params.toString();
-      setList(await api<CaseListResponse>(`/api/doctor-workspace/cases${qs ? `?${qs}` : ''}`));
+      const data = await api<CaseListResponse>(`/api/doctor-workspace/cases${qs ? `?${qs}` : ''}`);
+      if (requestId !== listRequestRef.current) return;
+      setList(data);
     } catch (e) {
+      if (requestId !== listRequestRef.current) return;
       setListError(true);
       showToast(caseErrorText(t, e));
     } finally {
-      setListLoading(false);
+      if (requestId === listRequestRef.current) setListLoading(false);
     }
   }, [filters.clinicId, filters.status, filters.priority, query, showToast, t]);
 
@@ -91,11 +89,15 @@ export function DoctorCaseRegistry(props: DoctorCaseRegistryProps) {
     if (initialCaseId) setSelectedId(initialCaseId);
   }, [initialCaseId]);
 
+  const detailRequestRef = useRef(0);
   const loadDetail = useCallback(async (caseId: number) => {
+    const requestId = ++detailRequestRef.current;
     setDetailLoading(true);
     setDetailError(false);
     try {
       const data = await api<CaseDetail>(`/api/doctor-workspace/cases/${caseId}`);
+      // Stale/identity guard: never show or edit another case's data (H3).
+      if (requestId !== detailRequestRef.current || data.header.caseId !== caseId) return;
       setDetail(data);
       setTitle(data.header.title);
       setPriority(data.header.priority);
@@ -109,14 +111,17 @@ export function DoctorCaseRegistry(props: DoctorCaseRegistryProps) {
       setLinkNoteId('');
       setLinkFollowUpId('');
       const timeline = await api<DoctorTimeline>(`/api/doctor-workspace/patients/${data.header.patientId}/timeline`);
+      if (requestId !== detailRequestRef.current
+        || timeline.patient.id !== data.header.patientId) return;
       setPatientTimeline(timeline);
     } catch (e) {
+      if (requestId !== detailRequestRef.current) return;
       setDetailError(true);
       setDetail(null);
       setPatientTimeline(null);
       showToast(caseErrorText(t, e));
     } finally {
-      setDetailLoading(false);
+      if (requestId === detailRequestRef.current) setDetailLoading(false);
     }
   }, [showToast, t]);
 

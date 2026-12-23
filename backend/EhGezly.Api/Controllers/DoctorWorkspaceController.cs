@@ -40,9 +40,7 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
         new(a.AppointmentID, a.PatientID, a.ClinicID, a.Patient.FullName, clinicName,
             a.AppointmentTime.Hour * 60 + a.AppointmentTime.Minute, ticketNumber, entryStatus);
 
-    private static bool IsBusyOrConcurrency(Exception ex) =>
-        ex is DbUpdateConcurrencyException || ex is DbUpdateException ||
-        ex is SqliteException { SqliteErrorCode: 5 or 6 or 517 };
+    private static bool IsBusyOrConcurrency(Exception ex) => DbErrors.IsTransientConflict(ex);
 
     [HttpGet("overview")]
     public async Task<IActionResult> Overview()
@@ -150,11 +148,15 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
         if (doctorId is null) return NotFound(new { error = "patient_not_found" });
         // An encounter with this doctor through an active assignment is the authorization grant.
         // Role, clinic membership, or a guessed patient id alone never grants chart access.
-        var encounterRows = await OwnAppointments(doctorId.Value).Where(a => a.PatientID == patientId)
+        // B-11: grant = actually met the patient; content limited to met clinics.
+        var metClinicIds = await DoctorScope.MetClinicIdsAsync(db, doctorId.Value, patientId);
+        if (metClinicIds.Count == 0) return NotFound(new { error = "patient_not_found" });
+        var encounterRows = await OwnAppointments(doctorId.Value)
+            .Where(a => a.PatientID == patientId && metClinicIds.Contains(a.ClinicID) &&
+                        DoctorScope.MetStatuses.Contains(a.BookingStatusID))
             .Include(a => a.DoctorClinic).ThenInclude(dc => dc.Clinic)
             .OrderByDescending(a => a.AppointmentDate).ThenByDescending(a => a.AppointmentTime)
-            .ToListAsync();
-        if (encounterRows.Count == 0) return NotFound(new { error = "patient_not_found" });
+            .Take(100).ToListAsync();
         var encounters = encounterRows.Select(a => new
         {
             appointmentId = a.AppointmentID, clinicId = a.ClinicID, clinicName = a.DoctorClinic.Clinic.Name,
@@ -171,23 +173,31 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
         // Notes, cases and follow-ups belong to the treating doctor only. Another doctor who
         // also saw this patient gets their own records, not this doctor's clinical content.
         var notes = await db.ClinicalNotes.Where(n => n.PatientId == patientId && n.DoctorId == doctorId &&
+                metClinicIds.Contains(n.ClinicId) &&
                 n.Appointment.DoctorClinic.IsActive && n.Appointment.DoctorClinic.Doctor.IsActive &&
                 n.Appointment.DoctorClinic.Clinic.IsActive)
-            .Include(n => n.Addenda).OrderByDescending(n => n.CreatedAtUtc).ToListAsync();
+            .Include(n => n.Addenda).OrderByDescending(n => n.CreatedAtUtc).Take(100).ToListAsync();
         var caseRows = await db.CareCases.Where(c => c.PatientId == patientId && c.DoctorId == doctorId &&
+                metClinicIds.Contains(c.ClinicId) &&
                 c.Clinic.IsActive && c.Patient.IsActive &&
                 db.DoctorClinics.Any(dc => dc.DoctorID == c.DoctorId && dc.ClinicID == c.ClinicId &&
                     dc.IsActive && dc.Doctor.IsActive))
-            .OrderByDescending(c => c.UpdatedAtUtc).ToListAsync();
+            .OrderByDescending(c => c.UpdatedAtUtc).Take(100).ToListAsync();
         var followUpRows = await db.CareFollowUps.Where(f => f.PatientId == patientId && f.DoctorId == doctorId &&
+                metClinicIds.Contains(f.ClinicId) &&
                 f.Clinic.IsActive && f.Patient.IsActive &&
                 db.DoctorClinics.Any(dc => dc.DoctorID == f.DoctorId && dc.ClinicID == f.ClinicId &&
                     dc.IsActive && dc.Doctor.IsActive))
-            .OrderByDescending(f => f.DueAtUtc).ToListAsync();
+            .OrderByDescending(f => f.DueAtUtc).Take(100).ToListAsync();
 
         var now = NowUtc;
         Audit.Record(AuditActions.ClinicalChartViewed, "PatientChart", patientId.ToString(), AuditOutcomes.Success,
-            new Dictionary<string, object?> { ["doctorId"] = doctorId });
+            new Dictionary<string, object?>
+            {
+                ["doctorId"] = doctorId, ["patientId"] = patientId,
+                ["clinicId"] = metClinicIds.Count == 1 ? metClinicIds[0] : 0,
+                ["count"] = metClinicIds.Count
+            });
         await db.SaveChangesAsync();
 
         return Ok(new
@@ -226,6 +236,8 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
         var appointment = doctorId is null ? null : await OwnAppointments(doctorId.Value)
             .FirstOrDefaultAsync(a => a.AppointmentID == appointmentId);
         if (appointment is null) return NotFound(new { error = "encounter_not_found" });
+        if (!DoctorScope.EncounterWritable(appointment))
+            return Conflict(new { error = "encounter_not_writable" });
 
         CareCase? careCase = null;
         if (request.CaseId is int caseId)
@@ -309,6 +321,8 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
         if (note is null) return NotFound(new { error = "note_not_found" });
         var appointment = await OwnAppointments(doctorId!.Value).FirstOrDefaultAsync(a => a.AppointmentID == appointmentId);
         if (appointment is null) return NotFound(new { error = "note_not_found" });
+        if (!DoctorScope.EncounterWritable(appointment))
+            return Conflict(new { error = "encounter_not_writable" });
         if (note.Status != ClinicalNoteStates.Draft) return Conflict(new { error = "note_already_finalized" });
         if (request.Version != note.Version) return Conflict(new { error = "note_version_conflict" });
 
@@ -353,6 +367,8 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
         if (note is null) return NotFound(new { error = "note_not_found" });
         var appointment = await OwnAppointments(doctorId!.Value).FirstOrDefaultAsync(a => a.AppointmentID == appointmentId);
         if (appointment is null) return NotFound(new { error = "note_not_found" });
+        if (!DoctorScope.EncounterWritable(appointment))
+            return Conflict(new { error = "encounter_not_writable" });
         if (note.Status != ClinicalNoteStates.Finalized) return Conflict(new { error = "finalize_note_first" });
 
         var now = NowUtc;
@@ -402,6 +418,8 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
         var appointment = doctorId is null ? null : await OwnAppointments(doctorId.Value)
             .FirstOrDefaultAsync(a => a.AppointmentID == request.AppointmentId);
         if (appointment is null) return NotFound(new { error = "encounter_not_found" });
+        if (!DoctorScope.EncounterWritable(appointment))
+            return Conflict(new { error = "encounter_not_writable" });
         var now = NowUtc;
         await using var tx = await db.Database.BeginTransactionAsync();
         try
@@ -455,12 +473,15 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
     {
         var plan = request.Plan?.Trim();
         if (request.DueAtUtc.Offset != TimeSpan.Zero || request.DueAtUtc <= clock.GetUtcNow() ||
+            request.DueAtUtc > clock.GetUtcNow().AddYears(2) ||
             string.IsNullOrWhiteSpace(plan) || plan.Length > 1000)
             return BadRequest(new { error = "follow_up_invalid" });
         var doctorId = await DoctorIdAsync();
         var appointment = doctorId is null ? null : await OwnAppointments(doctorId.Value)
             .FirstOrDefaultAsync(a => a.AppointmentID == request.AppointmentId);
         if (appointment is null) return NotFound(new { error = "encounter_not_found" });
+        if (!DoctorScope.EncounterWritable(appointment))
+            return Conflict(new { error = "encounter_not_writable" });
         CareCase? careCase = null;
         if (request.CaseId is int caseId)
         {
@@ -474,7 +495,8 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
         {
             CareCaseId = careCase?.Id, PatientId = appointment.PatientID, ClinicId = appointment.ClinicID,
             DoctorId = appointment.DoctorID, SourceAppointmentId = appointment.AppointmentID,
-            DueAtUtc = request.DueAtUtc.UtcDateTime, Plan = plan!, Status = FollowUpStates.NeedsScheduling,
+            DueAtUtc = request.DueAtUtc.UtcDateTime, RecommendedDueAtUtc = request.DueAtUtc.UtcDateTime,
+            Plan = plan!, Status = FollowUpStates.NeedsScheduling,
             CreatedByUserId = Uid, CreatedAtUtc = now, UpdatedAtUtc = now
         };
         await using var tx = await db.Database.BeginTransactionAsync();
@@ -547,8 +569,12 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
         }
         if (followUp.Status == FollowUpStates.Scheduled && request.Status == FollowUpStates.Cancelled)
             return Conflict(new { error = "cancel_booked_appointment_first" });
+        if (followUp.Status == request.Status)
+            return Conflict(new { error = "follow_up_no_change" });
         var previousStatus = followUp.Status;
         var now = NowUtc;
+        db.Entry(followUp).Property(f => f.Version).OriginalValue = followUp.Version;
+        followUp.Version++;
         followUp.Status = request.Status;
         followUp.UpdatedAtUtc = now;
         db.CareFollowUpEvents.Add(new CareFollowUpEvent
@@ -563,7 +589,12 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
                 ["followUpId"] = followUp.Id, ["clinicId"] = followUp.ClinicId,
                 ["previousStatus"] = previousStatus, ["newStatus"] = request.Status
             });
-        await db.SaveChangesAsync();
+        try { await db.SaveChangesAsync(); }
+        catch (Exception ex) when (IsBusyOrConcurrency(ex))
+        {
+            db.ChangeTracker.Clear();
+            return Conflict(new { error = "follow_up_concurrency_conflict" });
+        }
         return Ok(FollowUpDto(followUp, now));
     }
 
@@ -582,8 +613,17 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
                 dc.IsActive && dc.Doctor.IsActive));
         if (careCase is null) return NotFound(new { error = "case_not_found" });
         if (careCase.Status == CareCaseStates.Closed) return Conflict(new { error = "case_already_closed" });
-        if (request?.Version is long expected && expected != careCase.Version)
+        // B-40: Version is mandatory; active follow-ups/milestones block closing.
+        if (request?.Version is not long expected)
+            return BadRequest(new { error = "case_version_required" });
+        if (expected != careCase.Version)
             return Conflict(new { error = "case_version_conflict" });
+        var hasActiveWork =
+            await db.CareFollowUps.AnyAsync(f => f.CareCaseId == caseId &&
+                FollowUpStates.Active.Contains(f.Status)) ||
+            await db.CareCaseMilestones.AnyAsync(m => m.CareCaseId == caseId &&
+                m.Status == MilestoneStates.Pending);
+        if (hasActiveWork) return Conflict(new { error = "case_has_active_work" });
         var now = NowUtc;
         var previousStatus = careCase.Status;
         await using var tx = await db.Database.BeginTransactionAsync();

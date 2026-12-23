@@ -8,9 +8,13 @@ public static class Money
 {
     public static long Minor(decimal amount)
     {
-        var cents = checked(amount * 100m);
-        if (cents != decimal.Truncate(cents)) throw new ApiException(400, "invalid_money_precision");
-        return checked((long)cents);
+        try
+        {
+            var cents = checked(amount * 100m);
+            if (cents != decimal.Truncate(cents)) throw new ApiException(400, "invalid_money_precision");
+            return checked((long)cents);
+        }
+        catch (OverflowException) { throw new ApiException(400, "invalid_money_amount"); }
     }
     public static decimal Major(long amount) => amount / 100m;
 }
@@ -49,7 +53,9 @@ public static class PaymentFinancials
     {
         var total = Money.Minor(price);
         if (total <= 0) throw new ApiException(400, "invalid_consultation_price");
-        var policy = await db.ClinicPaymentPolicies.SingleOrDefaultAsync(p => p.ClinicID == clinicId && p.IsActive, ct);
+        // B-24: tolerate duplicate active rows deterministically (highest version wins).
+        var policy = await db.ClinicPaymentPolicies.Where(p => p.ClinicID == clinicId && p.IsActive)
+            .OrderByDescending(p => p.Version).ThenByDescending(p => p.Id).FirstOrDefaultAsync(ct);
         if (policy is not null && ((online && !policy.OnlineBookingEnabled) || (!online && !policy.CashBookingEnabled)))
             throw new ApiException(400, "payment_method_disabled");
         var deposit = policy?.CollectionModel == PaymentModels.Deposit;
@@ -108,15 +114,20 @@ public sealed record RefundOperationResult(Payment Payment, bool Replayed);
 /// Refunds reserve an amount before the gateway boundary. The reservation is released on a
 /// explicitly rejected request only. Unknown/confirmed-but-unfinalized results retain capacity.
 /// </summary>
-public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver gateways, TimeProvider clock)
+public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver gateways, TimeProvider clock,
+    ILogger<PaymentRefundService>? logger = null)
 {
     public async Task<RefundOperationResult> RefundAsync(int paymentId, decimal amount, string? suppliedKey,
         string? reason, int actorUserId, AuditService audit, CancellationToken ct = default)
     {
+        // B-12: idempotency key is REQUIRED (min 8); no legacy GUID fallback.
         var key = string.IsNullOrWhiteSpace(suppliedKey) ? null : suppliedKey.Trim();
-        if (key is not null && (key.Length > 100 ||
-            !System.Text.RegularExpressions.Regex.IsMatch(key, "^[A-Za-z0-9_.:-]+$")))
+        if (key is null || key.Length < 8)
+            throw new ApiException(400, "idempotency_key_required");
+        if (key.Length > 100 ||
+            !System.Text.RegularExpressions.Regex.IsMatch(key, "^[A-Za-z0-9_.:-]+$"))
             throw new ApiException(400, "invalid_idempotency_key");
+        if (reason is { Length: > 300 }) throw new ApiException(400, "invalid_refund_reason");
         var amountMinor = Money.Minor(amount);
         if (amountMinor <= 0) throw new ApiException(400, "invalid_refund_amount");
 
@@ -125,13 +136,18 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
         await using (var tx = await db.Database.BeginTransactionAsync(ct))
         {
             db.ChangeTracker.Clear();
-            if (key is not null)
+            // B-13: acquire the SQLite write lock up-front (touch the payment row)
+            // so reserve-check + insert serialize against concurrent refunds.
+            await db.Payments.Where(x => x.PaymentID == paymentId)
+                .ExecuteUpdateAsync(x => x.SetProperty(p => p.UpdatedAt, clock.GetUtcNow().UtcDateTime), ct);
             {
                 var completed = await db.PaymentRefunds.AsNoTracking()
                     .SingleOrDefaultAsync(x => x.IdempotencyKey == key, ct);
                 if (completed is not null)
                 {
-                    if (completed.PaymentID != paymentId || Money.Minor(completed.Amount) != amountMinor)
+                    if (completed.PaymentID != paymentId || Money.Minor(completed.Amount) != amountMinor ||
+                        (!string.IsNullOrWhiteSpace(reason) && !string.IsNullOrWhiteSpace(completed.Reason) &&
+                         !string.Equals(completed.Reason.Trim(), reason.Trim(), StringComparison.Ordinal)))
                         throw new ApiException(409, "refund_idempotency_conflict");
                     var replayPayment = await RefundPaymentQuery().SingleAsync(x => x.PaymentID == paymentId, ct);
                     return new(replayPayment, true);
@@ -142,11 +158,6 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
                 if (request.Id != 0 && (request.PaymentID != paymentId || request.AmountMinor != amountMinor))
                     throw new ApiException(409, "refund_idempotency_conflict");
             }
-            else
-            {
-                request = new PaymentRefundRequest();
-            }
-
             var payment = await RefundPaymentQuery().SingleOrDefaultAsync(x => x.PaymentID == paymentId, ct)
                 ?? throw new ApiException(404, "payment_not_found");
             if (payment.PaymentStatusID is not (Lookup.PayPaid or Lookup.PayPartial))
@@ -165,8 +176,13 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
             if (request.Id == 0)
             {
                 request.PaymentID = paymentId;
-                request.Provider = payment.PaymentMethodID == Lookup.MethodOnline ? "Simulated" : "InternalCash";
-                request.IdempotencyKey = key ?? $"legacy-{Guid.NewGuid():N}";
+                // B-42: refund through the capturing provider; only desk cash is internal.
+                var captureProvider = await db.PaymentAttempts.AsNoTracking()
+                    .Where(x => x.PaymentID == paymentId && x.Status == "Succeeded")
+                    .OrderByDescending(x => x.Id).Select(x => x.Provider).FirstOrDefaultAsync(ct);
+                request.Provider = payment.PaymentMethodID == Lookup.MethodCash
+                    ? "InternalCash" : captureProvider ?? gateways.Resolve().Provider;
+                request.IdempotencyKey = key;
                 request.AmountMinor = amountMinor;
                 request.Currency = "EGP";
                 request.Status = "RefundPending";
@@ -204,11 +220,22 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
                 var gateway = gateways.Resolve();
                 // An unknown result may have reached the provider. Recovery must query the
                 // original stable refund reference instead of creating another refund request.
-                result = !created
-                    ? await gateway.RetrieveRefundAsync($"REFUND-{request.Id}", ct)
-                    : await gateway.RequestRefundAsync(new(
+                // B-43: GatewayRequestSentAtUtc distinguishes never-sent (safe to
+                // request with the same merchant reference) from sent-but-unknown
+                // (retrieve only, never re-request).
+                if (!created && request.GatewayRequestSentAtUtc is not null)
+                {
+                    result = await gateway.RetrieveRefundAsync($"REFUND-{request.Id}", ct);
+                }
+                else
+                {
+                    await db.PaymentRefundRequests.Where(x => x.Id == request.Id)
+                        .ExecuteUpdateAsync(x => x.SetProperty(r => r.GatewayRequestSentAtUtc,
+                            clock.GetUtcNow().UtcDateTime), ct);
+                    result = await gateway.RequestRefundAsync(new(
                         $"REFUND-{request.Id}", payment.TransactionReference ?? $"PAYMENT-{paymentId}",
                         request.AmountMinor, request.Currency), ct);
+                }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
@@ -223,7 +250,9 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
             result.RefundReference.Length <= 160 &&
             System.Text.RegularExpressions.Regex.IsMatch(result.RefundReference, "^[A-Za-z0-9_.:-]+$"))
         {
-            await db.PaymentRefundRequests.Where(x => x.Id == request.Id && x.Status != "Refunded")
+            // B-43: never revive a Failed request written by a concurrent duplicate.
+            await db.PaymentRefundRequests.Where(x => x.Id == request.Id &&
+                    (x.Status == "RefundPending" || x.Status == "Unknown"))
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "ProviderConfirmed")
                     .SetProperty(x => x.ProviderRefundReference, result.RefundReference), ct);
         }
@@ -247,11 +276,23 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
             request.Status = "Failed";
             request.FailureCode = "provider_rejected";
             request.CompletedAtUtc = clock.GetUtcNow().UtcDateTime;
-            audit.RecordSystem("payment.refund_failed", "PaymentRefundRequest", request.Id.ToString(), AuditOutcomes.Failure,
+            audit.Record(AuditActions.PaymentRefundFailed, "PaymentRefundRequest", request.Id.ToString(), AuditOutcomes.Failure,
                 new Dictionary<string, object?> { ["paymentId"] = paymentId, ["amount"] = amount });
             await db.SaveChangesAsync(ct);
             await finalize.CommitAsync(ct);
             throw new ApiException(502, "refund_failed");
+        }
+        // B-43: re-check the cap inside the finalize transaction.
+        if (Money.Minor(finalPayment.RefundedAmount) + request.AmountMinor > Money.Minor(finalPayment.Amount))
+        {
+            request.Status = "Unknown";
+            request.FailureCode = "refund_exceeds_cap_reconciliation";
+            audit.Record(AuditActions.PaymentReconciliationRequired, "PaymentRefundRequest",
+                request.Id.ToString(), AuditOutcomes.Failure,
+                new Dictionary<string, object?> { ["paymentId"] = paymentId, ["amount"] = amount });
+            await db.SaveChangesAsync(ct);
+            await finalize.CommitAsync(ct);
+            throw new ApiException(409, "refund_exceeds_remaining");
         }
         request.Status = "Refunded";
         request.ProviderRefundReference = result.RefundReference;
@@ -313,9 +354,11 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
                 await tx.CommitAsync();
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // Preserve the original gateway outcome for reconciliation; the reservation remains visible.
+            // Low-9: never silent; reservation remains visible for reconciliation.
+            logger?.LogError("MarkUnknown failed for refund request {RequestId} ({ExceptionType})",
+                requestId, ex.GetType().Name);
         }
     }
 }

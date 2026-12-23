@@ -1,5 +1,10 @@
 # Stage 1 Production-Mode Dry Run — Recorded Results
 
+> **Recorded run — historical.** Results below are from one past disposable run and may
+> predate later fixes (including the `tempRemoved: false` cleanup artifact, since fixed).
+> Rerun `node scripts/production-dry-run.mjs --write-doc` to refresh; without the flag the
+> script prints results and does not overwrite this file.
+
 Recorded at 2026-12-23T06:33:34.839Z. Isolated disposable SQLite database and loopback-only SMTP; published Release output on 127.0.0.1:5090. No external service, live DB, or real message was used.
 
 ## Production fail-fast matrix

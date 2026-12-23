@@ -1,0 +1,41 @@
+# EhGezly scheduled backup service EXAMPLE (oneshot; driven by
+# ehgezly-backup.timer.example). Produces a WAL-safe backup, encrypts it with
+# the passphrase from /etc/ehgezly/backup.env, copies it to the off-host
+# destination, and fails loudly if either input is missing — a silent
+# local-only "backup" is worse than a visible failure.
+#
+# Operator inputs still required (residuals, not in this repo):
+#   EHGEZLY_BACKUP_OFFHOST_DIR  mounted off-host destination in a separate
+#                               failure domain (NFS/SMB/rclone mount, etc.)
+#   EHGEZLY_BACKUP_PASSPHRASE   encryption passphrase from the secret manager;
+#                               store a copy offline — without it backups are
+#                               unrecoverable. Never commit the real env file.
+# Install backup.env as root:ehgezly mode 0640. Node >=22.5 (24 LTS) required
+# for scripts/db-tool.mjs. Verify a restore drill before trusting this unit.
+[Unit]
+Description=EhGezly encrypted off-host database backup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ehgezly
+Group=ehgezly
+EnvironmentFile=/etc/ehgezly/backup.env
+Environment=EHGEZLY_DB_PATH=/var/lib/ehgezly/ehgezly.db
+Environment=EHGEZLY_BACKUP_STAGING_DIR=/var/lib/ehgezly/backups
+ExecStartPre=/bin/sh -c 'test -n "$EHGEZLY_BACKUP_PASSPHRASE" && test -n "$EHGEZLY_BACKUP_OFFHOST_DIR" && test -d "$EHGEZLY_BACKUP_OFFHOST_DIR"'
+# db-tool backup is WAL-safe and encrypts (AES-256-GCM) when
+# EHGEZLY_BACKUP_PASSPHRASE is set; the artifact is then copied off-host and
+# verified. Adjust paths if the app/scripts live elsewhere on the host.
+ExecStart=/bin/sh -c 'set -eu; umask 077; mkdir -p "$EHGEZLY_BACKUP_STAGING_DIR"; ts=$(date -u +%Y%m%dT%H%M%SZ); out="$EHGEZLY_BACKUP_STAGING_DIR/ehgezly-$ts.db.enc"; /usr/bin/node /opt/ehgezly/scripts/db-tool.mjs backup "$EHGEZLY_DB_PATH" "$out"; cp "$out" "$EHGEZLY_BACKUP_OFFHOST_DIR/"; echo "backup copied off-host: ehgezly-$ts.db.enc"'
+# Alert on failure: point OnFailure= at your notification unit, and monitor
+# for a missing daily success (see docs/OBSERVABILITY.md).
+#OnFailure=ehgezly-alert@%n.service
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ehgezly
+UMask=0077
+TimeoutStartSec=30min

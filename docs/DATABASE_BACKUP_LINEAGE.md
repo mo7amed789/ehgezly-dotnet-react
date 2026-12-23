@@ -1,12 +1,20 @@
 # Development Database Path and Backup Lineage
 
+> **Status (2026-12-23 fix): snapshot-dated.** The hashes/counts below were verified
+> read-only on 2026-12-22 and describe that moment only. The project path is
+> `C:\Users\RDP\Desktop\ehgezly-dotnet-react` (an earlier `C:\Users\mohamed\...`
+> reference was stale). The codebase has since reached 9 migrations
+> (`20261223035544_Round7BCaseManagement` + `20261223092546_Round8FixAllHardening`); the live Development DB
+> state below (6 migrations, Round 7A absent) must be re-verified before any migration
+> or restore decision — do not act on it as current state.
+
 This note records the actual Development SQLite database path and reconciles the database hashes reported for Round 6E and Round 7A. It is documentation only; no live database was modified while producing it.
 
 ## Confirmed Development database
 
 - `backend/EhGezly.Api/appsettings.json` has `ConnectionStrings:Default = "Data Source=ehgezly.db"`. This is a relative path.
-- The normal API content root/working directory is `backend/EhGezly.Api` (the API startup log reports `Content root path: C:\Users\mohamed\Desktop\ehgezly-dotnet-react\backend\EhGezly.Api`, and `scripts/backup-db.ps1` resolves relative paths against the API directory). Therefore the configured Development database is:
-  - `C:\Users\mohamed\Desktop\ehgezly-dotnet-react\backend\EhGezly.Api\ehgezly.db`
+- The normal API content root/working directory is `backend/EhGezly.Api` (the API startup log reports `Content root path: C:\Users\RDP\Desktop\ehgezly-dotnet-react\backend\EhGezly.Api`, and `scripts/backup-db.ps1` resolves relative paths against the API directory). Therefore the configured Development database is:
+  - `C:\Users\RDP\Desktop\ehgezly-dotnet-react\backend\EhGezly.Api\ehgezly.db`
 - A second, stray file exists at `backend\EhGezly.Api\bin\Debug\net10.0\ehgezly.db` (4,096 bytes, last modified 2026-12-19 23:45, only 4 migrations, 9 users, 0 appointments, 2 audit logs). It is not the configured Development database and must not be used as the source for backups or hash checks.
 
 ### Current live Development DB state (verified read-only)

@@ -1,21 +1,61 @@
-# Placeholder-only production compose example for a SINGLE API instance with SQLite and no
-# SignalR backplane. Do not scale the api service above one replica against the same SQLite file.
-# Copy to docker-compose.prod.yml, supply secrets via the host environment or secret manager,
-# and terminate TLS in a maintained reverse proxy (Caddy/nginx) bound to loopback.
+# EhGezly production compose EXAMPLE — single API instance, SQLite, no SignalR
+# backplane. Do not scale `api` above one replica against the same SQLite file.
+# Copy to docker-compose.prod.yml on the target host, replace every
+# app.example.invalid placeholder, create deploy/ehgezly.env from
+# deploy/.env.production.example (mode 0600, never committed), and verify the
+# acceptance checks in docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md §3/§8 on that host.
+# Docker/proxy execution remains NOT VERIFIED until run on the target host.
+#
+# PROXY TOPOLOGY (H-4): the default below runs Caddy INSIDE the compose network.
+# The api service publishes NO host port; Caddy is the only public listener and
+# reaches the API as api:5080. Forwarded headers are trusted only from the fixed
+# compose subnet (172.28.5.0/24) via KnownNetworks — if that subnet collides with
+# an existing network on your host, change BOTH the ipam subnet and
+# ForwardedHeaders__KnownNetworks__0 to the same new value.
+#
+# Alternative (host reverse proxy, NOT the default): remove the proxy service,
+# publish the api on loopback only ("127.0.0.1:5080:5080"), and point the host
+# Caddy/nginx at 127.0.0.1:5080. In that topology the container does NOT see the
+# proxy as 127.0.0.1 — it sees the Docker bridge gateway — so
+# ForwardedHeaders__KnownProxies__0=127.0.0.1 would silently ignore
+# X-Forwarded-For/Proto (breaking HSTS and per-IP rate limits). Instead set
+# ForwardedHeaders__KnownNetworks__0 to the actual bridge subnet from
+# `docker network inspect`, then verify HSTS + real client IP in logs before launch.
 services:
   api:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: ehgezly-api:stage1-placeholder
+    # Tag releases immutably on the host/registry (version + digest); do not deploy `latest`.
+    image: ehgezly-api:1.0.0-placeholder
     restart: unless-stopped
     user: "1654:1654"
     read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
+    # Secrets (Jwt__Key, SMTP, bootstrap) live ONLY in this env_file — never in
+    # this compose file, shell history, or `docker compose config` output.
+    # Create it from deploy/.env.production.example with mode 0600.
+    env_file:
+      - ./ehgezly.env
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ASPNETCORE_URLS: http://0.0.0.0:5080
+      AllowedHosts: app.example.invalid
       ConnectionStrings__Default: Data Source=/var/lib/ehgezly/ehgezly.db
       Database__Provider: Sqlite
       Database__MigrateOnStartup: "false"
@@ -26,24 +66,79 @@ services:
       Email__Enabled: "false"
       Email__Provider: Disabled
       Email__PublicBaseUrl: https://app.example.invalid
-      Jwt__Key: ${Jwt__Key:?provide via secret manager}
       Jwt__Issuer: EhGezly
       Jwt__Audience: EhGezly
+      Jwt__LifetimeMinutes: "120"
       Cors__AllowedOrigins__0: https://app.example.invalid
-      ForwardedHeaders__KnownProxies__0: 127.0.0.1
+      # Trust forwarded headers only from the compose proxy subnet (see header).
+      ForwardedHeaders__KnownNetworks__0: 172.28.5.0/24
       ForwardedHeaders__ForwardLimit: "1"
       DataProtection__KeysDirectory: /var/lib/ehgezly/data-protection-keys
       AdminBootstrap__Enabled: "false"
       RateLimit__Auth__PermitLimit: "10"
       RateLimit__Auth__WindowSeconds: "300"
-    ports:
-      # Bind only to loopback; the reverse proxy is the public boundary.
-      - "127.0.0.1:5080:5080"
+    expose:
+      - "5080"
     volumes:
       - ehgezly-data:/var/lib/ehgezly
+    networks:
+      - ehgezly-net
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5080 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]
+      interval: 30s
+      timeout: 5s
+      start_period: 40s
+      retries: 3
     stop_grace_period: 30s
+
+  proxy:
+    # Pin by digest on the target host before production use.
+    image: caddy:2-alpine
+    restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    environment:
+      # Caddyfile.example reads this; host-proxy installs keep the 127.0.0.1 default.
+      EHGEZLY_UPSTREAM: api:5080
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      # Operator copies Caddyfile.example to ./Caddyfile with the real domain first.
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - ehgezly-net
+    depends_on:
+      api:
+        condition: service_healthy
+    stop_grace_period: 30s
+
+networks:
+  ehgezly-net:
+    ipam:
+      config:
+        - subnet: 172.28.5.0/24
 
 volumes:
   ehgezly-data:
-    # Use a host path or managed volume with restricted permissions and encrypted storage.
-    # Back up the SQLite DB (WAL-safe) and the Data Protection key ring together.
+    # Use a host path or managed volume with restricted permissions and encrypted
+    # storage. Back up the SQLite DB (WAL-safe, encrypted, off-host) and the Data
+    # Protection key ring together — see runbook §7.
+  caddy-data:
+  caddy-config:

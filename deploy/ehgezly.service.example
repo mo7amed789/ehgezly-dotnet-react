@@ -1,32 +1,71 @@
+# EhGezly systemd unit EXAMPLE — single-instance SQLite pilot behind a host
+# reverse proxy (Caddy/nginx) that terminates TLS. API binds loopback only, so
+# ForwardedHeaders__KnownProxies__0=127.0.0.1 in the env file is correct here.
+# Install: copy to /etc/systemd/system/ehgezly.service, create the ehgezly
+# user/group, /opt/ehgezly (read-only app), /var/lib/ehgezly (0700, ehgezly-owned),
+# and /etc/ehgezly/ehgezly.env from deploy/.env.production.example, then
+# `systemctl daemon-reload && systemctl enable --now ehgezly`.
 [Unit]
 Description=EhGezly API (single-instance SQLite, cash-only pilot)
 After=network-online.target
 Wants=network-online.target
+# Restart-loop brake: give up after 5 failures in 5 minutes instead of spinning.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=ehgezly
 Group=ehgezly
 WorkingDirectory=/opt/ehgezly
+# Refuse to start if the secrets env file is group/world-readable or writable.
+# Install it as root:ehgezly mode 0640 (or root:root 0600 with a root-run
+# LoadCredential setup). Never commit the real file; remove bootstrap variables
+# after first-admin provisioning.
+ExecStartPre=/bin/sh -c 'test -r /etc/ehgezly/ehgezly.env && test "$(stat -c %a /etc/ehgezly/ehgezly.env)" = "640" -o "$(stat -c %a /etc/ehgezly/ehgezly.env)" = "600"'
 ExecStart=/usr/bin/dotnet /opt/ehgezly/EhGezly.Api.dll --urls http://127.0.0.1:5080
 Environment=ASPNETCORE_ENVIRONMENT=Production
-# Contains Jwt__Key and optional SMTP/bootstrap values. Install as root:ehgezly mode 0640.
-# Never commit the real file. Remove bootstrap variables after first-admin provisioning.
+Environment=ConnectionStrings__Default=Data Source=/var/lib/ehgezly/ehgezly.db
+Environment=DataProtection__KeysDirectory=/var/lib/ehgezly/data-protection-keys
+Environment=DemoMode=false
 EnvironmentFile=/etc/ehgezly/ehgezly.env
 Restart=on-failure
 RestartSec=5
+# Watchdog: enable ONLY after the app sends sd_notify watchdog pings
+# (Type=notify + WatchdogSec). The current build does not, so enabling this
+# would restart-loop a healthy process. Liveness is probed externally via
+# GET /api/health/live instead (see docs/OBSERVABILITY.md).
+#WatchdogSec=60
+TimeoutStopSec=30
+KillSignal=SIGTERM
 
-# Service hardening. Only the data directory (SQLite DB, WAL/SHM, Data Protection keys) is writable.
+# Resource limits (tune to the host; SQLite single instance).
+MemoryMax=1G
+CPUQuota=100%
+TasksMax=256
+LimitNOFILE=65536
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
+
+# Service hardening. Only the data directory (SQLite DB, WAL/SHM, Data
+# Protection keys) is writable.
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
+ProtectHostname=true
 ProtectKernelTunables=true
+ProtectKernelModules=true
 ProtectControlGroups=true
+ProtectClock=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
 ReadWritePaths=/var/lib/ehgezly
 UMask=0077
-LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target

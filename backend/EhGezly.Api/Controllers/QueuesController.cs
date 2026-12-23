@@ -20,7 +20,8 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
     private QueueWaitEstimateService Estimates => estimates ?? new(db,
         Microsoft.Extensions.Options.Options.Create(new QueueWaitEstimateOptions()), clock);
     private QueueDisplayService Displays => displays
-        ?? HttpContext.RequestServices.GetRequiredService<QueueDisplayService>();
+        ?? HttpContext.RequestServices?.GetService<QueueDisplayService>()
+        ?? throw new InvalidOperationException("QueueDisplayService is not available in this context.");
 
     private async Task<(DoctorSession? Session, bool Exists, bool Allowed)> ResolveSession(int sessionId)
     {
@@ -28,14 +29,12 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
             .SingleOrDefaultAsync(x => x.SessionID == sessionId);
         if (session is null) return (null, false, false);
         if (User.IsInRole("PlatformAdmin")) return (session, true, true);
-        if (User.IsInRole("Doctor"))
-            return (session, true, session.DoctorClinic.Doctor.UserID == Uid);
-        if (User.IsInRole("Receptionist"))
-        {
-            var ids = await Mapping.ReceptionistClinicIds(db, Uid);
-            return (session, true, ids.Contains(session.ClinicID));
-        }
-        return (session, true, false);
+        // B-28 union: doctor-own OR receptionist-clinic.
+        var ownDoctor = User.IsInRole("Doctor") && session.DoctorClinic.Doctor.UserID == Uid &&
+                        session.DoctorClinic.Doctor.IsActive;
+        var clinicIds = User.IsInRole("Receptionist")
+            ? await Mapping.ReceptionistClinicIds(db, Uid) : new List<int>();
+        return (session, true, ownDoctor || clinicIds.Contains(session.ClinicID));
     }
 
     private async Task<(QueueEntry? Entry, bool Exists, bool Allowed)> ResolveEntry(int entryId)
@@ -45,14 +44,12 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
             .SingleOrDefaultAsync(x => x.Id == entryId);
         if (entry is null) return (null, false, false);
         if (User.IsInRole("PlatformAdmin")) return (entry, true, true);
-        if (User.IsInRole("Doctor"))
-            return (entry, true, entry.SessionQueue.DoctorSession.DoctorClinic.Doctor.UserID == Uid);
-        if (User.IsInRole("Receptionist"))
-        {
-            var ids = await Mapping.ReceptionistClinicIds(db, Uid);
-            return (entry, true, ids.Contains(entry.SessionQueue.DoctorSession.ClinicID));
-        }
-        return (entry, true, false);
+        var ownDoctor = User.IsInRole("Doctor") &&
+            entry.SessionQueue.DoctorSession.DoctorClinic.Doctor.UserID == Uid;
+        var clinicIds = User.IsInRole("Receptionist")
+            ? await Mapping.ReceptionistClinicIds(db, Uid) : new List<int>();
+        return (entry, true, ownDoctor ||
+            clinicIds.Contains(entry.SessionQueue.DoctorSession.ClinicID));
     }
 
     [HttpGet("sessions/{sessionId:int}")]
@@ -61,7 +58,7 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
     {
         var (session, exists, allowed) = await ResolveSession(sessionId);
         if (!exists) return NotFound(new { error = "queue_not_found" });
-        if (!allowed) return Forbid();
+        if (!allowed) return NotFound(new { error = "queue_not_found" });
         var queue = await Service.GetOrCreateAsync(sessionId);
         var entries = await db.QueueEntries.Include(x => x.Appointment)
             .Where(x => x.SessionQueueId == queue.Id).ToListAsync();
@@ -109,8 +106,9 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
         if (queueAction is not ("open" or "pause" or "resume" or "close")) return BadRequest(new { error = "invalid_queue_action" });
         var (session, exists, allowed) = await ResolveSession(sessionId);
         if (!exists) return NotFound(new { error = "queue_not_found" });
-        if (!allowed) return Forbid();
-        if (User.IsInRole("Doctor") && queueAction is "open" or "close") return Forbid();
+        if (!allowed) return NotFound(new { error = "queue_not_found" });
+        if (User.IsInRole("Doctor") && !User.IsInRole("Receptionist") && !User.IsInRole("PlatformAdmin") &&
+            queueAction is "open" or "close") return Forbid();
         try { return Ok(QueueDto(await Service.SetStateAsync(sessionId, queueAction, Audit))); }
         catch (ApiException ex) { return StatusCode(ex.Status, new { error = ex.Message }); }
     }
@@ -121,7 +119,7 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
     {
         var (session, exists, allowed) = await ResolveSession(sessionId);
         if (!exists) return NotFound(new { error = "queue_not_found" });
-        if (!allowed) return Forbid();
+        if (!allowed) return NotFound(new { error = "queue_not_found" });
         try { return Ok(EntryDto(await Service.CallNextAsync(sessionId, Audit))); }
         catch (ApiException ex) { return StatusCode(ex.Status, new { error = ex.Message }); }
     }
@@ -134,9 +132,11 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
             return BadRequest(new { error = "invalid_queue_transition" });
         var (entry, exists, allowed) = await ResolveEntry(entryId);
         if (!exists) return NotFound(new { error = "queue_entry_not_found" });
-        if (!allowed) return Forbid();
-        if (User.IsInRole("Doctor") && entryAction is "skip" or "return" or "no-show") return Forbid();
-        if (User.IsInRole("Receptionist") && entryAction is "start" or "complete") return Forbid();
+        if (!allowed) return NotFound(new { error = "queue_not_found" });
+        if (User.IsInRole("Doctor") && !User.IsInRole("Receptionist") && !User.IsInRole("PlatformAdmin") &&
+            entryAction is "skip" or "return" or "no-show") return Forbid();
+        if (User.IsInRole("Receptionist") && !User.IsInRole("Doctor") && !User.IsInRole("PlatformAdmin") &&
+            entryAction is "start" or "complete") return Forbid();
         try { return Ok(EntryDto(await Service.TransitionAsync(entryId, entryAction, Audit))); }
         catch (ApiException ex) { return StatusCode(ex.Status, new { error = ex.Message }); }
     }
@@ -149,11 +149,12 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
     {
         var (session, exists, allowed) = await ResolveSession(sessionId);
         if (!exists) return NotFound(new { error = "queue_not_found" });
-        if (!allowed) return Forbid();
+        if (!allowed) return NotFound(new { error = "queue_not_found" });
         try
         {
             var created = await Displays.CreatePairingAsync(sessionId, Uid, request?.Label, request?.RoomLabel,
                 Audit, HttpContext.RequestAborted);
+            Response.Headers.CacheControl = "no-store"; // B-37 pairing code response
             return Ok(new
             {
                 deviceId = created.DeviceId,
@@ -171,7 +172,7 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
     {
         var (session, exists, allowed) = await ResolveSession(sessionId);
         if (!exists) return NotFound(new { error = "queue_not_found" });
-        if (!allowed) return Forbid();
+        if (!allowed) return NotFound(new { error = "queue_not_found" });
         return Ok(await Displays.ListAsync(sessionId, HttpContext.RequestAborted));
     }
 
@@ -181,7 +182,7 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
     {
         var (session, exists, allowed) = await ResolveSession(sessionId);
         if (!exists) return NotFound(new { error = "queue_not_found" });
-        if (!allowed) return Forbid();
+        if (!allowed) return NotFound(new { error = "queue_not_found" });
         try { return Ok(await Displays.RevokeAsync(sessionId, deviceId, Audit, HttpContext.RequestAborted)); }
         catch (ApiException ex) { return StatusCode(ex.Status, new { error = ex.Message }); }
     }

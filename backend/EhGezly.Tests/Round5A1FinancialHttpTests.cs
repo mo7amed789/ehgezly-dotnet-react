@@ -116,7 +116,7 @@ public sealed partial class Round5A1PaymentReliabilityTests
     {
         using var file = new FileTestDb();
         await using var db = file.NewContext();
-        var expected = new[] { "20261219110358_Round3Baseline", "20261219112536_Round3AuditLogs", "20261219143408_Round4Notifications", "20261219205607_Round5APaymentArchitecture", "20261221200522_Round6AClinicQueues", "20261222111050_Round6EDisplayAuth", "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement" };
+        var expected = new[] { "20261219110358_Round3Baseline", "20261219112536_Round3AuditLogs", "20261219143408_Round4Notifications", "20261219205607_Round5APaymentArchitecture", "20261221200522_Round6AClinicQueues", "20261222111050_Round6EDisplayAuth", "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement", "20261223092546_Round8FixAllHardening" };
         Assert.Equal(expected, await db.Database.GetAppliedMigrationsAsync());
         var id = await BookCash(db, CairoTime.Today.AddDays(4), 600);
         await Appointments(db, ReceptionUserId, "Receptionist").PayCash(id);

@@ -1,5 +1,9 @@
 # Round 5A financial design — implementation plan
 
+> **Historical record — not current operating instructions.** This report describes the
+> state, counts, and limits at the time of its round. For current behavior see
+> `docs/INDEX.md`, `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`, and `README_AR.md`.
+
 ## Verified starting point
 
 19 December 2026: existing 74 backend tests passed again; live health reports `status=ok, db=ok`.

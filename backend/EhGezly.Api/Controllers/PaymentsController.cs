@@ -4,6 +4,7 @@ using EhGezly.Api.Models;
 using EhGezly.Api.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 
 namespace EhGezly.Api.Controllers;
@@ -17,9 +18,8 @@ public class AdminPaymentsController(AppDbContext db, AuditService? audit = null
     private AuditService? _audit = audit;
     private AuditService Audit => _audit ??= AuditService.ForHttp(db, HttpContext);
     private PaymentRefundService? _refundService = refundService;
-    private PaymentRefundService RefundService => _refundService ??= new PaymentRefundService(db,
-        new PaymentGatewayResolver(new SimulatedPaymentGateway(),
-            Microsoft.Extensions.Options.Options.Create(new PaymentGatewayOptions())), TimeProvider.System);
+    // B-42: no simulated fallback construction; DI supplies the service or refunds 503.
+    private PaymentRefundService? RefundService => _refundService;
 
     private static object PaymentDto(Payment p, bool includeRefunds = true, long reservedMinor = 0)
     {
@@ -69,39 +69,52 @@ public class AdminPaymentsController(AppDbContext db, AuditService? audit = null
     [HttpGet]
     public async Task<IActionResult> List([FromQuery] string? status, [FromQuery] string? search)
     {
-        var list = await Query().OrderByDescending(p => p.PaymentID).Take(500).ToListAsync();
-        IEnumerable<Payment> filtered = list;
+        // B-29: filter/search/aggregate in SQL over the full set; paginate last.
+        var q = db.Payments.AsNoTracking().AsQueryable();
         if (!string.IsNullOrWhiteSpace(status))
         {
-            var s = status.Trim();
-            filtered = filtered.Where(p => string.Equals(
-                Lookup.PaymentStatusName(p.PaymentStatusID), s, StringComparison.OrdinalIgnoreCase));
+            var statusId = Enumerable.Range(1, 6).Cast<int?>()
+                .FirstOrDefault(i => string.Equals(Lookup.PaymentStatusName(i!.Value),
+                    status.Trim(), StringComparison.OrdinalIgnoreCase));
+            q = statusId is null ? q.Where(p => false) : q.Where(p => p.PaymentStatusID == statusId.Value);
         }
         if (!string.IsNullOrWhiteSpace(search))
         {
-            var term = search.Trim();
-            filtered = filtered.Where(p =>
-                (p.Appointment?.Patient?.FullName ?? "").Contains(term)
-                || (p.Appointment?.DoctorClinic?.Doctor?.User?.FullName ?? "").Contains(term)
-                || (p.Appointment?.DoctorClinic?.Clinic?.Name ?? "").Contains(term)
-                || (p.TransactionReference ?? "").Contains(term));
+            var term = search.Trim()[..Math.Min(100, search.Trim().Length)];
+            q = q.Where(p => p.Appointment.Patient.FullName.Contains(term)
+                || p.Appointment.DoctorClinic.Doctor.User.FullName.Contains(term)
+                || p.Appointment.DoctorClinic.Clinic.Name.Contains(term)
+                || (p.TransactionReference != null && p.TransactionReference.Contains(term)));
         }
-        var rows = filtered.ToList();
+        var summary = new
+        {
+            count = await q.CountAsync(),
+            grossCollected = await q.Where(p => p.PaidAt != null).SumAsync(p => (decimal?)p.Amount) ?? 0m,
+            refundedTotal = await q.SumAsync(p => (decimal?)p.RefundedAmount) ?? 0m,
+            netCollected = await q.Where(p => p.PaidAt != null)
+                .SumAsync(p => (decimal?)(p.Amount - p.RefundedAmount)) ?? 0m,
+            pending = await q.Where(p => p.PaymentStatusID == Lookup.PayPending)
+                .SumAsync(p => (decimal?)p.Amount) ?? 0m
+        };
+        var (skip, take) = Pagination.From(HttpContext, defaultTake: 500);
+        Pagination.SetTotal(HttpContext, summary.count);
+        var pageIds = await q.OrderByDescending(p => p.PaymentID)
+            .Skip(skip).Take(take).Select(p => p.PaymentID).ToListAsync();
+        var rows = await Query().AsNoTracking().Where(p => pageIds.Contains(p.PaymentID))
+            .OrderByDescending(p => p.PaymentID).ToListAsync();
         var ids = rows.Select(p => p.PaymentID).ToList();
-        var reservations = await db.PaymentRefundRequests.Where(r => ids.Contains(r.PaymentID) &&
+        var reservations = await db.PaymentRefundRequests.AsNoTracking()
+            .Where(r => ids.Contains(r.PaymentID) &&
             (r.Status == "RefundPending" || r.Status == "Unknown" || r.Status == "ProviderConfirmed"))
             .GroupBy(r => r.PaymentID).Select(g => new { PaymentId = g.Key, Amount = g.Sum(r => r.AmountMinor) })
             .ToDictionaryAsync(r => r.PaymentId, r => r.Amount);
+        // B-41: bulk payment/PII list reads are audited.
+        var entry = Audit.Record(AuditActions.PaymentListViewed, "Payment", null, AuditOutcomes.Success,
+            new Dictionary<string, object?> { ["count"] = rows.Count });
+        await Audit.TrySaveStandaloneAsync(entry);
         return Ok(new
         {
-            summary = new
-            {
-                count = rows.Count,
-                grossCollected = rows.Where(p => p.PaidAt != null).Sum(p => p.Amount),
-                refundedTotal = rows.Sum(p => p.RefundedAmount),
-                netCollected = rows.Where(p => p.PaidAt != null).Sum(p => p.Amount - p.RefundedAmount),
-                pending = rows.Where(p => p.PaymentStatusID == Lookup.PayPending).Sum(p => p.Amount)
-            },
+            summary,
             payments = rows.Select(p => PaymentDto(p, reservedMinor: reservations.GetValueOrDefault(p.PaymentID)))
         });
     }
@@ -109,11 +122,30 @@ public class AdminPaymentsController(AppDbContext db, AuditService? audit = null
     [HttpPost("{id:int}/refund")]
     public async Task<IActionResult> Refund(int id, RefundDto dto, CancellationToken ct = default)
     {
+        if (RefundService is null)
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "refunds_unavailable" });
+        // B-12: required idempotency key at the boundary.
+        if (string.IsNullOrWhiteSpace(dto.IdempotencyKey) || dto.IdempotencyKey.Trim().Length < 8)
+            return BadRequest(new { error = "مفتاح التكرار مطلوب", code = "idempotency_key_required" });
         try
         {
-            var result = await RefundService.RefundAsync(id, dto.Amount, dto.IdempotencyKey, dto.Reason,
-                CurrentUser.Id(User), Audit, ct);
-            return Ok(new { payment = PaymentDto(result.Payment), replayed = result.Replayed });
+            // Concurrent duplicates with the same key race the reservation uniqueness and
+            // SQLite write lock. Retrying resolves losers through the refund replay path
+            // (200, no second refund/audit); the last error is rethrown unchanged.
+            for (var tryNo = 1; ; tryNo++)
+            {
+                try
+                {
+                    var result = await RefundService.RefundAsync(id, dto.Amount, dto.IdempotencyKey, dto.Reason,
+                        CurrentUser.Id(User), Audit, ct);
+                    return Ok(new { payment = PaymentDto(result.Payment), replayed = result.Replayed });
+                }
+                catch (Exception ex) when (tryNo < 8 && IsTransientRefundConflict(ex))
+                {
+                    db.ChangeTracker.Clear();
+                    await Task.Delay(25 * tryNo, ct);
+                }
+            }
         }
         catch (ApiException ex)
         {
@@ -129,4 +161,12 @@ public class AdminPaymentsController(AppDbContext db, AuditService? audit = null
             return StatusCode(ex.Status, new { error = message });
         }
     }
+
+    private static bool IsTransientRefundConflict(Exception ex) => ex switch
+    {
+        ApiException { Message: "refund_outcome_unknown" } => true,
+        DbUpdateException dbe => DbErrors.IsUniqueViolation(dbe) || DbErrors.IsTransientConflict(dbe),
+        SqliteException s => s.SqliteErrorCode is 5 or 6,
+        _ => false,
+    };
 }

@@ -18,20 +18,32 @@
 //       rejects overlapping appointments, then removes the temp dir.
 //   counts <dbFile>
 //       Row counts + max primary keys per table (used to compare before/after migrations).
+//   encrypt <dbFile> <outFile.enc> / decrypt <inFile.enc> <outFile>
+//       AES-256-GCM with a scrypt-derived key; passphrase ONLY from env
+//       EHGEZLY_BACKUP_PASSPHRASE (never argv). backup --encrypt writes an encrypted dest;
+//       verify/restore-test auto-detect the encrypted format and decrypt to a temp file.
+//       restore-test requires --sha256 (checksum of the backup file as stored) unless
+//       --allow-no-checksum is passed explicitly.
 //
 // Exit code 0 = ok, 1 = failed verification/operation, 2 = usage error.
 
-import { createHash } from 'node:crypto';
+import { createHash, createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const nodeMajor = Number(process.versions.node.split('.')[0]);
-if (nodeMajor !== 26) {
-  console.error(`EhGezly database tooling requires Node.js 26.x (detected ${process.versions.node}).`);
+const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 5)) {
+  console.error(`EhGezly database tooling requires Node.js >= 22.5 (24 LTS recommended; detected ${process.versions.node}).`);
   process.exit(2);
 }
-const { DatabaseSync, backup } = await import('node:sqlite');
+let DatabaseSync, backup;
+try {
+  ({ DatabaseSync, backup } = await import('node:sqlite'));
+} catch (e) {
+  console.error(`node:sqlite is unavailable in Node ${process.versions.node} (${e.message}). Use Node >= 22.5 (24 LTS recommended).`);
+  process.exit(2);
+}
 
 const CORE_TABLES = [
   'AppointmentStatusHistory', 'Appointments', 'BookingStatuses', 'ClinicReceptionists', 'Clinics',
@@ -56,7 +68,6 @@ const ROUND4_INDEXES = [
   'IX_NotificationOutbox_LeaseExpiresAtUtc',
   'IX_NotificationOutbox_RecipientUserID',
   'IX_NotificationOutbox_Status_AvailableAtUtc',
-  'IX_NotificationPreferences_UserID',
 ];
 const ROUND5_TABLES = [
   'ClinicPaymentPolicies', 'AppointmentFinancialTerms', 'PaymentAttempts',
@@ -98,6 +109,14 @@ const ROUND7A_INDEXES = [
 const ROUND7B_TABLES = [
   'CareCaseEncounterLinks', 'CareCaseHistories', 'CareCaseMilestones', 'CareCaseNoteLinks', 'CareFollowUpEvents',
 ];
+const ROUND8_TRIGGERS = [
+  'trg_Appointments_PatientNoOverlap_Insert', 'trg_Appointments_PatientNoOverlap_Update',
+  'trg_AuditLogs_NoUpdate', 'trg_AuditLogs_NoDelete',
+  'trg_CareCaseHistories_NoUpdate', 'trg_CareCaseHistories_NoDelete',
+  'trg_CareFollowUpEvents_NoUpdate', 'trg_CareFollowUpEvents_NoDelete',
+  'trg_AppointmentFinancialTerms_NoUpdate', 'trg_AppointmentFinancialTerms_NoDelete',
+  'trg_ClinicPaymentPolicies_NoUpdate', 'trg_ClinicPaymentPolicies_NoDelete',
+];
 const ROUND7B_INDEXES = [
   'IX_CareCases_DoctorId_ClinicId_Status_UpdatedAtUtc', 'IX_CareCases_SourceAppointmentId',
   'IX_CareCaseEncounterLinks_AppointmentId', 'IX_CareCaseEncounterLinks_CareCaseId_AppointmentId',
@@ -106,12 +125,51 @@ const ROUND7B_INDEXES = [
   'IX_CareCaseNoteLinks_ClinicalNoteId', 'IX_CareFollowUpEvents_AppointmentId',
   'IX_CareFollowUpEvents_CareFollowUpId_CreatedAtUtc', 'IX_CareFollowUps_LastMissedAppointmentId',
 ];
-const KNOWN_MIGRATIONS = [
+const BUILTIN_MIGRATIONS = [
   '20261219110358_Round3Baseline', '20261219112536_Round3AuditLogs',
   '20261219143408_Round4Notifications', '20261219205607_Round5APaymentArchitecture',
   '20261221200522_Round6AClinicQueues', '20261222111050_Round6EDisplayAuth',
   '20261222155125_Round7ADoctorWorkspace', '20261223035544_Round7BCaseManagement',
+  '20261223092546_Round8FixAllHardening',
 ];
+// Expected migration list: scripts/schema/migrations.json (array of ids, or {migrations:[...]})
+// overrides the built-in list so a new migration does not require editing this tool.
+function loadKnownMigrations() {
+  try {
+    const file = new URL('./schema/migrations.json', import.meta.url);
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const list = Array.isArray(raw) ? raw : raw.migrations;
+    if (Array.isArray(list) && list.length && list.every(x => typeof x === 'string')) return list;
+  } catch { /* no override file: use built-in list */ }
+  return BUILTIN_MIGRATIONS;
+}
+const KNOWN_MIGRATIONS = loadKnownMigrations();
+// Indexes added by the fix-round migration (required only once a 9th migration is applied).
+const ROUND9_INDEXES = [
+  'IX_Users_NormalizedEmail', 'IX_Users_NormalizedPhone',
+  'IX_DoctorSessions_DoctorID_ClinicID_SessionDate_StartTime',
+  'IX_DoctorSchedules_DoctorID_ClinicID_DayOfWeek_StartTime',
+  'IX_Appointments_SessionID_QueueNumber', 'IX_Appointments_BookedByUserID_IdempotencyKey',
+  'IX_NotificationOutbox_RecipientUserID_DeduplicationKey',
+];
+// Definition checks (M12): a same-named index with the wrong uniqueness/columns must fail.
+const INDEX_DEFS = {
+  IX_Users_NormalizedEmail: { table: 'Users', unique: true, columns: ['NormalizedEmail'] },
+  IX_Users_NormalizedPhone: { table: 'Users', unique: true, columns: ['NormalizedPhone'] },
+  IX_Doctors_UserID: { table: 'Doctors', unique: true, columns: ['UserID'] },
+  IX_Receptionists_UserID: { table: 'Receptionists', unique: true, columns: ['UserID'] },
+  IX_Reviews_AppointmentID: { table: 'Reviews', unique: true, columns: ['AppointmentID'] },
+  IX_Appointments_DoctorID_AppointmentDate_AppointmentTime:
+    { table: 'Appointments', unique: true, columns: ['DoctorID', 'AppointmentDate', 'AppointmentTime'], partial: true },
+  IX_DoctorSessions_DoctorID_ClinicID_SessionDate_StartTime:
+    { table: 'DoctorSessions', unique: true, columns: ['DoctorID', 'ClinicID', 'SessionDate', 'StartTime'] },
+  IX_SessionQueues_DoctorSessionId: { table: 'SessionQueues', unique: true, columns: ['DoctorSessionId'] },
+  IX_QueueEntries_AppointmentId: { table: 'QueueEntries', unique: true, columns: ['AppointmentId'] },
+  IX_Payments_AppointmentID_Purpose:
+    { table: 'Payments', unique: true, columns: ['AppointmentID', 'Purpose'], partial: true },
+  IX_NotificationOutbox_RecipientUserID_DeduplicationKey:
+    { table: 'NotificationOutbox', unique: true, columns: ['RecipientUserID', 'DeduplicationKey'], partial: true },
+};
 
 function parseArgs(argv) {
   const positional = [];
@@ -145,6 +203,69 @@ function removeQuiet(file) {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
+function fsyncFile(file) {
+  const fd = fs.openSync(file, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+function fsyncDir(dir) {
+  try { const fd = fs.openSync(dir, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } }
+  catch { /* directory fsync unsupported on some platforms (Windows) */ }
+}
+// Publish without overwriting: hard-link fails if dest appeared since the existence check.
+function publishNoOverwrite(partial, dest) {
+  fsyncFile(partial);
+  try { fs.linkSync(partial, dest); }
+  catch (e) {
+    if (e.code === 'EEXIST') throw Object.assign(new Error('destination_exists'), { code: 'EEXIST' });
+    if (fs.existsSync(dest)) throw Object.assign(new Error('destination_exists'), { code: 'EEXIST' });
+    fs.renameSync(partial, dest); // cross-device fallback (same-dir partial normally links)
+    fsyncDir(path.dirname(path.resolve(dest)));
+    return;
+  }
+  fs.rmSync(partial, { force: true });
+  fsyncDir(path.dirname(path.resolve(dest)));
+}
+
+// AES-256-GCM backup encryption. Format: magic(8) | salt(16) | iv(12) | tag(16) | ciphertext.
+const ENC_MAGIC = Buffer.from('EHGEZLY1', 'ascii');
+function backupPassphrase() {
+  const pass = process.env.EHGEZLY_BACKUP_PASSPHRASE;
+  if (!pass) throw new Error('EHGEZLY_BACKUP_PASSPHRASE is not set (passphrase is read from the environment only)');
+  return pass;
+}
+function isEncryptedFile(file) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(8);
+    const read = fs.readSync(fd, buf, 0, 8, 0);
+    fs.closeSync(fd);
+    return read === 8 && buf.equals(ENC_MAGIC);
+  } catch { return false; }
+}
+function encryptFile(source, dest) {
+  const salt = randomBytes(16), iv = randomBytes(12);
+  const key = scryptSync(backupPassphrase(), salt, 32);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const data = fs.readFileSync(source);
+  const ciphertext = Buffer.concat([cipher.update(data), cipher.final()]);
+  const out = Buffer.concat([ENC_MAGIC, salt, iv, cipher.getAuthTag(), ciphertext]);
+  fs.writeFileSync(dest, out, { flag: 'wx', mode: 0o600 });
+  fsyncFile(dest);
+  return { size: out.length, sha256: createHash('sha256').update(out).digest('hex') };
+}
+function decryptFile(source, dest) {
+  const raw = fs.readFileSync(source);
+  if (raw.length < 52 || !raw.subarray(0, 8).equals(ENC_MAGIC)) throw new Error('not_an_encrypted_backup');
+  const salt = raw.subarray(8, 24), iv = raw.subarray(24, 36), tag = raw.subarray(36, 52);
+  const key = scryptSync(backupPassphrase(), salt, 32);
+  const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  const plain = Buffer.concat([decipher.update(raw.subarray(52)), decipher.final()]);
+  fs.writeFileSync(dest, plain, { flag: 'wx', mode: 0o600 });
+  fsyncFile(dest);
+  return { size: plain.length };
+}
+
 /** Verify database structure/contents with a fresh independent read-only connection. */
 function inspect(file, shaExpected) {
   const res = {
@@ -152,7 +273,7 @@ function inspect(file, shaExpected) {
     sha256: fs.existsSync(file) ? sha256File(file) : null,
     checksumMatched: null,
     integrity: null, foreignKeyViolations: null,
-    missingTables: [], missingTriggers: [], missingIndexes: [],
+    missingTables: [], missingTriggers: [], missingIndexes: [], invalidIndexes: [], invalidTriggers: [], unknownMigrations: [],
     migrations: [], migrationsContiguous: null, round7aMigrated: false, round7bMigrated: false,
     counts: {},
   };
@@ -172,7 +293,7 @@ function inspect(file, shaExpected) {
       return res;
     }
     res.foreignKeyViolations = db.prepare('PRAGMA foreign_key_check').all().length;
-    const objects = db.prepare("SELECT type, name FROM sqlite_master WHERE type IN ('table','trigger','index')").all();
+    const objects = db.prepare("SELECT type, name, sql FROM sqlite_master WHERE type IN ('table','trigger','index')").all();
     const tableSet = new Set(objects.filter(o => o.type === 'table').map(o => o.name));
     const migrations = tableSet.has('__EFMigrationsHistory')
       ? db.prepare('SELECT "MigrationId" FROM "__EFMigrationsHistory" ORDER BY "MigrationId"').all()
@@ -187,11 +308,18 @@ function inspect(file, shaExpected) {
     const round6eMigrated = hasMigrationSuffix('Round6EDisplayAuth');
     const round7aMigrated = hasMigrationSuffix('Round7ADoctorWorkspace');
     const round7bMigrated = hasMigrationSuffix('Round7BCaseManagement');
+    const round8Migrated = hasMigrationSuffix('Round8FixAllHardening');
     res.round7aMigrated = round7aMigrated;
     res.round7bMigrated = round7bMigrated;
+    res.round8Migrated = round8Migrated;
     res.migrations = migrations;
+    // Contiguous = applied list is a prefix of the known list. Applied migrations beyond
+    // the known list are accepted (newer app) but reported, so verify/backup do not break
+    // the day a migration ships before this tool's list is updated.
+    res.unknownMigrations = migrations.filter((m, i) => KNOWN_MIGRATIONS[i] !== m && i >= KNOWN_MIGRATIONS.length);
     res.migrationsContiguous = migrations.length > 0 &&
-      migrations.every((m, i) => m === KNOWN_MIGRATIONS[i]);
+      migrations.slice(0, KNOWN_MIGRATIONS.length).every((m, i) => m === KNOWN_MIGRATIONS[i]) &&
+      migrations.length >= Math.min(migrations.length, KNOWN_MIGRATIONS.length);
     const triggerSet = new Set(objects.filter(o => o.type === 'trigger').map(o => o.name));
     const indexSet = new Set(objects.filter(o => o.type === 'index').map(o => o.name));
     res.missingTables = CORE_TABLES.filter(t => !tableSet.has(t));
@@ -204,22 +332,40 @@ function inspect(file, shaExpected) {
     if (round7bMigrated) res.missingTables.push(...ROUND7B_TABLES.filter(t => !tableSet.has(t)));
     res.missingTriggers = CORE_TRIGGERS.filter(t => !triggerSet.has(t));
     if (round7aMigrated) res.missingTriggers.push(...ROUND7A_TRIGGERS.filter(t => !triggerSet.has(t)));
+    if (round8Migrated) res.missingTriggers.push(...ROUND8_TRIGGERS.filter(t => !triggerSet.has(t)));
     const requiredIndexes = [
       ...CORE_INDEXES,
       ...(round5Migrated ? ['IX_Payments_AppointmentID_Purpose'] : ['IX_Payments_AppointmentID']),
       ...(tableSet.has('AuditLogs') || auditMigrated ? AUDIT_INDEXES : []),
-      ...(round4Migrated ? ROUND4_INDEXES : []),
+      ...(round4Migrated ? ROUND4_INDEXES.filter(i => !(round8Migrated && i === 'IX_NotificationOutbox_DeduplicationKey')) : []),
       ...(round5Migrated ? ROUND5_INDEXES : []),
       ...(round6Migrated ? ROUND6_INDEXES : []),
       ...(round6eMigrated ? ROUND6E_INDEXES : []),
       ...(round7aMigrated ? ROUND7A_INDEXES.filter(i => !(round7bMigrated && i === 'IX_CareCases_DoctorId')) : []),
-      ...(round7bMigrated ? ROUND7B_INDEXES : [])
+      ...(round7bMigrated ? ROUND7B_INDEXES : []),
+      ...(migrations.length > 8 ? ROUND9_INDEXES : [])
     ];
     res.missingIndexes = requiredIndexes.filter(i => !indexSet.has(i));
+    // Definition checks: uniqueness/columns/partial + trigger body must actually guard.
+    for (const [name, def] of Object.entries(INDEX_DEFS)) {
+      if (!indexSet.has(name) || !tableSet.has(def.table)) continue;
+      const info = db.prepare(`PRAGMA index_list("${def.table}")`).all().find(x => x.name === name);
+      if (!info) { res.invalidIndexes.push(name); continue; }
+      const cols = db.prepare(`PRAGMA index_info("${name}")`).all()
+        .sort((a, b) => a.seqno - b.seqno).map(c => c.name);
+      if (!!info.unique !== def.unique || JSON.stringify(cols) !== JSON.stringify(def.columns)
+        || (def.partial && !info.partial)) res.invalidIndexes.push(name);
+    }
+    const triggerSql = new Map(objects.filter(o => o.type === 'trigger').map(o => [o.name, o.sql ?? '']));
+    for (const name of [...CORE_TRIGGERS, ...(round7aMigrated ? ROUND7A_TRIGGERS : []), ...(round8Migrated ? ROUND8_TRIGGERS : [])]) {
+      if (triggerSet.has(name) && !/RAISE\s*\(\s*ABORT/i.test(triggerSql.get(name) ?? ''))
+        res.invalidTriggers.push(name);
+    }
     if (!res.missingTables.length) {
       for (const t of CORE_TABLES) res.counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get().c;
       if (tableSet.has('AuditLogs')) res.counts.AuditLogs = db.prepare('SELECT COUNT(*) AS c FROM "AuditLogs"').get().c;
       for (const t of ROUND4_TABLES) if (tableSet.has(t)) res.counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get().c;
+      for (const t of ROUND5_TABLES) if (tableSet.has(t)) res.counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get().c;
       for (const t of ROUND6_TABLES) if (tableSet.has(t)) res.counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get().c;
       for (const t of ROUND6E_TABLES) if (tableSet.has(t)) res.counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get().c;
       for (const t of ROUND7A_TABLES) if (tableSet.has(t)) res.counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get().c;
@@ -236,6 +382,8 @@ function inspect(file, shaExpected) {
     && res.missingTables.length === 0
     && res.missingTriggers.length === 0
     && res.missingIndexes.length === 0
+    && res.invalidIndexes.length === 0
+    && res.invalidTriggers.length === 0
     && (res.migrations.length === 0 || res.migrationsContiguous === true)
     && (res.checksumMatched !== false);
   return res;
@@ -306,7 +454,8 @@ async function cmdBackup(source, dest, flags) {
   if (fs.existsSync(dest)) out({ ok: false, error: 'destination_exists', dest }, 1);
   fs.mkdirSync(path.dirname(path.resolve(dest)), { recursive: true });
 
-  const partial = dest + '.partial';
+  // Unique partial name: concurrent backups never share (or delete) each other's partial.
+  const partial = `${dest}.partial-${process.pid}-${randomBytes(4).toString('hex')}`;
   let attempts = 0;
   let lastError = null;
   for (attempts = 1; attempts <= retries; attempts++) {
@@ -343,13 +492,39 @@ async function cmdBackup(source, dest, flags) {
     removeQuiet(partial);
     out({ ok: false, error: 'verification_failed', attempts, verification: info, source, dest }, 1);
   }
-  // Publish only after verification succeeded (atomic same-directory rename).
-  fs.renameSync(partial, dest);
+  // Optional encryption: verify plaintext first, then encrypt to a unique temp and publish.
+  if (flags.encrypt) {
+    const encPartial = `${dest}.enc-partial-${process.pid}-${randomBytes(4).toString('hex')}`;
+    try {
+      const enc = encryptFile(partial, encPartial);
+      removeQuiet(partial);
+      publishNoOverwrite(encPartial, dest);
+      out({
+        ok: true, source, dest, attempts, encrypted: true,
+        size: enc.size, sha256: enc.sha256,
+        integrity: info.integrity, foreignKeyViolations: info.foreignKeyViolations,
+        missingTables: info.missingTables, missingTriggers: info.missingTriggers,
+        missingIndexes: info.missingIndexes, counts: info.counts,
+        durationMs: Date.now() - started,
+      });
+    } catch (e) {
+      removeQuiet(partial); removeQuiet(encPartial);
+      out({ ok: false, error: e.code === 'EEXIST' ? 'destination_exists' : 'encryption_failed',
+        message: String(e.message || e).slice(0, 300), source, dest }, 1);
+    }
+  }
+  // Publish only after verification succeeded (fsync + no-overwrite link/rename).
+  try { publishNoOverwrite(partial, dest); }
+  catch (e) {
+    removeQuiet(partial);
+    out({ ok: false, error: e.code === 'EEXIST' ? 'destination_exists' : 'publish_failed',
+      message: String(e.message || e).slice(0, 300), source, dest }, 1);
+  }
   removeQuiet(partial); // any stray sidecars of the partial
   const finalSize = fs.statSync(dest).size;
   const finalSha = sha256File(dest);
   out({
-    ok: true, source, dest, attempts,
+    ok: true, source, dest, attempts, encrypted: false,
     size: finalSize, sha256: finalSha,
     integrity: info.integrity, foreignKeyViolations: info.foreignKeyViolations,
     missingTables: info.missingTables, missingTriggers: info.missingTriggers,
@@ -359,8 +534,40 @@ async function cmdBackup(source, dest, flags) {
 }
 
 function cmdVerify(file, flags) {
+  if (file && fs.existsSync(file) && isEncryptedFile(file)) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ehgezly-verify-'));
+    const plain = path.join(tmpDir, 'verify.db');
+    try {
+      decryptFile(file, plain);
+      const info = inspect(plain, null);
+      info.file = file; info.encrypted = true;
+      info.size = fs.statSync(file).size; info.sha256 = sha256File(file);
+      if (flags.sha256) info.checksumMatched = info.sha256 === String(flags.sha256).toLowerCase();
+      info.ok = info.ok && info.checksumMatched !== false;
+      out(info, info.ok ? 0 : 1);
+    } catch (e) {
+      out({ ok: false, file, encrypted: true, error: 'decrypt_failed',
+        message: String(e.message || e).slice(0, 200) }, 1);
+    } finally { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ } }
+  }
   const info = inspect(file, flags.sha256);
+  info.encrypted = false;
   out(info, info.ok ? 0 : 1);
+}
+
+function cmdEncryptDecrypt(cmd, source, dest) {
+  if (!source || !dest) out({ ok: false, error: `usage: ${cmd} <source> <dest>` }, 2);
+  if (!fs.existsSync(source)) out({ ok: false, error: 'source_missing', source }, 1);
+  if (fs.existsSync(dest)) out({ ok: false, error: 'destination_exists', dest }, 1);
+  try {
+    const r = cmd === 'encrypt' ? encryptFile(source, dest) : decryptFile(source, dest);
+    out({ ok: true, source, dest, encrypted: cmd === 'encrypt', size: r.size,
+      sha256: sha256File(dest) });
+  } catch (e) {
+    try { fs.rmSync(dest, { force: true }); } catch { /* ignore */ }
+    out({ ok: false, error: cmd === 'encrypt' ? 'encryption_failed' : 'decrypt_failed',
+      message: String(e.message || e).slice(0, 200) }, 1);
+  }
 }
 
 async function cmdRestoreTest(backupFile, flags) {
@@ -378,16 +585,33 @@ async function cmdRestoreTest(backupFile, flags) {
     out(result, 1);
   }
   result.checksum = sha256File(backupFile);
+  result.encrypted = isEncryptedFile(backupFile);
   if (flags.sha256) result.checksumMatched = result.checksum === String(flags.sha256).toLowerCase();
   if (result.checksumMatched === false) {
     result.error = 'checksum_mismatch';
+    result.cleanedUp = true;
+    out(result, 1);
+  }
+  if (!flags.sha256 && !flags['allow-no-checksum']) {
+    // A restore test without a checksum proves structure, not that this is the backup
+    // you think it is. Require the sidecar hash unless explicitly waived.
+    result.error = 'checksum_required';
+    result.cleanedUp = true;
     out(result, 1);
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ehgezly-restore-test-'));
   const copy = path.join(tmpDir, 'restore.db');
   try {
-    fs.copyFileSync(backupFile, copy);
+    if (result.encrypted) {
+      decryptFile(backupFile, copy);
+    } else {
+      fs.copyFileSync(backupFile, copy);
+      // WAL-aware: a live WAL-mode copy without -wal/-shm loses committed data.
+      for (const suffix of ['-wal', '-shm']) {
+        if (fs.existsSync(backupFile + suffix)) fs.copyFileSync(backupFile + suffix, copy + suffix);
+      }
+    }
     result.tempCopy = copy;
 
     // Independent structural verification of the restored copy.
@@ -417,8 +641,8 @@ async function cmdRestoreTest(backupFile, flags) {
           const sample = db.prepare(`SELECT * FROM "${t}" ORDER BY "${pk}" DESC LIMIT 1`).get();
           const rep = { present: true, count: result.counts[t] ?? 0, samplePrimaryKey: pk, lastId: sample[pk] };
           if (t === 'Appointments') rep.sampleStatusId = row.BookingStatusID;
-          if (t === 'Payments') { rep.sampleAmount = row.Amount; rep.sampleStatusId = row.PaymentStatusID; }
-          if (t === 'PaymentRefunds') rep.sampleAmount = row.Amount;
+          if (t === 'Payments') { rep.sampleStatusId = row.PaymentStatusID; }
+          // No sample amounts in reports (financial data stays in the backup).
           result.representative[t] = rep;
         }
 
@@ -429,13 +653,21 @@ async function cmdRestoreTest(backupFile, flags) {
         const user = db.prepare('SELECT UserID FROM Users ORDER BY UserID LIMIT 1').get();
         const status = db.prepare('SELECT BookingStatusID FROM BookingStatuses ORDER BY BookingStatusID LIMIT 1').get();
         if (!dc || !patient || !user || !status) {
-          result.error = 'insufficient_seed_rows_for_write_test';
+          // Structurally valid but empty database: not a restore failure. The write probe
+          // is reported as skipped instead of failing the whole drill.
+          result.disposableWrite = { skipped: 'insufficient_seed_rows' };
+          result.ok = result.integrity === 'ok' && result.foreignKeyViolations === 0
+            && result.tablesOk && result.indexesOk && result.triggersOk && result.migrationsOk;
+          if (!result.ok && !result.error) result.error = 'restore_verification_failed';
         } else {
           const now = new Date().toISOString();
           db.exec('BEGIN IMMEDIATE');
           try {
-            db.prepare(`INSERT INTO "DoctorSessions" ("DoctorID","ClinicID","ScheduleID","SessionDate","StartTime","EndTime","MaxPatients","IsActive","CreatedAt")
-                        VALUES (?, ?, NULL, '2099-01-01', '10:00:00', '11:00:00', 2, 1, ?)`)
+            const sessionCols = db.prepare('PRAGMA table_info("DoctorSessions")').all().map((c) => c.name);
+            const bookable = sessionCols.includes('IsBookable') ? ',"IsBookable"' : '';
+            const bookableVal = sessionCols.includes('IsBookable') ? ',1' : '';
+            db.prepare(`INSERT INTO "DoctorSessions" ("DoctorID","ClinicID","ScheduleID","SessionDate","StartTime","EndTime","MaxPatients","IsActive","CreatedAt"${bookable})
+                        VALUES (?, ?, NULL, '2099-01-01', '10:00:00', '11:00:00', 2, 1, ?${bookableVal})`)
               .run(dc.DoctorID, dc.ClinicID, now);
             const sessionId = db.prepare('SELECT last_insert_rowid() AS id').get().id;
             const insertAppt = db.prepare(`INSERT INTO "Appointments"
@@ -687,6 +919,27 @@ function cmdAdopt(file, flags) {
       const rows = db.prepare('SELECT "MigrationId", "ProductVersion" FROM "__EFMigrationsHistory" ORDER BY "MigrationId"').all();
       result.existingHistory = rows;
       if (rows.some(r => r.MigrationId === migrationId)) {
+        // Already adopted is not a free pass: history must be a known contiguous prefix,
+        // and a baseline-only database must still match the baseline schema exactly.
+        const ids = rows.map(r => r.MigrationId);
+        const contiguous = ids.slice(0, KNOWN_MIGRATIONS.length)
+          .every((m, i) => m === KNOWN_MIGRATIONS[i]);
+        if (!contiguous) {
+          result.error = 'unexpected_migration_history';
+          db.exec('ROLLBACK'); done = true; out(result, 1);
+        }
+        if (ids.length === 1) {
+          const diffs = diffSchemas(expected.shape, extractSchema(db));
+          result.schemaMatches = diffs.length === 0;
+          result.diffCount = diffs.length;
+          result.diffs = diffs.slice(0, 25);
+          if (diffs.length) {
+            result.error = 'schema_mismatch_after_adoption';
+            db.exec('ROLLBACK'); done = true; out(result, 1);
+          }
+        } else {
+          result.schemaMatches = null; // later migrations legitimately changed the schema
+        }
         result.ok = true;
         result.alreadyAdopted = true;
         result.noOp = true;
@@ -709,7 +962,11 @@ function cmdAdopt(file, flags) {
     const recs = Array.isArray(expected.reconciliations) ? expected.reconciliations : [];
     if (before.length && recs.length) {
       for (const r of recs) {
-        if (typeof r.sql !== 'string' || !/^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\b/i.test(r.sql)) {
+        // Single additive statement only: one CREATE [UNIQUE] INDEX IF NOT EXISTS, no
+        // second statement hiding after a semicolon, quoted identifiers only.
+        const single = typeof r.sql === 'string'
+          && /^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+"[A-Za-z0-9_]+"\s+ON\s+"[A-Za-z0-9_]+"\s*\(\s*"[A-Za-z0-9_]+"(\s*,\s*"[A-Za-z0-9_]+")*\s*\)\s*;?\s*$/i.test(r.sql);
+        if (!single) {
           result.error = 'invalid_reconciliation_sql';
           throw new Error('abort');
         }
@@ -778,7 +1035,8 @@ try {
   else if (cmd === 'extract-schema') cmdExtractSchema(positional[1]);
   else if (cmd === 'schema-diff') cmdSchemaDiff(positional[1], positional[2]);
   else if (cmd === 'adopt') cmdAdopt(positional[1], flags);
-  else out({ ok: false, error: 'usage: db-tool.mjs <backup|verify|restore-test|counts|history|extract-schema|schema-diff|adopt> ...' }, 2);
+  else if (cmd === 'encrypt' || cmd === 'decrypt') cmdEncryptDecrypt(cmd, positional[1], positional[2]);
+  else out({ ok: false, error: 'usage: db-tool.mjs <backup|verify|restore-test|counts|history|extract-schema|schema-diff|adopt|encrypt|decrypt> ...' }, 2);
 } catch (e) {
   out({ ok: false, error: String(e && e.message || e).slice(0, 400) }, 1);
 }

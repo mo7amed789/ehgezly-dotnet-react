@@ -34,30 +34,42 @@ public sealed class QueueDisplayConnections
 {
     private readonly ConcurrentDictionary<string, int> _byConnection = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<int, ConcurrentDictionary<string, byte>> _byDevice = new();
+    // B-38: one lock around add/remove so a disconnect cannot orphan a connection
+    // that pruning then cannot see.
+    private readonly object _gate = new();
 
     public void Add(int deviceId, string connectionId)
     {
         if (deviceId <= 0 || string.IsNullOrEmpty(connectionId)) return;
-        var previous = _byConnection.AddOrUpdate(connectionId, deviceId, (_, existing) => deviceId);
-        if (previous != deviceId && _byDevice.TryGetValue(previous, out var oldSet))
+        lock (_gate)
         {
-            oldSet.TryRemove(connectionId, out _);
-            if (oldSet.IsEmpty) _byDevice.TryRemove(previous, out _);
+            if (_byConnection.TryGetValue(connectionId, out var previous) && previous != deviceId &&
+                _byDevice.TryGetValue(previous, out var oldSet))
+            {
+                oldSet.TryRemove(connectionId, out _);
+                if (oldSet.IsEmpty) _byDevice.TryRemove(previous, out _);
+            }
+            _byConnection[connectionId] = deviceId;
+            _byDevice.GetOrAdd(deviceId, _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal))
+                .TryAdd(connectionId, 0);
         }
-        _byDevice.GetOrAdd(deviceId, _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal))
-            .TryAdd(connectionId, 0);
     }
 
     public void Remove(string connectionId)
     {
         if (string.IsNullOrEmpty(connectionId)) return;
-        if (!_byConnection.TryRemove(connectionId, out var deviceId)) return;
-        if (_byDevice.TryGetValue(deviceId, out var set))
+        lock (_gate)
         {
-            set.TryRemove(connectionId, out _);
-            if (set.IsEmpty) _byDevice.TryRemove(deviceId, out _);
+            if (!_byConnection.TryRemove(connectionId, out var deviceId)) return;
+            if (_byDevice.TryGetValue(deviceId, out var set))
+            {
+                set.TryRemove(connectionId, out _);
+                if (set.IsEmpty) _byDevice.TryRemove(deviceId, out _);
+            }
         }
     }
+
+    public IReadOnlyList<int> AllDeviceIds() => _byDevice.Keys.ToArray();
 
     public IReadOnlyList<string> ConnectionsForDevice(int deviceId) =>
         _byDevice.TryGetValue(deviceId, out var set) ? set.Keys.ToArray() : Array.Empty<string>();
@@ -102,14 +114,30 @@ public sealed class QueueDisplayService(
         try
         {
             var queue = await new QueueService(db, clock).GetOrCreateAsync(sessionId, ct);
+            // B-37: cap displays per session, invalidate earlier unpaired codes,
+            // and clean up long-dead device rows.
+            var now0 = Now;
+            var activeDevices = await db.QueueDisplayDevices.CountAsync(x =>
+                x.DoctorSessionId == sessionId && x.RevokedAtUtc == null &&
+                x.TokenHash != null && x.ExpiresAtUtc > now0, ct);
+            if (activeDevices >= 5) throw new ApiException(409, "display_limit_reached");
+            await db.QueueDisplayDevices
+                .Where(x => x.DoctorSessionId == sessionId && x.PairingConsumedAtUtc == null &&
+                            x.RevokedAtUtc == null)
+                .ExecuteUpdateAsync(x => x.SetProperty(d => d.RevokedAtUtc, now0), ct);
+            await db.QueueDisplayDevices
+                .Where(x => x.DoctorSessionId == sessionId &&
+                    ((x.RevokedAtUtc != null && x.RevokedAtUtc < now0.AddDays(-7)) ||
+                     (x.ExpiresAtUtc != null && x.ExpiresAtUtc < now0.AddDays(-7))))
+                .ExecuteDeleteAsync(ct);
             if (cleanRoom is not null) queue.DisplayRoomLabel = cleanRoom.Length == 0 ? null : cleanRoom;
 
             var code = QueueDisplayAuthentication.NewPairingCode();
-            var codeHash = QueueDisplayAuthentication.Hash(code);
+            var codeHash = QueueDisplayAuthentication.PairingHash(code);
             while (await db.QueueDisplayDevices.AnyAsync(x => x.PairingCodeHash == codeHash, ct))
             {
                 code = QueueDisplayAuthentication.NewPairingCode();
-                codeHash = QueueDisplayAuthentication.Hash(code);
+                codeHash = QueueDisplayAuthentication.PairingHash(code);
             }
             var now = Now;
             var device = new QueueDisplayDevice
@@ -130,14 +158,20 @@ public sealed class QueueDisplayService(
             return new DisplayPairingCreated(device.Id, code, device.PairingExpiresAtUtc);
         }
         catch (ApiException) { await tx.RollbackAsync(ct); throw; }
-        catch (DbUpdateException) { await tx.RollbackAsync(ct); throw new ApiException(409, "display_pairing_conflict"); }
+        catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex)) { await tx.RollbackAsync(ct); throw new ApiException(409, "display_pairing_conflict"); }
     }
+
+    // B-37: per-code failure lockout (single-instance registry, like realtime).
+    private static readonly ConcurrentDictionary<string, (int Failures, DateTime LockedUntilUtc)> PairFailures = new();
 
     public async Task<DisplayPairResult> PairAsync(string? code, AuditService audit, CancellationToken ct = default)
     {
         var normalized = QueueDisplayAuthentication.NormalizePairingCode(code);
-        if (normalized.Length != 8) throw new ApiException(400, "invalid_pairing_code");
-        var codeHash = QueueDisplayAuthentication.Hash(normalized);
+        if (normalized.Length != QueueDisplayAuthentication.PairingCodeLength)
+            throw new ApiException(400, "invalid_pairing_code");
+        var codeHash = QueueDisplayAuthentication.PairingHash(normalized);
+        if (PairFailures.TryGetValue(codeHash, out var failure) && failure.LockedUntilUtc > Now)
+            throw new ApiException(429, "pairing_locked");
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         try
         {
@@ -146,7 +180,18 @@ public sealed class QueueDisplayService(
                 .SingleOrDefaultAsync(x => x.PairingCodeHash == codeHash, ct);
             if (device is null || device.PairingConsumedAtUtc is not null || device.RevokedAtUtc is not null ||
                 device.PairingExpiresAtUtc <= now || !device.DoctorSession.IsActive)
+            {
+                var count = PairFailures.AddOrUpdate(codeHash, (1, DateTime.MinValue),
+                    (_, old) => (old.Failures + 1,
+                        old.Failures + 1 >= 5 ? now.AddMinutes(5) : old.LockedUntilUtc));
+                await tx.RollbackAsync(ct);
+                var failEntry = audit.RecordAnonymous(AuditActions.QueueDisplayPairingFailed,
+                    "QueueDisplayDevice", device?.Id.ToString(), AuditOutcomes.Denied,
+                    new Dictionary<string, object?> { ["count"] = count.Failures });
+                await audit.TrySaveStandaloneAsync(failEntry, ct);
                 throw new ApiException(400, "invalid_pairing_code");
+            }
+            PairFailures.TryRemove(codeHash, out _);
 
             string token;
             string tokenHash;
@@ -159,7 +204,11 @@ public sealed class QueueDisplayService(
             device.TokenHash = tokenHash;
             device.TokenIssuedAtUtc = now;
             device.PairingConsumedAtUtc = now;
-            device.ExpiresAtUtc = now.AddHours(Options.TokenHours);
+            // B-39: display token never outlives its session day (Cairo end-of-day).
+            var sessionEndUtc = CairoTime.ToUtc(device.DoctorSession.SessionDate, new TimeOnly(23, 59));
+            var requestedExpiry = now.AddHours(Options.TokenHours);
+            device.ExpiresAtUtc = requestedExpiry < sessionEndUtc ? requestedExpiry : sessionEndUtc;
+            if (device.ExpiresAtUtc <= now) throw new ApiException(400, "invalid_pairing_code");
             await db.SaveChangesAsync(ct);
             audit.RecordAnonymous(AuditActions.QueueDisplayPaired, "QueueDisplayDevice", device.Id.ToString(),
                 AuditOutcomes.Success, new Dictionary<string, object?> { ["sessionId"] = device.DoctorSessionId });
@@ -168,7 +217,7 @@ public sealed class QueueDisplayService(
             return new DisplayPairResult(token, device.ExpiresAtUtc!.Value, device.DoctorSessionId);
         }
         catch (ApiException) { await tx.RollbackAsync(ct); throw; }
-        catch (DbUpdateException) { await tx.RollbackAsync(ct); throw new ApiException(400, "invalid_pairing_code"); }
+        catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex)) { await tx.RollbackAsync(ct); throw new ApiException(400, "invalid_pairing_code"); }
     }
 
     public async Task<IReadOnlyList<object>> ListAsync(int sessionId, CancellationToken ct = default)
@@ -176,7 +225,7 @@ public sealed class QueueDisplayService(
         var rows = await db.QueueDisplayDevices.AsNoTracking()
             .Where(x => x.DoctorSessionId == sessionId)
             .OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
-            .ToListAsync(ct);
+            .Take(50).ToListAsync(ct);
         var now = Now;
         return rows.Select(x => (object)new
         {
@@ -224,7 +273,7 @@ public sealed class QueueDisplayService(
             };
         }
         catch (ApiException) { await tx.RollbackAsync(ct); throw; }
-        catch (DbUpdateException) { await tx.RollbackAsync(ct); throw new ApiException(409, "display_revoke_conflict"); }
+        catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex)) { await tx.RollbackAsync(ct); throw new ApiException(409, "display_revoke_conflict"); }
     }
 
     public async Task<object?> GetSnapshotAsync(int sessionId, CancellationToken ct = default)
@@ -257,8 +306,10 @@ public sealed class QueueDisplayService(
     public async Task<DisplayPruneResult> PruneSessionConnectionsAsync(int sessionId, CancellationToken ct = default)
     {
         var now = Now;
+        var connectedDeviceIds = connections.AllDeviceIds();
+        if (connectedDeviceIds.Count == 0) return new DisplayPruneResult(true, Array.Empty<string>());
         var devices = await db.QueueDisplayDevices.AsNoTracking()
-            .Where(x => x.DoctorSessionId == sessionId)
+            .Where(x => x.DoctorSessionId == sessionId && connectedDeviceIds.Contains(x.Id))
             .Select(x => new
             {
                 x.Id, x.TokenHash, x.PairingConsumedAtUtc, x.RevokedAtUtc, x.ExpiresAtUtc,
@@ -295,6 +346,22 @@ public sealed class QueueDisplayService(
         return new DisplayPruneResult(groupSafe, activeConnections);
     }
 
+    /// <summary>B-38: ending a display session revokes the device server-side,
+    /// so a copied token dies with the cookie.</summary>
+    public async Task RevokeByTokenAsync(string? token, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(token) ||
+            !token.StartsWith(QueueDisplayAuthentication.TokenPrefix, StringComparison.Ordinal)) return;
+        var hash = QueueDisplayAuthentication.Hash(token);
+        var device = await db.QueueDisplayDevices.AsNoTracking()
+            .Where(x => x.TokenHash == hash && x.RevokedAtUtc == null)
+            .Select(x => new { x.Id, x.DoctorSessionId }).SingleOrDefaultAsync(ct);
+        if (device is null) return;
+        await db.QueueDisplayDevices.Where(x => x.Id == device.Id && x.RevokedAtUtc == null)
+            .ExecuteUpdateAsync(x => x.SetProperty(d => d.RevokedAtUtc, Now), ct);
+        await DisconnectDeviceAsync(device.Id, device.DoctorSessionId, ct);
+    }
+
     private async Task SendAccessRevokedAsync(string connectionId)
     {
         try
@@ -313,7 +380,8 @@ public sealed class QueueDisplayService(
     private static string Clean(string? value, int maxLength, string errorCode)
     {
         var trimmed = (value ?? "").Trim();
-        if (trimmed.Length > maxLength) throw new ApiException(400, errorCode);
+        if (trimmed.Length > maxLength || trimmed.Any(char.IsControl))
+            throw new ApiException(400, errorCode);
         return trimmed;
     }
 }

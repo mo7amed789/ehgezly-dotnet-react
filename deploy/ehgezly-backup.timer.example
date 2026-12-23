@@ -1,0 +1,16 @@
+# EhGezly backup timer EXAMPLE — daily encrypted off-host backup.
+# Install both units, then: systemctl daemon-reload &&
+# systemctl enable --now ehgezly-backup.timer
+# Check: systemctl list-timers ehgezly-backup.timer
+#        journalctl -u ehgezly-backup.service
+[Unit]
+Description=Daily EhGezly encrypted off-host backup
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30min
+Persistent=true
+Unit=ehgezly-backup.service
+
+[Install]
+WantedBy=timers.target
