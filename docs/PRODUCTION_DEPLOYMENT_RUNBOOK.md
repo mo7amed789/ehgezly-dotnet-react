@@ -130,7 +130,7 @@ Production startup refuses to run when any of these is unsafe:
 - **Error responses:** unhandled Production errors return sanitized JSON
   `{"error":"internal_error","correlationId":"..."}` with no stack traces, SQL, file paths or
   secrets.
-- **Rate limits:** `auth` policy on login, registration, captcha, password-reset request/reset and
+- **Rate limits:** `auth` policy on login, registration, password-reset request/reset and
   display pairing/session endpoints; `public-contact` on contact submissions. Rejections return
   429 `{"error":"rate_limited"}` and create one sanitized audit row per IP/endpoint/minute.
 - **Body size:** Kestrel `MaxRequestBodySize` is 2 MB; proxy templates also cap at 2 MB.
@@ -149,10 +149,10 @@ Production startup refuses to run when any of these is unsafe:
   password (min 12) and must change it at first login; until then only `/api/me`,
   `/api/auth/change-password`, and `/api/auth/logout` are reachable
   (`403 {"error":"password_change_required"}` otherwise).
-- **Password policy / lockout / CAPTCHA:** min 12 / max 256, offline common-password denylist;
-  5 consecutive login failures lock the account for 15 minutes (429). Login and
-  registration require the arithmetic CAPTCHA (`GET /api/auth/captcha`, answer sent as
-  `captchaId`/`captchaAnswer`).
+- **Password policy / lockout:** min 12 / max 256, offline common-password denylist;
+  5 consecutive login failures lock the account for 15 minutes (429). There is no
+  captcha (removed by product decision); brute-force protection is the `auth` rate
+  limit plus this lockout.
 - **Password recovery (no email):** `POST /api/auth/password-reset/request {email}` always
   returns the same generic acknowledgement (no account enumeration, nothing is emailed).
   Reception/admin issue the actual link: `POST /api/admin/users/{id}/password-reset-link`

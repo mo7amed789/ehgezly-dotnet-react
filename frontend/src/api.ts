@@ -7,6 +7,8 @@ export interface UserInfo {
   roles: string[];
   mustChangePassword?: boolean;
   phone?: string;
+  /** Doctor profile photo (https URL), when the account is a doctor. */
+  photoUrl?: string | null;
   doctorSetup?: {
     approvalStatus: string;
     hasActiveAssignment: boolean;
@@ -40,6 +42,8 @@ export interface DoctorCard {
   specializationId: number;
   specialty: string;
   subtitle: string | null;
+  /** Doctor photo (https URL); null/absent renders initials. */
+  photoUrl?: string | null;
   clinicId: number;
   clinicName: string;
   clinicAddress: string;
@@ -50,6 +54,42 @@ export interface DoctorCard {
   /** Earliest bookable slot across the doctor's clinics (UTC ISO), null when none. */
   nextAvailableAt: string | null;
   nextAvailableClinicId: number | null;
+  /** Optional clinic coordinates for the map/distance (null when unset). */
+  latitude?: number | null;
+  longitude?: number | null;
+}
+
+/**
+ * One real location photo of a clinic (facade/entrance/nearby landmark),
+ * owned or rights-cleared by the clinic — never pulled from Facebook or
+ * Google. `sourceName`/`attribution` are shown publicly with the photo.
+ * `kind` is one of Facade | Entrance | Landmark | Street | Other
+ * (frontend normalises casing/synonyms defensively). Max 8 per clinic.
+ */
+export interface ClinicPhoto {
+  id: number;
+  url: string;
+  sourceName: string | null;
+  attribution: string | null;
+  captionAr: string | null;
+  captionEn: string | null;
+  kind: string;
+  sortOrder: number;
+}
+
+/**
+ * Add-photo body for POST /api/doctor/clinics/{clinicId}/photos and
+ * POST /api/admin/clinics/{clinicId}/photos. URL must be https and not a
+ * Facebook/Google CDN link; sourceName and attribution are required.
+ */
+export interface ClinicPhotoRequest {
+  url: string;
+  sourceName: string;
+  attribution: string;
+  captionAr: string | null;
+  captionEn: string | null;
+  kind: string;
+  sortOrder?: number;
 }
 
 export interface Clinic {
@@ -60,6 +100,23 @@ export interface Clinic {
   /** Present on admin payloads; public list only returns active clinics. */
   isActive?: boolean;
   email?: string | null;
+  /** Optional WGS84 coordinates; both null when the location is unset. */
+  latitude?: number | null;
+  longitude?: number | null;
+  photos?: ClinicPhoto[];
+}
+
+/** POST /api/admin/clinics and PUT /api/admin/clinics/{id} body. */
+export interface AdminClinicRequest {
+  name: string;
+  address: string;
+  phone: string | null;
+  email: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  /** Location photos saved atomically with the clinic (max 8). On edit
+   * this is the full desired set; omitted/empty means no photos. */
+  photos?: ClinicPhotoRequest[];
 }
 
 export interface Specialization {
@@ -401,6 +458,7 @@ export interface AdminDoctor {
   specializationId: number;
   specialty: string;
   subtitle: string | null;
+  photoUrl?: string | null;
   isActive: boolean;
 }
 
@@ -512,6 +570,8 @@ export interface PublicDoctorProfile {
     price: number;
     durationMinutes: number;
     nextAvailableAt?: string | null;
+    latitude?: number | null;
+    longitude?: number | null;
   }[];
   reviews: {
     rating: number;
@@ -527,6 +587,11 @@ export interface PublicClinicProfile {
   address: string;
   phone: string | null;
   email: string | null;
+  /** Optional WGS84 coordinates; both null when the location is unset. */
+  latitude?: number | null;
+  longitude?: number | null;
+  /** Real location photos (max 8), ordered by sortOrder. */
+  photos?: ClinicPhoto[];
   doctors: {
     doctorId: number;
     doctorName: string;
@@ -542,6 +607,9 @@ export interface PublicClinicProfile {
     reviewCount: number;
     nextAvailableAt?: string | null;
     nextAvailableClinicId?: number | null;
+    latitude?: number | null;
+    longitude?: number | null;
+    photoUrl?: string | null;
   }[];
   schedules: {
     doctorId: number;
@@ -550,18 +618,6 @@ export interface PublicClinicProfile {
     startTime: string;
     endTime: string;
   }[];
-}
-
-/**
- * GET /api/auth/captcha — arithmetic challenge for login/register.
- * The answer is sent back as `captchaAnswer` with `captchaId`; a wrong or
- * expired answer is rejected by the server and the client fetches a fresh
- * question. When the backend has CAPTCHA disabled it answers 404 (or a
- * payload without id/question) and the field stays hidden.
- */
-export interface CaptchaChallenge {
-  id: string | number;
-  question: string;
 }
 
 /**
@@ -772,34 +828,6 @@ export function parseAuthResponse(data: unknown): AuthResponse {
 export async function fetchMe(): Promise<UserInfo> {
   const data = await api<unknown>('/api/me', { suppressUnauthorizedHandler: true });
   return parseUserInfo(data);
-}
-
-/** Normalises a captcha payload; null when CAPTCHA is disabled/absent. */
-export function parseCaptcha(data: unknown): CaptchaChallenge | null {
-  if (!isRecord(data) || data.enabled === false) return null;
-  const { id, question } = data;
-  if ((typeof id !== 'string' && typeof id !== 'number') || id === ''
-    || typeof question !== 'string' || !question.trim()) {
-    return null;
-  }
-  return { id, question };
-}
-
-/**
- * Fetches a fresh arithmetic CAPTCHA. Resolves null (field hidden, submit
- * proceeds without captcha fields) when the backend has CAPTCHA disabled
- * (404/501 or an empty payload); other failures propagate so the caller can
- * hide the field and retry on the next submit attempt.
- */
-export async function fetchCaptcha(): Promise<CaptchaChallenge | null> {
-  try {
-    const data = await api<unknown>('/api/auth/captcha',
-      { suppressUnauthorizedHandler: true });
-    return parseCaptcha(data);
-  } catch (e) {
-    if (e instanceof ApiError && (e.status === 404 || e.status === 501)) return null;
-    throw e;
-  }
 }
 
 /** Extracts a safe download filename from Content-Disposition, if present. */
@@ -1207,4 +1235,27 @@ export interface MyClinic {
   workingDays: number[];
   startTime: string | null;
   endTime: string | null;
+  /** Optional WGS84 coordinates; both null when the location is unset. */
+  latitude?: number | null;
+  longitude?: number | null;
+  photos?: ClinicPhoto[];
+}
+
+/** POST /api/doctor/clinics and PUT /api/doctor/clinics/{id} body. */
+export interface DoctorClinicRequest {
+  name: string;
+  address: string;
+  city: string | null;
+  phone: string | null;
+  price: number;
+  durationMinutes: number;
+  maxPatientsPerDay: number | null;
+  workingDays: number[];
+  startTime: string;
+  endTime: string;
+  latitude: number | null;
+  longitude: number | null;
+  /** Location photos saved atomically with the clinic (max 8). On edit
+   * this is the full desired set; omitted/empty means no photos. */
+  photos?: ClinicPhotoRequest[];
 }

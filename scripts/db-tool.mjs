@@ -151,6 +151,8 @@ const BUILTIN_MIGRATIONS = [
   '20261224070000_SecurityReviewSessionClose',
   '20261224080000_RemoveEmailManualPasswordReset',
   '20261224090000_MergeFkOwnershipEventKey',
+  '20261224175108_ClinicMapCoordinates',
+  '20261224175832_ClinicPhotos',
 ];
 // Expected migration list: scripts/schema/migrations.json (array of ids, or {migrations:[...]})
 // overrides the built-in list so a new migration does not require editing this tool.

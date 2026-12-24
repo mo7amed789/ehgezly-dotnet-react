@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  ApiError, api, downloadReportsCsv, fetchCaptcha, fetchMe,
-  filenameFromContentDisposition, parseAuthResponse, parseCaptcha,
+  ApiError, api, downloadReportsCsv, fetchMe,
+  filenameFromContentDisposition, parseAuthResponse,
   parseDisplaySnapshot, parseQueueSnapshot, post, setUnauthorizedHandler,
 } from '../api';
 
@@ -142,30 +142,6 @@ describe('runtime validation (M14)', () => {
     expect(parseDisplaySnapshot({
       sessionId: 1, queueVersion: 2, queueStatus: 'Open', upcomingTicketNumbers: [3],
     }).upcomingTicketNumbers).toEqual([3]);
-  });
-});
-
-describe('captcha (login/register challenge)', () => {
-  it('parses a challenge and treats disabled payloads as absent', () => {
-    expect(parseCaptcha({ id: 'c1', question: '3 + 4 = ?' }))
-      .toEqual({ id: 'c1', question: '3 + 4 = ?' });
-    expect(parseCaptcha({ id: 7, question: '9 - 2 = ?' }))
-      .toEqual({ id: 7, question: '9 - 2 = ?' });
-    expect(parseCaptcha({ enabled: false })).toBeNull();
-    expect(parseCaptcha({})).toBeNull();
-    expect(parseCaptcha(null)).toBeNull();
-  });
-
-  it('resolves null when the backend has CAPTCHA disabled (404)', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(404, {})));
-    await expect(fetchCaptcha()).resolves.toBeNull();
-  });
-
-  it('fetches a fresh question from /api/auth/captcha', async () => {
-    const fetchMock = vi.fn(async () => jsonResponse(200, { id: 'x', question: '5 + 1 = ?' }));
-    vi.stubGlobal('fetch', fetchMock);
-    await expect(fetchCaptcha()).resolves.toEqual({ id: 'x', question: '5 + 1 = ?' });
-    expect((fetchMock.mock.calls[0] as unknown as [string])[0]).toBe('/api/auth/captcha');
   });
 });
 

@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, post, put, del, ApiError, fetchMe, fetchCaptcha, downloadReportsCsv,
+  api, post, put, del, ApiError, fetchMe, downloadReportsCsv,
   parseAuthResponse, parseQueueSnapshot,
   setUnauthorizedHandler,
   type Appointment, type AppNotification, type Availability, type Clinic, type PublicCapabilities,
@@ -9,14 +9,21 @@ import {
   type SchedulesResponse, type Schedule, type ScheduleException, type AdminUser, type AdminDoctor, type DoctorApplication,
   type ReceptionistRow, type AssignmentRow, type ReviewRow, type ContactMessageRow,
   type AdminPaymentsResponse, type PaymentRow, type PublicDoctorProfile,
-  type PublicClinicProfile, type CaptchaChallenge, type AdminPasswordResetLink,
+  type PublicClinicProfile, type AdminPasswordResetLink,
   type NoShowStrikeRow, type ReconciliationAttemptRow,
   type QueueSnapshot, type QueueWaitEstimate,
   type QueueDisplayDeviceRow, type DisplayPairingCreated,
   type DoctorWorkspaceOverview, type DoctorTimeline, type DoctorFollowUp,
   type FollowUpSlot,
   type PatientHistory, type NoShowStanding, type FamilyRelationship, type MyClinic,
+  type AdminClinicRequest, type DoctorClinicRequest, type ClinicPhotoRequest,
 } from './api';
+import { ClinicMap } from './components/ClinicMap';
+import { ClinicLocationPhotosSection } from './components/ClinicLocationPhotosSection';
+import { ClinicPhotoManager } from './components/ClinicPhotos';
+import { DoctorAvatar, DoctorPhotoField } from './components/DoctorPhoto';
+import { isValidDoctorPhotoUrl } from './doctorPhoto';
+import { parseCoordinateInput, type ClinicMapPlace } from './clinicGeo';
 import {
   dict, specialtyName, statusName, paymentStatusName, payMethodName, roleName,
   type Dict, type Lang,
@@ -222,15 +229,19 @@ export default function App() {
       api<Appointment[]>('/api/appointments').then(setAppointments),
       api<AppNotification[]>('/api/notifications').then(setNotifications),
     ];
+    // Clear role-specific state from any previous account first: switching
+    // from a patient to a doctor/admin must not keep the old patient
+    // profiles around (they made the booking form look usable, then the
+    // booking POST was refused with a bare 403).
     if (u.roles.includes('Patient')) {
       jobs.push(api<PatientProfile[]>('/api/patients/mine').then(setPatients));
-    }
+    } else setPatients([]);
     if (u.roles.some((r) => r !== 'Patient')) {
       jobs.push(api<SessionRow[]>('/api/sessions').then(setSessions));
-    }
+    } else setSessions([]);
     if (u.roles.includes('PlatformAdmin')) {
       jobs.push(api<Reports>('/api/admin/reports').then(setReports));
-    }
+    } else setReports(null);
     await Promise.allSettled(jobs);
   }, []);
 
@@ -802,7 +813,7 @@ function PublicDoctorPage({ ctx, id }: { ctx: Ctx; id: number }) {
     <div className="stack">
       <a href="#/" className="link">← {t.back}</a>
       <section className="card profile-head">
-        <div className="avatar big">{initials(doc.doctorName)}</div>
+        <DoctorAvatar name={doc.doctorName} photoUrl={doc.photoUrl} />
         <div className="stack gap-6 flex-1">
           <div>
             <div className="eyebrow primary-text">{t.doctorProfile}</div>
@@ -835,7 +846,8 @@ function PublicDoctorPage({ ctx, id }: { ctx: Ctx; id: number }) {
             const card: DoctorCard = {
               doctorId: doc.doctorId, doctorName: doc.doctorName,
               specializationId: doc.specializationId, specialty: doc.specialty,
-              subtitle: doc.subtitle, clinicId: c.clinicId, clinicName: c.clinicName,
+              subtitle: doc.subtitle, photoUrl: doc.photoUrl,
+              clinicId: c.clinicId, clinicName: c.clinicName,
               clinicAddress: c.clinicAddress, price: c.price,
               durationMinutes: c.durationMinutes, rating: doc.rating, reviewCount: doc.reviewCount,
               nextAvailableAt: c.nextAvailableAt
@@ -968,6 +980,22 @@ function PublicClinicPage({ ctx, id }: { ctx: Ctx; id: number }) {
         </div>
       </section>
 
+      {/* Primary clinic only by default; "Show all" reveals the other
+          public clinics that have coordinates. */}
+      <ClinicMap t={t} lang={lang} primaryClinicId={clinic.clinicId}
+        photos={clinic.photos ?? []} photosClinicName={clinic.name}
+        clinics={[
+          {
+            id: clinic.clinicId, name: clinic.name, address: clinic.address,
+            phone: clinic.phone,
+            latitude: clinic.latitude ?? null, longitude: clinic.longitude ?? null,
+          },
+          ...ctx.clinics.map((c): ClinicMapPlace => ({
+            id: c.id, name: c.name, address: c.address, phone: c.phone,
+            latitude: c.latitude ?? null, longitude: c.longitude ?? null,
+          })),
+        ]} />
+
       <section className="stack">
         <h2>{t.clinicDoctors}</h2>
         {clinic.doctors.length === 0 ? (
@@ -983,7 +1011,7 @@ function PublicClinicPage({ ctx, id }: { ctx: Ctx; id: number }) {
               return (
                 <article key={d.doctorId} className="card doctor">
                   <div className="row">
-                    <div className="avatar big">{initials(d.doctorName)}</div>
+                    <DoctorAvatar name={d.doctorName} photoUrl={d.photoUrl} />
                     <div>
                       <h3>{d.doctorName}</h3>
                       <div className="specialty">{specialtyName(d.specialty, lang)}</div>
@@ -1054,57 +1082,12 @@ function openAuth(ctx: Ctx, register: boolean) {
   });
 }
 
-/**
- * Arithmetic CAPTCHA for login/register (GET /api/auth/captcha). Hidden when
- * the backend has it disabled (404/empty payload) or unreachable; a failed
- * submit fetches a fresh question, as the old answer is single-use.
- */
-function useCaptcha() {
-  const [challenge, setChallenge] = useState<CaptchaChallenge | null>(null);
-  const [answer, setAnswer] = useState('');
-  const refresh = useCallback(async () => {
-    setAnswer('');
-    try {
-      setChallenge(await fetchCaptcha());
-    } catch {
-      setChallenge(null);
-    }
-  }, []);
-  useEffect(() => { void refresh(); }, [refresh]);
-  const payload = useCallback((): { captchaId?: string | number; captchaAnswer?: string } =>
-    challenge ? { captchaId: challenge.id, captchaAnswer: answer.trim() } : {},
-  [challenge, answer]);
-  return { challenge, answer, setAnswer, refresh, payload };
-}
-
-function CaptchaField({ ctx, idPrefix, captcha }: {
-  ctx: Ctx; idPrefix: string; captcha: ReturnType<typeof useCaptcha>;
-}) {
-  const { t } = ctx;
-  if (!captcha.challenge) return null;
-  return (
-    <div>
-      <label htmlFor={`${idPrefix}-captcha`}>{t.captchaLabel}</label>
-      <div className="row captcha-row">
-        <span className="captcha-question" dir="ltr">{captcha.challenge.question}</span>
-        <input id={`${idPrefix}-captcha`} required inputMode="numeric" autoComplete="off"
-          value={captcha.answer} placeholder={t.captchaPlaceholder} dir="ltr"
-          className="align-start captcha-input"
-          onChange={(e) => captcha.setAnswer(e.target.value)} />
-        <button type="button" className="btn outline small"
-          onClick={() => void captcha.refresh()}>{t.captchaRefresh}</button>
-      </div>
-    </div>
-  );
-}
-
 function AuthForm({ ctx, register }: { ctx: Ctx; register: boolean }) {
   const { t } = ctx;
   const [form, setForm] = useState({ fullName: '', email: '', phone: '', password: '' });
   const [busy, setBusy] = useState(false);
   const [showPwd, setShowPwd] = useState(false);
   const [error, setError] = useState('');
-  const captcha = useCaptcha();
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement>) =>
     setForm({ ...form, [k]: e.target.value });
   async function submit(e: React.FormEvent) {
@@ -1113,16 +1096,15 @@ function AuthForm({ ctx, register }: { ctx: Ctx; register: boolean }) {
     setBusy(true); setError('');
     try {
       const data = register
-        ? await post<AuthResponse>('/api/auth/register', { ...form, ...captcha.payload() },
+        ? await post<AuthResponse>('/api/auth/register', form,
             { suppressUnauthorizedHandler: true })
         : await post<AuthResponse>('/api/auth/login',
-            { email: form.email, password: form.password, ...captcha.payload() },
+            { email: form.email, password: form.password },
             { suppressUnauthorizedHandler: true });
       await ctx.afterAuth(parseAuthResponse(data));
       ctx.showToast(t.welcomeBack);
     } catch (err) {
       setError(errorText(t, err));
-      void captcha.refresh();
     } finally {
       setBusy(false);
     }
@@ -1151,7 +1133,6 @@ function AuthForm({ ctx, register }: { ctx: Ctx; register: boolean }) {
         </div>
         {register && <small id="auth-password-hint" className="field-hint">{t.passwordHint}</small>}
       </div>
-      <CaptchaField ctx={ctx} idPrefix="auth" captcha={captcha} />
       {error && <p className="field-error" role="alert">{error}</p>}
       <button type="submit" className="btn" disabled={busy}>
         {busy ? (register ? t.creatingAccount : t.signingIn) : (register ? t.createAccount : t.signIn)}
@@ -1277,6 +1258,7 @@ function Directory({ ctx, initialQuery = '', initialSpecId = '' }: {
   const [specId, setSpecId] = useState(initialSpecId);
   const [clinicId, setClinicId] = useState('');
   const [sort, setSort] = useState<'recommended' | 'priceAsc' | 'priceDesc' | 'ratingDesc' | 'reviewsDesc' | 'nextAvailable'>('recommended');
+  const [showMap, setShowMap] = useState(false);
   const hasFilters = Boolean(search || specId || clinicId);
   const clearFilters = () => { setSearch(''); setSpecId(''); setClinicId(''); };
   // Quick chips only for specialties that actually have doctors listed;
@@ -1308,6 +1290,26 @@ function Directory({ ctx, initialQuery = '', initialSpecId = '' }: {
       return b.reviewCount - a.reviewCount || byRating(a, b);
     });
   }, [ctx.doctors, search, specId, clinicId, sort]);
+  // Clinics behind the current results (one entry per clinic), with
+  // coordinates from the public clinic list, falling back to the doctor
+  // card payload. Clinics without coordinates stay listed here; the map
+  // section itself explains when a location is not available yet.
+  const mapClinics = useMemo<ClinicMapPlace[]>(() => {
+    const byId = new Map<number, ClinicMapPlace>();
+    for (const d of visible) {
+      if (byId.has(d.clinicId)) continue;
+      const clinic = ctx.clinics.find((c) => c.id === d.clinicId);
+      byId.set(d.clinicId, {
+        id: d.clinicId,
+        name: clinic?.name ?? d.clinicName,
+        address: clinic?.address ?? d.clinicAddress,
+        phone: clinic?.phone ?? null,
+        latitude: clinic?.latitude ?? d.latitude ?? null,
+        longitude: clinic?.longitude ?? d.longitude ?? null,
+      });
+    }
+    return [...byId.values()];
+  }, [visible, ctx.clinics]);
   return (
     <>
       <div className="card filters">
@@ -1356,7 +1358,24 @@ function Directory({ ctx, initialQuery = '', initialSpecId = '' }: {
           <button type="button" className="btn outline small"
             onClick={clearFilters}>{t.clearFilters}</button>
         )}
+        {visible.length > 0 && (
+          <button type="button" className="btn outline small clinic-map-btn"
+            aria-expanded={showMap} aria-controls="directory-clinic-map"
+            onClick={() => setShowMap(!showMap)}>
+            <Icon name="pin" size={16} /> {t.clinicsOnMap}
+          </button>
+        )}
       </div>
+      {showMap && visible.length > 0 && (
+        <div id="directory-clinic-map">
+          <ClinicMap t={t} lang={lang} title={t.clinicsOnMap}
+            primaryClinicId={mapClinics[0]?.id ?? null} clinics={mapClinics}
+            photos={ctx.clinics.find((c) => c.id === mapClinics[0]?.id)?.photos?.length
+              ? ctx.clinics.find((c) => c.id === mapClinics[0]?.id)?.photos
+              : undefined}
+            photosClinicName={mapClinics[0]?.name ?? ''} />
+        </div>
+      )}
       {visible.length === 0 ? (
         <div className="card empty empty-state">
           <Icon name="search" size={42} />
@@ -1381,7 +1400,8 @@ function DoctorCardView({ ctx, d }: { ctx: Ctx; d: DoctorCard }) {
   return (
     <article className="card doctor">
       <div className="doctor-card-top">
-        <div className={`avatar big ${colors[d.doctorId % 4]}`}>{initials(d.doctorName)}</div>
+        <DoctorAvatar name={d.doctorName} photoUrl={d.photoUrl}
+          className={`avatar big ${colors[d.doctorId % 4]}`} />
         <div>
           <h3>
             {isPublic
@@ -1426,6 +1446,13 @@ function DoctorCardView({ ctx, d }: { ctx: Ctx; d: DoctorCard }) {
 
 function openBooking(ctx: Ctx, d: DoctorCard, rescheduleFrom?: Appointment) {
   if (!ctx.user) { ctx.setPendingBooking(d); openAuth(ctx, false); return; }
+  // Only patients book for themselves and reception books walk-ins. A
+  // doctor/admin reaching a doctor card (public profile, stale hash) gets
+  // the reason up front instead of a generic 403 at confirm time.
+  if (!rescheduleFrom && ctx.role !== 'Patient' && ctx.role !== 'Receptionist') {
+    ctx.showToast(ctx.t.bookingRoleNotAllowed);
+    return;
+  }
   ctx.setModal({
     title: rescheduleFrom ? ctx.t.reschedule
       : ctx.role === 'Receptionist' ? ctx.t.walkIn : ctx.t.bookAppointment,
@@ -1451,6 +1478,8 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
   const [confirmReady, setConfirmReady] = useState(false);
   const submittingRef = useRef(false);
   const [loadError, setLoadError] = useState(false);
+  const [standing, setStanding] = useState<NoShowStanding | null>(null);
+  const now = useNow(60000);
   const [reloadKey, setReloadKey] = useState(0);
   // One idempotency key per form instance, reused on retry (H6).
   const [idempotencyKey] = useState(() => newKey('book'));
@@ -1491,6 +1520,19 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
   useEffect(() => {
     if (ctx.patients.length && !patientId) setPatientId(String(ctx.patients[0].id));
   }, [ctx.patients, patientId]);
+
+  // A no-show-restricted patient must learn that before picking a slot,
+  // not from a generic permission toast after confirming.
+  useEffect(() => {
+    if (ctx.role !== 'Patient' || rescheduleFrom) return;
+    const abort = new AbortController();
+    api<NoShowStanding>('/api/appointments/no-show-standing', { signal: abort.signal })
+      .then(setStanding)
+      .catch(() => { /* advisory; server still enforces with a specific code */ });
+    return () => abort.abort();
+  }, [ctx.role, rescheduleFrom]);
+  const bookingRestricted = !!(standing?.restrictedUntilUtc
+    && Date.parse(standing.restrictedUntilUtc) > now);
 
   useEffect(() => {
     if (step !== 3 || reviewShownAt === null) return;
@@ -1602,7 +1644,7 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
         if (bookingFormSubmitAction(step) === 'advance') nextStep();
       }}>
       <div className="booking-provider">
-        <div className="avatar big">{initials(doctor.doctorName)}</div>
+        <DoctorAvatar name={doctor.doctorName} photoUrl={doctor.photoUrl} />
         <div className="booking-provider-main">
           <div className="between wrap-row">
             <div><h3>{doctor.doctorName}</h3><div className="specialty">{specialtyName(doctor.specialty, lang)}</div></div>
@@ -1622,6 +1664,10 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
           </button>;
         })}
       </div>
+
+      {bookingRestricted && (
+        <p className="field-error" role="alert">{t.bookingRestrictedNoShow}</p>
+      )}
 
       {step === 1 && <div className="booking-panel stack">
         <div><span className="eyebrow dark-eyebrow">{t.bookingStepSchedule}</span><h2>{t.selectDate}</h2><p className="muted">{t.bookingScheduleHint}</p></div>
@@ -1708,9 +1754,9 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
 
       <div className="booking-flow-footer">
         {step > 1 ? <button type="button" className="btn outline" disabled={busy} onClick={() => { setConfirmReady(false); setReviewShownAt(null); setStep(previousBookingStep(step)); }}>{t.bookingBack}</button> : <span className="booking-secure-note">{t.bookingSecureHint}</span>}
-        {step < 3 ? <button type="button" className="btn" disabled={step === 1 && !slot} onClick={nextStep}>
+        {step < 3 ? <button type="button" className="btn" disabled={bookingRestricted || (step === 1 && !slot)} onClick={nextStep}>
             {step === 1 && !slot ? t.chooseTime : t.bookingContinue}</button>
-          : <button type="button" className="btn" disabled={busy || !confirmReady}
+          : <button type="button" className="btn" disabled={busy || bookingRestricted || !confirmReady}
             onClick={() => void confirmBooking()}>{rescheduleFrom ? t.reschedule : onlinePayAllowed && payMethod === 'Online' ? t.payNow : t.confirmBooking}</button>}
       </div>
     </form>
@@ -1886,13 +1932,26 @@ function openProfile(ctx: Ctx, signOut: () => void) {
 
 function ProfileForm({ ctx }: { ctx: Ctx }) {
   const { t, user } = ctx;
+  const isDoctor = user?.roles.includes('Doctor') ?? false;
   const [fullName, setFullName] = useState(user?.fullName ?? '');
   const [phone, setPhone] = useState(user?.phone ?? '');
+  const [photoUrl, setPhotoUrl] = useState(user?.photoUrl ?? '');
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const wantsPasswordChange = Boolean(currentPassword || newPassword || confirmPassword);
+
+  // Current doctor photo comes from its own endpoint (identity from the
+  // token); /api/me does not carry it.
+  useEffect(() => {
+    if (!isDoctor) return;
+    let alive = true;
+    api<{ photoUrl: string | null }>('/api/doctor/profile')
+      .then((r) => { if (alive) setPhotoUrl(r.photoUrl ?? ''); })
+      .catch(() => { /* unapproved doctor: field stays empty, save reports it */ });
+    return () => { alive = false; };
+  }, [isDoctor]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -1901,8 +1960,17 @@ function ProfileForm({ ctx }: { ctx: Ctx }) {
       ctx.showToast(t.passwordMismatch);
       return;
     }
+    if (isDoctor && !isValidDoctorPhotoUrl(photoUrl)) {
+      ctx.showToast(t.doctorPhotoUrlInvalid);
+      return;
+    }
     setBusy(true);
     try {
+      // Doctor photo has its own endpoint; empty clears it (initials
+      // avatar). A failure here aborts before claiming anything saved.
+      if (isDoctor) {
+        await put('/api/doctor/profile/photo', { photoUrl: photoUrl.trim() || null });
+      }
       await put('/api/me', { fullName: fullName.trim(), phone: phone.trim() });
       try {
         ctx.updateUser(await fetchMe());
@@ -1934,6 +2002,10 @@ function ProfileForm({ ctx }: { ctx: Ctx }) {
       <div><label htmlFor="profile-email">{t.email}</label>
         <input id="profile-email" type="email" value={user?.email ?? ''} disabled dir="ltr"
           className="align-start" /></div>
+      {isDoctor && (
+        <DoctorPhotoField t={t} id="profile-photo" value={photoUrl}
+          doctorName={fullName} onChange={setPhotoUrl} />
+      )}
       <p className="muted">{t.changePasswordTitle} ({t.optional})</p>
       <p className="muted">{t.changePasswordOptionalHint}</p>
       <div><label htmlFor="profile-current-password">{t.currentPassword}</label>
@@ -1999,8 +2071,19 @@ function PageContent({ ctx, page }: { ctx: Ctx; page: Page }) {
   switch (page) {
     case 'dashboard': return <Dashboard ctx={ctx} />;
     case 'find':
-    case 'walkin':
+    case 'walkin': {
+      // Hash routing can land any role here (e.g. switching accounts keeps
+      // #/portal/find); only patients search-and-book, only reception
+      // books walk-ins. Explain instead of rendering a dead-end form.
+      const allowed = page === 'find' ? ctx.role === 'Patient' : ctx.role === 'Receptionist';
+      if (!allowed) return (
+        <div className="card empty empty-state" role="status">
+          <h1>{page === 'walkin' ? t.walkIn : t.findDoctor}</h1>
+          <p>{t.bookingRoleNotAllowed}</p>
+          <button type="button" className="btn" onClick={() => ctx.go('dashboard')}>{t.dashboard}</button>
+        </div>);
       return (<><h1>{page === 'walkin' ? t.walkIn : t.findDoctor}</h1><Directory ctx={ctx} /></>);
+    }
     case 'appointments':
       return <AppointmentsPage ctx={ctx} />;
     case 'family': return <FamilyPage ctx={ctx} />;
@@ -3021,7 +3104,7 @@ function NoShowStandingBanner({ ctx }: { ctx: Ctx }) {
       <div className="live-visit-icon"><Icon name="shield" size={22} /></div>
       <div className="stack gap-6 flex-1">
         <h2>{t.noShowPoints}</h2>
-        <p>{t.noShowStandingHint}</p>
+        <p>{restricted ? t.bookingRestrictedNoShow : t.noShowStandingHint}</p>
         <div className="standing-stats">
           <span><strong>{standing.activePoints}</strong>{t.noShowPoints}</span>
           {standing.maxActiveBookings != null && (
@@ -4199,12 +4282,11 @@ function DoctorSignupForm({ ctx, inviteToken }: { ctx: Ctx; inviteToken: string 
   const [form, setForm] = useState({
     fullName: '', email: '', phone: '', password: '',
     specializationID: ctx.specs[0]?.id ?? 0,
-    licenseNumber: '', bio: '', experienceYears: '',
+    licenseNumber: '', bio: '', experienceYears: '', photoUrl: '',
   });
   const [inviteState, setInviteState] = useState<'checking' | 'valid' | 'invalid'>('checking');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const captcha = useCaptcha();
   const set = (k: string) =>
     (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) =>
       setForm({ ...form, [k]: e.target.value });
@@ -4228,6 +4310,7 @@ function DoctorSignupForm({ ctx, inviteToken }: { ctx: Ctx; inviteToken: string 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (busy) return;
+    if (!isValidDoctorPhotoUrl(form.photoUrl)) { setError(t.doctorPhotoUrlInvalid); return; }
     setBusy(true); setError('');
     try {
       const data = await post<AuthResponse>('/api/auth/register-doctor', {
@@ -4238,12 +4321,11 @@ function DoctorSignupForm({ ctx, inviteToken }: { ctx: Ctx; inviteToken: string 
         licenseNumber: form.licenseNumber.trim() || null,
         bio: form.bio.trim() || null,
         experienceYears: form.experienceYears === '' ? null : Number(form.experienceYears),
-        ...captcha.payload(),
+        photoUrl: form.photoUrl.trim() || null,
       }, { suppressUnauthorizedHandler: true });
       await ctx.afterAuth(parseAuthResponse(data));
     } catch (err) {
       setError(errorText(t, err));
-      void captcha.refresh();
     } finally { setBusy(false); }
   }
   if (inviteState === 'checking') return <div className="empty">{t.loading}</div>;
@@ -4284,7 +4366,9 @@ function DoctorSignupForm({ ctx, inviteToken }: { ctx: Ctx; inviteToken: string 
           onChange={set('experienceYears')} /></div>
       <div><label htmlFor="ds-bio">{t.doctorBio}</label>
         <textarea id="ds-bio" maxLength={1000} value={form.bio} onChange={set('bio')} /></div>
-      <CaptchaField ctx={ctx} idPrefix="ds" captcha={captcha} />
+      <DoctorPhotoField t={t} id="ds-photo" value={form.photoUrl}
+        doctorName={form.fullName}
+        onChange={(photoUrl) => setForm({ ...form, photoUrl })} />
       {error && <p className="field-error" role="alert">{error}</p>}
       <button type="submit" className="btn" disabled={busy}>
         {busy ? t.creatingAccount : t.createDoctorAccount}
@@ -4481,19 +4565,33 @@ function AdminDoctorApplications({ ctx }: { ctx: Ctx }) {
 function ApproveDoctorForm({ ctx, application, onSaved }: {
   ctx: Ctx; application: DoctorApplication; onSaved: () => void;
 }) {
-  const { t } = ctx;
+  const { t, lang } = ctx;
   const [linkClinic, setLinkClinic] = useState(false);
   const [clinicID, setClinicID] = useState(
     application.requestedClinicId ?? (application.requestsNewClinic ? 0 : ctx.clinics[0]?.id ?? 0));
   const [price, setPrice] = useState(300);
   const [durationMinutes, setDurationMinutes] = useState(30);
   const [maxPatientsPerDay, setMaxPatientsPerDay] = useState('');
+  const [latitude, setLatitude] = useState('');
+  const [longitude, setLongitude] = useState('');
+  const [photos, setPhotos] = useState<ClinicPhotoRequest[]>([]);
+  const [error, setError] = useState('');
+  const createsNewClinic = linkClinic && clinicID === 0;
   return (
     <form onSubmit={(e) => {
       e.preventDefault();
+      const coords = createsNewClinic
+        ? parseCoordinateInput(latitude, longitude)
+        : { ok: true as const, latitude: null, longitude: null };
+      if (!coords.ok) { setError(coordinateErrorText(t, coords.reason)); return; }
+      setError('');
       void act(ctx, () => post(`/api/admin/doctor-applications/${application.doctorId}/approve`, {
         linkClinic,
         clinicID: linkClinic && clinicID > 0 ? clinicID : null,
+        // Location + photos apply atomically only to the newly created
+        // clinic; an existing clinic's pin/photos are never overwritten.
+        latitude: coords.latitude, longitude: coords.longitude,
+        photos: createsNewClinic ? photos : null,
         price, durationMinutes,
         maxPatientsPerDay: maxPatientsPerDay === '' ? null : Number(maxPatientsPerDay),
       }), t.approveApplication).then(onSaved);
@@ -4523,7 +4621,14 @@ function ApproveDoctorForm({ ctx, application, onSaved }: {
       <div><label htmlFor="approve-cap">{t.maxPatientsPerDay}</label>
         <input id="approve-cap" type="number" min={1} max={500} value={maxPatientsPerDay}
           onChange={(e) => setMaxPatientsPerDay(e.target.value)} /></div>
+      {createsNewClinic && (
+        <ClinicLocationPhotosSection t={t} lang={lang} idPrefix="approve-clinic"
+          latitude={latitude} longitude={longitude}
+          onCoordinatesChange={(lat, lng) => { setLatitude(lat); setLongitude(lng); }}
+          photos={photos} onPhotosChange={setPhotos} />
+      )}
       </>)}
+      {error && <p className="field-error" role="alert">{error}</p>}
       <button type="submit" className="btn">{t.approveApplication}</button>
     </form>
   );
@@ -4629,14 +4734,20 @@ function DoctorEditForm({ ctx, doctor, onSaved }: {
   const [fullName, setFullName] = useState(doctor.fullName);
   const [phone, setPhone] = useState(doctor.phone ?? '');
   const [subtitle, setSubtitle] = useState(doctor.subtitle ?? '');
+  const [photoUrl, setPhotoUrl] = useState(doctor.photoUrl ?? '');
+  const [error, setError] = useState('');
   const [specializationID, setSpecializationID] = useState(doctor.specializationId);
   return (
     <form onSubmit={(e) => {
       e.preventDefault();
+      if (!isValidDoctorPhotoUrl(photoUrl)) { setError(t.doctorPhotoUrlInvalid); return; }
+      setError('');
       void act(ctx, () => put(`/api/admin/doctors/${doctor.doctorId}`, {
         // Empty phone must be null: DTO StringLength(min 7) rejects "" with 400.
+        // Empty photoUrl clears the photo server-side.
         fullName: fullName.trim(), phone: phone.trim() || null,
         subtitle: subtitle.trim() || null, specializationID,
+        photoUrl: photoUrl.trim(),
       }), t.save).then(onSaved);
     }}>
       <div><label htmlFor="doctor-edit-name">{t.fullName}</label>
@@ -4655,6 +4766,9 @@ function DoctorEditForm({ ctx, doctor, onSaved }: {
             <option key={sp.id} value={sp.id}>{specialtyName(sp.name, lang)}</option>
           ))}
         </select></div>
+      <DoctorPhotoField t={t} id="doctor-edit-photo" value={photoUrl}
+        doctorName={fullName} onChange={setPhotoUrl} />
+      {error && <p className="field-error" role="alert">{error}</p>}
       <button type="submit" className="btn">{t.save}</button>
     </form>
   );
@@ -4663,18 +4777,22 @@ function DoctorEditForm({ ctx, doctor, onSaved }: {
 function DoctorForm({ ctx, onSaved }: { ctx: Ctx; onSaved?: () => void }) {
   const { t, lang } = ctx;
   const [form, setForm] = useState({
-    fullName: '', email: '', phone: '', password: '', subtitle: '',
+    fullName: '', email: '', phone: '', password: '', subtitle: '', photoUrl: '',
     specializationID: ctx.specs[0]?.id ?? 0, clinicID: ctx.clinics[0]?.id ?? 0,
     price: 300, durationMinutes: 30,
   });
   const set = (k: string, num = false) =>
     (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
       setForm({ ...form, [k]: num ? Number(e.target.value) : e.target.value });
+  const [error, setError] = useState('');
   return (
     <form onSubmit={(e) => {
       e.preventDefault();
+      if (!isValidDoctorPhotoUrl(form.photoUrl)) { setError(t.doctorPhotoUrlInvalid); return; }
+      setError('');
       void act(ctx, () => post('/api/admin/doctors',
-        { ...form, password: form.password || undefined }), t.save).then(onSaved);
+        { ...form, photoUrl: form.photoUrl.trim() || null,
+          password: form.password || undefined }), t.save).then(onSaved);
     }}>
       <div><label htmlFor="fld-app-13">{t.fullName}</label>
         <input id="fld-app-13" required value={form.fullName} onChange={set('fullName')} /></div>
@@ -4701,6 +4819,10 @@ function DoctorForm({ ctx, onSaved }: { ctx: Ctx; onSaved?: () => void }) {
       <div><label htmlFor="fld-app-21">{t.duration}</label>
         <input id="fld-app-21" required type="number" min={5} max={240} value={form.durationMinutes}
           onChange={set('durationMinutes', true)} /></div>
+      <DoctorPhotoField t={t} id="doctor-create-photo" value={form.photoUrl}
+        doctorName={form.fullName}
+        onChange={(photoUrl) => setForm({ ...form, photoUrl })} />
+      {error && <p className="field-error" role="alert">{error}</p>}
       <button type="submit" className="btn">{t.save}</button>
     </form>
   );
@@ -4722,7 +4844,7 @@ function SpecializationForm({ ctx }: { ctx: Ctx }) {
 }
 
 function AdminClinics({ ctx }: { ctx: Ctx }) {
-  const { t } = ctx;
+  const { t, lang } = ctx;
   const confirm = useConfirm();
   // Admin list (incl. inactive) — ctx.clinics is the public active-only list, so a
   // deactivated clinic would disappear here and could never be reactivated.
@@ -4779,6 +4901,12 @@ function AdminClinics({ ctx }: { ctx: Ctx }) {
                 <button type="button" className="btn secondary" onClick={() => ctx.setModal({
                   title: `${t.paymentPolicy} · ${c.name}`, body: <PaymentPolicyForm ctx={ctx} clinicId={c.id} />,
                 })}>{t.paymentPolicy}</button>
+                <button type="button" className="btn outline" onClick={() => ctx.setModal({
+                  title: `${t.clinicPhotoManage} · ${c.name}`,
+                  body: <ClinicPhotoManager t={t} lang={lang} clinicName={c.name}
+                    basePath={`/api/admin/clinics/${c.id}/photos`}
+                    showToast={ctx.showToast} />,
+                })}><Icon name="pin" size={15} /> {t.clinicPhotoManage}</button>
                 <div className="family-actions">
                   <button type="button" className="btn outline small" onClick={() => ctx.setModal({
                     title: t.editClinic, body: <ClinicForm ctx={ctx} initial={c} onSaved={reload} />,
@@ -4833,33 +4961,84 @@ function PaymentPolicyForm({ ctx, clinicId }: { ctx: Ctx; clinicId: number }) {
   </form>;
 }
 
+/** Localised message for a parseCoordinateInput failure reason. */
+function coordinateErrorText(
+  t: Dict,
+  reason: 'bothOrNone' | 'notNumber' | 'latitudeRange' | 'longitudeRange',
+): string {
+  if (reason === 'bothOrNone') return t.clinicCoordinatesBothOrNone;
+  if (reason === 'notNumber') return t.clinicCoordinatesNotNumber;
+  if (reason === 'latitudeRange') return t.clinicLatitudeRange;
+  return t.clinicLongitudeRange;
+}
+
+/** Existing clinic photos as editable drafts for the clinic form section. */
+function photoDrafts(
+  photos: { id: number; url: string; sourceName: string | null; attribution: string | null;
+    captionAr: string | null; captionEn: string | null; kind: string; sortOrder: number }[]
+    | undefined,
+): ClinicPhotoRequest[] {
+  return (photos ?? []).map((photo) => ({
+    url: photo.url,
+    sourceName: photo.sourceName ?? '', attribution: photo.attribution ?? '',
+    captionAr: photo.captionAr, captionEn: photo.captionEn,
+    kind: photo.kind, sortOrder: photo.sortOrder,
+  }));
+}
+
 function ClinicForm({ ctx, initial, onSaved }: { ctx: Ctx; initial?: Clinic; onSaved?: () => void }) {
-  const { t } = ctx;
+  const { t, lang } = ctx;
   const [form, setForm] = useState({
     name: initial?.name ?? '', address: initial?.address ?? '', phone: initial?.phone ?? '',
+    latitude: initial?.latitude?.toString() ?? '',
+    longitude: initial?.longitude?.toString() ?? '',
   });
+  const [photos, setPhotos] = useState<ClinicPhotoRequest[]>(() => photoDrafts(initial?.photos));
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement>) =>
     setForm({ ...form, [k]: e.target.value });
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    const coords = parseCoordinateInput(form.latitude, form.longitude);
+    if (!coords.ok) { setError(coordinateErrorText(t, coords.reason)); return; }
+    setBusy(true); setError('');
+    // Preserve email: ClinicDto carries it and PUT replaces the row, so omitting
+    // it would wipe a stored clinic email on every edit. Location + photos
+    // travel in the same request so the clinic is saved atomically; a
+    // server failure is shown inline and success is never claimed.
+    const body: AdminClinicRequest = {
+      name: form.name.trim(), address: form.address.trim(),
+      phone: form.phone.trim() || null, email: initial?.email ?? null,
+      latitude: coords.latitude, longitude: coords.longitude,
+      photos,
+    };
+    try {
+      if (initial) await put(`/api/admin/clinics/${initial.id}`, body);
+      else await post('/api/admin/clinics', body);
+      ctx.setModal(null);
+      ctx.showToast(t.save);
+      onSaved?.();
+      await ctx.refresh();
+    } catch (err) {
+      setError(errorText(t, err));
+    } finally { setBusy(false); }
+  }
   return (
-    <form onSubmit={(e) => {
-      e.preventDefault();
-      // Preserve email: ClinicDto carries it and PUT replaces the row, so omitting
-      // it would wipe a stored clinic email on every edit.
-      const body = {
-        name: form.name.trim(), address: form.address.trim(),
-        phone: form.phone.trim() || null, email: initial?.email ?? null,
-      };
-      void act(ctx, () => (initial
-        ? put(`/api/admin/clinics/${initial.id}`, body)
-        : post('/api/admin/clinics', body)), t.save).then(onSaved);
-    }}>
+    <form onSubmit={submit}>
       <div><label>{t.clinic}</label>
         <input required value={form.name} onChange={set('name')} /></div>
       <div><label htmlFor="fld-app-23">{t.address}</label>
         <input id="fld-app-23" required value={form.address} onChange={set('address')} /></div>
       <div><label htmlFor="fld-app-24">{t.phone}</label>
         <input autoComplete="tel" id="fld-app-24" type="tel" value={form.phone} onChange={set('phone')} /></div>
-      <button type="submit" className="btn">{t.save}</button>
+      <ClinicLocationPhotosSection t={t} lang={lang} idPrefix="admin-clinic"
+        latitude={form.latitude} longitude={form.longitude}
+        onCoordinatesChange={(latitude, longitude) => setForm({ ...form, latitude, longitude })}
+        photos={photos} onPhotosChange={setPhotos} />
+      {error && <p className="field-error" role="alert">{error}</p>}
+      <button type="submit" className="btn" disabled={busy}>{t.save}</button>
     </form>
   );
 }
@@ -5875,6 +6054,14 @@ function MyClinicsPage({ ctx }: { ctx: Ctx }) {
                     title: t.editClinic,
                     body: <MyClinicForm ctx={ctx} initial={clinic} onSaved={reload} />,
                   })}><Icon name="edit" size={15} /> {t.edit}</button>
+                  {clinic.canEditClinicDetails && (
+                    <button type="button" className="btn small outline" onClick={() => ctx.setModal({
+                      title: `${t.clinicPhotoManage} · ${clinic.name}`,
+                      body: <ClinicPhotoManager t={t} lang={lang} clinicName={clinic.name}
+                        basePath={`/api/doctor/clinics/${clinic.clinicId}/photos`}
+                        showToast={ctx.showToast} />,
+                    })}><Icon name="pin" size={15} /> {t.clinicPhotoManage}</button>
+                  )}
                   <button type="button"
                     className={`btn small ${clinic.assignmentActive ? 'danger' : 'light'}`}
                     onClick={() => void toggle(clinic)}>
@@ -5905,9 +6092,12 @@ function MyClinicForm({ ctx, initial, onSaved }: {
     maxPatientsPerDay: initial?.maxPatientsPerDay?.toString() ?? '',
     startTime: initial?.startTime ?? '17:00',
     endTime: initial?.endTime ?? '22:00',
+    latitude: initial?.latitude?.toString() ?? '',
+    longitude: initial?.longitude?.toString() ?? '',
   });
   const [workingDays, setWorkingDays] = useState<number[]>(
     initial?.workingDays?.length ? initial.workingDays : [6, 0, 1, 2, 3, 4]);
+  const [photos, setPhotos] = useState<ClinicPhotoRequest[]>(() => photoDrafts(initial?.photos));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const set = (k: string) =>
@@ -5921,13 +6111,19 @@ function MyClinicForm({ ctx, initial, onSaved }: {
     e.preventDefault();
     if (busy) return;
     if (workingDays.length === 0) { setError(t.workingDays); return; }
+    const coords = parseCoordinateInput(form.latitude, form.longitude);
+    if (!coords.ok) { setError(coordinateErrorText(t, coords.reason)); return; }
     setBusy(true); setError('');
-    const payload = {
+    const payload: DoctorClinicRequest = {
       name: form.name.trim(), address: form.address.trim(),
       city: form.city.trim() || null, phone: form.phone.trim() || null,
       price: Number(form.price), durationMinutes: Number(form.durationMinutes),
       maxPatientsPerDay: form.maxPatientsPerDay === '' ? null : Number(form.maxPatientsPerDay),
       workingDays, startTime: form.startTime, endTime: form.endTime,
+      latitude: coords.latitude, longitude: coords.longitude,
+      // Location photos travel with the clinic request (atomic save);
+      // on edit this is the full desired set.
+      photos,
     };
     try {
       if (initial) await put(`/api/doctor/clinics/${initial.clinicId}`, payload);
@@ -5956,6 +6152,11 @@ function MyClinicForm({ ctx, initial, onSaved }: {
             value={form.phone} onChange={set('phone')} placeholder="01xxxxxxxxx"
             dir="ltr" className="align-start" /></div>
       </div>
+      <ClinicLocationPhotosSection t={t} lang={lang} idPrefix="mc"
+        disabled={detailsLocked}
+        latitude={form.latitude} longitude={form.longitude}
+        onCoordinatesChange={(latitude, longitude) => setForm({ ...form, latitude, longitude })}
+        photos={photos} onPhotosChange={setPhotos} />
       <div className="grid two gap-12">
         <div><label htmlFor="mc-price">{t.price}</label>
           <input id="mc-price" required type="number" min={0} value={form.price} onChange={set('price')} /></div>

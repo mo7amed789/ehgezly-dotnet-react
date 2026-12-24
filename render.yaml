@@ -33,8 +33,6 @@ services:
         value: "0"
       - key: Cors__AllowedOrigins__0
         value: https://ehgezly.pages.dev
-      - key: Captcha__Enabled
-        value: "true"
       # Litestream -> Backblaze B2 (bucket/endpoint/keys from the B2 console).
       - key: LITESTREAM_PATH
         value: ehgezly/db

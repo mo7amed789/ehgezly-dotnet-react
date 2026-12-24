@@ -309,13 +309,6 @@ footer { text-align: center; color: var(--muted); padding: 24px; font-size: 13px
   border-color: var(--primary); background: #f1eef7;
   box-shadow: 0 0 0 2px rgba(76, 63, 125, .12);
 }
-.captcha-row { align-items: stretch; }
-.captcha-question {
-  display: inline-flex; align-items: center; padding: 8px 14px;
-  border: 1px dashed #b9b0d4; border-radius: 8px; background: #fff;
-  font-family: Consolas, monospace; font-weight: 700; letter-spacing: 1px;
-}
-.captcha-input { max-width: 130px; }
 .token-box {
   background: #fff; border: 1px dashed #b9b0d4; padding: 10px 12px;
   border-radius: 8px; font-family: Consolas, monospace; font-size: 12px;
@@ -2107,3 +2100,124 @@ aside > .nav-label:first-of-type { border-top: none; margin-top: 0; padding-top:
   display: inline-flex; align-items: center; justify-content: center;
 }
 aside select { background: #1a2438; border-color: rgba(255,255,255,.16); border-radius: 10px; }
+
+/* ---------- Clinic map / location (Ondel navy/lavender) ---------- */
+.clinic-map { display: grid; gap: 14px; min-width: 0; }
+.clinic-map-head h2 { display: flex; align-items: center; gap: 8px; color: var(--primary); }
+.clinic-map-actions { gap: 8px; }
+.clinic-map-btn { min-height: 44px; min-width: 44px; }
+.clinic-map-privacy, .clinic-map-status { margin: 0; }
+.clinic-map-canvas {
+  width: 100%; max-width: 100%; height: 340px; border-radius: var(--r-md);
+  border: 1px solid var(--border); overflow: hidden; background: var(--lavender);
+}
+.clinic-map-fallback {
+  display: grid; justify-items: center; gap: 10px; text-align: center;
+  padding: 26px 18px; border-radius: var(--r-md);
+  border: 1px dashed var(--lavender-deep); background: var(--soft); color: var(--muted);
+}
+.clinic-map-fallback-icon {
+  width: 60px; height: 60px; border-radius: 50%; display: grid; place-items: center;
+  background: #fff; color: var(--violet); border: 1px solid var(--border);
+}
+.clinic-map-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.clinic-map-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  flex-wrap: wrap; padding: 14px 16px; border: 1px solid var(--border);
+  border-radius: var(--r-md); background: #fff; min-width: 0;
+}
+.clinic-map-item-main { display: grid; gap: 2px; min-width: 0; flex: 1 1 220px; overflow-wrap: anywhere; }
+.clinic-map-coords { font-size: 12px; }
+.clinic-map-distance {
+  justify-self: start; margin-top: 4px; padding: 3px 10px; border-radius: var(--r-pill);
+  background: var(--lavender); color: var(--violet); font-weight: 700; font-size: 13px;
+}
+.clinic-map a:focus-visible, .clinic-map button:focus-visible {
+  outline: 3px solid var(--primary); outline-offset: 2px;
+  box-shadow: 0 0 0 5px rgba(76, 63, 125, .18);
+}
+@media (max-width: 640px) {
+  .clinic-map-canvas { height: 280px; }
+  .clinic-map-actions { width: 100%; }
+  .clinic-map-actions .clinic-map-btn { flex: 1 1 auto; }
+  .clinic-map-item .clinic-map-btn { width: 100%; }
+}
+
+/* ---------- Clinic location photos + doctor photo ---------- */
+.clinic-photos { display: grid; gap: 12px; min-width: 0; }
+.clinic-photos h3 { display: flex; align-items: center; gap: 8px; color: var(--primary); }
+.clinic-photo-main { margin: 0; position: relative; display: grid; gap: 8px; }
+.clinic-photo-main > img {
+  width: 100%; max-width: 100%; aspect-ratio: 16 / 10; object-fit: cover;
+  border-radius: var(--r-md); border: 1px solid var(--border); background: var(--lavender);
+}
+.clinic-photo-broken {
+  aspect-ratio: 16 / 10; display: grid; place-items: center; align-content: center; gap: 8px;
+  border-radius: var(--r-md); border: 1px dashed var(--lavender-deep);
+  background: var(--soft); color: var(--muted); text-align: center; padding: 18px;
+}
+.clinic-photo-kind {
+  position: absolute; top: 12px; inset-inline-start: 12px; padding: 4px 12px;
+  border-radius: var(--r-pill); background: rgba(22, 35, 58, .82); color: #fff;
+  font-size: 13px; font-weight: 700;
+}
+.clinic-photo-nav {
+  position: absolute; top: 38%; width: 44px; height: 44px; border-radius: 50%;
+  background: rgba(255, 255, 255, .92); color: var(--primary); font-size: 26px;
+  display: grid; place-items: center; box-shadow: var(--shadow-card);
+}
+.clinic-photo-prev { inset-inline-start: 10px; }
+.clinic-photo-next { inset-inline-end: 10px; }
+html[dir="rtl"] .clinic-photo-prev { transform: scaleX(-1); }
+html[dir="rtl"] .clinic-photo-next { transform: scaleX(-1); }
+.clinic-photo-caption { display: grid; gap: 2px; overflow-wrap: anywhere; }
+.clinic-photo-thumbs { display: flex; gap: 8px; flex-wrap: wrap; }
+.clinic-photo-thumb {
+  width: 64px; height: 48px; min-width: 44px; min-height: 44px; padding: 0;
+  border-radius: 10px; overflow: hidden; border: 2px solid transparent; background: var(--lavender);
+}
+.clinic-photo-thumb.active { border-color: var(--violet); }
+.clinic-photo-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.clinic-photo-manage-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.clinic-photo-manage-item {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: #fff;
+}
+.clinic-photo-manage-item > img {
+  width: 84px; height: 60px; object-fit: cover; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--lavender); flex-shrink: 0;
+}
+.clinic-photo-manage-main { display: grid; gap: 2px; flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.clinic-photo-draft { display: grid; gap: 12px; }
+.clinic-photo-preview { margin: 0; position: relative; max-width: 420px; }
+.clinic-photo-preview > img {
+  width: 100%; aspect-ratio: 16 / 10; object-fit: cover; display: block;
+  border-radius: var(--r-md); border: 1px solid var(--border); background: var(--lavender);
+}
+.clinic-location-photos {
+  display: grid; gap: 14px; min-width: 0; margin: 0;
+  border: 1px solid var(--border); border-radius: var(--r-md);
+  background: #fbfaff; padding: 16px;
+}
+.clinic-location-photos > legend {
+  font-weight: 800; color: var(--primary); padding-inline: 6px; font-size: 16px;
+}
+.clinic-maps-link-row { flex-wrap: nowrap; align-items: stretch; }
+.clinic-maps-link-row input { min-width: 0; }
+.clinic-geo-hint { display: block; margin-top: 6px; }
+.clinic-photos-form { display: grid; gap: 12px; border-top: 1px solid var(--border); padding-top: 14px; }
+.avatar-photo { padding: 0; overflow: hidden; background: var(--lavender); }
+.avatar-photo img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.doctor-photo-field { display: grid; gap: 6px; }
+.doctor-photo-row { flex-wrap: nowrap; }
+.doctor-photo-row input { min-width: 0; }
+.clinic-photos button:focus-visible, .clinic-photo-thumb:focus-visible,
+.clinic-location-photos button:focus-visible {
+  outline: 3px solid var(--primary); outline-offset: 2px;
+  box-shadow: 0 0 0 5px rgba(76, 63, 125, .18);
+}
+@media (max-width: 640px) {
+  .clinic-maps-link-row { flex-wrap: wrap; }
+  .clinic-maps-link-row .btn { width: 100%; }
+  .clinic-photo-manage-item .btn { width: 100%; }
+}

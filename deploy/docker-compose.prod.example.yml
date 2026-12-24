@@ -71,7 +71,6 @@ services:
       Payments__Provider: None
       Payments__OnlineEnabled: "false"
       Payments__AllowSimulatedOutsideDevelopment: "false"
-      Captcha__Enabled: "true"
       Jwt__Issuer: EhGezly
       Jwt__Audience: EhGezly
       Jwt__LifetimeMinutes: "120"

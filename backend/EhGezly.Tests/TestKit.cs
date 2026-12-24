@@ -101,8 +101,8 @@ public static class TestKit
             ["Jwt:Key"] = "test-only-signing-key-for-ehg ezly-unit-tests-0123456789-abcdefghijklmnopqrstuvwxyz",
             ["Jwt:Issuer"] = "EhGezly",
             ["Jwt:Audience"] = "EhGezly",
-            ["DemoMode"] = "true", // Development+DemoMode also bypasses the captcha in direct-controller tests
-            ["Demo:Password"] = DemoPassword
+            ["Demo:Password"] = DemoPassword,
+            ["DemoMode"] = "true"
         }).Build();
 
     /// <summary>RequestServices for direct-controller tests: controllers fail closed when

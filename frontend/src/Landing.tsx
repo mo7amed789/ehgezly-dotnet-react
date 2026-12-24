@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Clinic, DoctorCard, Specialization } from './api';
 import { specialtyName, type Dict, type Lang } from './i18n';
 import { staticPages } from './content';
-import { initials, money } from './time';
+import { money } from './time';
 import { Icon, NextAvailableChip } from './components/ui';
+import { DoctorAvatar } from './components/DoctorPhoto';
 
 /**
  * Public landing (calm lavender scene identity, original code), wired to the
@@ -958,7 +959,7 @@ export function LandingTop(props: LandingProps) {
           {spotlight && (
             <article className="landing-spotlight doctor-card" aria-label={spotlight.doctorName}>
               <div className="doctor-card-top row">
-                <div className="avatar big">{initials(spotlight.doctorName)}</div>
+                <DoctorAvatar name={spotlight.doctorName} photoUrl={spotlight.photoUrl} />
                 <div className="doctor-card-head">
                   <h2>
                     <a className="plain-link" href={`#/doctor/${spotlight.doctorId}`}>
@@ -1034,7 +1035,7 @@ export function LandingTop(props: LandingProps) {
               <article key={`${d.doctorId}-${d.clinicId}`}
                 className="card doctor doctor-card landing-doctor-card">
                 <div className="doctor-card-top row">
-                  <div className="avatar big">{initials(d.doctorName)}</div>
+                  <DoctorAvatar name={d.doctorName} photoUrl={d.photoUrl} />
                   <div className="doctor-card-head">
                     <h3><a className="plain-link" href={`#/doctor/${d.doctorId}`}>{d.doctorName}</a></h3>
                     <div className="specialty">{specialtyName(d.specialty, lang)}</div>

@@ -17,7 +17,7 @@ public class SecurityReviewTests
     {
         using var t = new TestDb(); var db = t.Db;
         var config = new ConfigurationBuilder().AddInMemoryCollection(
-            new Dictionary<string, string?> { ["DemoMode"] = "false", ["Captcha:Enabled"] = "false" }).Build();
+            new Dictionary<string, string?> { ["DemoMode"] = "false" }).Build();
         var auth = WithHttp(new AuthController(db, config));
         var (status, _) = await Result(await auth.Login(
             new LoginDto { Email = "admin@ehgezly.local", Password = DemoPassword }));
@@ -91,5 +91,56 @@ public class SecurityReviewTests
     public void BootstrapPassword_UsesDenylist()
     {
         Assert.NotNull(AdminBootstrap.ValidatePassword("Password123!abcd"));
+    }
+
+    [Fact]
+    public async Task Book_DoctorOrAdminRole_403WithSpecificCode()
+    {
+        // Regression 2026-12-24: a doctor/admin account reached the patient
+        // booking form and got a bare 403 at confirm. The gate must return
+        // a specific code the UI can explain, and create nothing.
+        using var t = new TestDb(); var db = t.Db;
+        foreach (var (uid, role) in new[] { (DoctorUserId, "Doctor"), (AdminUserId, "PlatformAdmin") })
+        {
+            var (status, body) = await Result(await Appointments(db, uid, role).Book(new BookDto
+            {
+                SessionID = 1, StartMinutes = 1140, PatientID = 1, PaymentMethod = "Cash"
+            }));
+            Assert.Equal(403, status);
+            Assert.Equal("booking_role_not_allowed", body!.Value.GetProperty("code").GetString());
+        }
+        Assert.Equal(0, await db.Appointments.CountAsync());
+    }
+
+    [Fact]
+    public async Task Csp_MapsAllowanceOnlyWhenOptedIn_AndGeolocationSelf()
+    {
+        // Default: no Google Maps host anywhere in CSP; geolocation is
+        // same-origin only (clinic map "my location"), camera/mic stay off.
+        using var file = new FileTestDb();
+        await using (var host = await NotificationTestHost.StartAsync(file, jobs: false))
+        {
+            var resp = await host.Client.GetAsync("/api/health/live");
+            var csp = resp.Headers.GetValues("Content-Security-Policy").Single();
+            Assert.Contains("script-src 'self';", csp);
+            Assert.Contains("connect-src 'self';", csp);
+            Assert.DoesNotContain("maps.googleapis.com", csp);
+            var permissions = resp.Headers.GetValues("Permissions-Policy").Single();
+            Assert.Equal("camera=(), microphone=(), geolocation=(self)", permissions);
+        }
+        // Opt-in (set together with the frontend VITE_GOOGLE_MAPS_API_KEY):
+        // maps.googleapis.com appears in script-src/connect-src only; every
+        // other directive is unchanged.
+        using var file2 = new FileTestDb();
+        await using var mapsHost = await NotificationTestHost.StartAsync(file2, jobs: false,
+            extra: new Dictionary<string, string?> { ["Maps:GoogleMapsJsEnabled"] = "true" });
+        var mapsResp = await mapsHost.Client.GetAsync("/api/health/live");
+        var mapsCsp = mapsResp.Headers.GetValues("Content-Security-Policy").Single();
+        Assert.Contains("script-src 'self' https://maps.googleapis.com;", mapsCsp);
+        Assert.Contains("connect-src 'self' https://maps.googleapis.com;", mapsCsp);
+        Assert.Contains("object-src 'none'", mapsCsp);
+        Assert.Contains("frame-ancestors 'none'", mapsCsp);
+        Assert.DoesNotContain("'unsafe-eval'", mapsCsp);
+        Assert.DoesNotContain("script-src 'self' https://maps.googleapis.com 'unsafe-inline'", mapsCsp);
     }
 }

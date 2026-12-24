@@ -1,11 +1,16 @@
 # Security headers for the static frontend on Cloudflare Pages.
 # Mirrors the headers the ASP.NET Core backend sets when it serves wwwroot
 # itself, so protection does not depend on which host serves the page.
+# Default CSP has no Google Maps allowance. ONLY if this static build was made
+# with VITE_GOOGLE_MAPS_API_KEY, add https://maps.googleapis.com to script-src
+# and connect-src below (nothing else) — the backend equivalent is the opt-in
+# Maps__GoogleMapsJsEnabled=true. geolocation=(self) is required for the
+# clinic map's click-only "my location" distance estimate.
 /*
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
   Referrer-Policy: strict-origin-when-cross-origin
-  Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Permissions-Policy: camera=(), microphone=(), geolocation=(self)
   Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'
 
 # Vite emits content-hashed asset filenames: safe to cache forever.
