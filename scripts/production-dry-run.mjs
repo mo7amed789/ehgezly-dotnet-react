@@ -245,16 +245,6 @@ async function api(method, route, { token, body, headers = {}, expected = 200, b
 }
 
 
-// Arithmetic captcha is enforced on register/login in Production: fetch a
-// challenge and solve it like a human would (question: "ما ناتج a + b؟").
-async function withCaptcha(body) {
-  const r = await api('GET', '/api/auth/captcha');
-  const m = /(\d+)\s*([+\-×x*])\s*(\d+)/.exec(r.json.question);
-  assert.ok(m, `unparseable captcha question: ${r.json.question}`);
-  const a = Number(m[1]), b = Number(m[3]);
-  const answer = m[2] === '+' ? a + b : m[2] === '-' ? a - b : a * b;
-  return { ...body, captchaId: r.json.id, captchaAnswer: String(answer) };
-}
 
 // ---------------------------------------------------------------------------
 // 1) Explicit migrations + Round 7A/7B verification + admin bootstrap CLI
@@ -262,7 +252,7 @@ async function withCaptcha(body) {
 efUpdate(dbPath); // all sixteen migrations on a new disposable DB
 const mainInfo = dbTool(['verify', dbPath]);
 assert.equal(mainInfo.ok, true);
-assert.equal(mainInfo.migrations.length, 16);
+assert.equal(mainInfo.migrations.length, 18);
 assert.equal(mainInfo.emailRemoved, true);
 assert.equal(mainInfo.round7aMigrated, true);
 assert.equal(mainInfo.round7bMigrated, true);
@@ -396,7 +386,7 @@ results.security = {
 // Demo disabled in Production
 const demo = await api('POST', '/api/auth/demo', { body: { role: 'PlatformAdmin' }, expected: 404 });
 assert.equal(demo.status, 404);
-const adminLogin = await api('POST', '/api/auth/login', { body: await withCaptcha({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD }) });
+const adminLogin = await api('POST', '/api/auth/login', { body: ({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD }) });
 adminToken = adminLogin.json.token; tokens.admin = adminToken;
 assert.equal(adminLogin.json.user.roles[0], 'PlatformAdmin');
 const me = await api('GET', '/api/me', { token: adminToken });
@@ -475,7 +465,7 @@ results.e2e.sessionWindow = { todaySessionId: created.sessionId, bookingSessionI
   bookingStartMinutes, lateNightShift };
 
 // Patient registration + cash booking + online payment rejection
-const reg = await api('POST', '/api/auth/register', { body: await withCaptcha({
+const reg = await api('POST', '/api/auth/register', { body: ({
   fullName: 'Patient Stage One', email: PATIENT_EMAIL, phone: PHONE_PATIENT, password: PATIENT_PASSWORD,
 }) });
 patientToken = reg.json.token; tokens.patientOld = patientToken;
@@ -505,7 +495,7 @@ results.e2e.onlineCheckoutDisabled = { book: onlineBook.status, payOnline: payOn
 // Staff logins. Admin-created staff have MustChangePassword=true: the first
 // login may only call /api/me, change-password, and logout until changed.
 async function staffLogin(email, password, newPassword) {
-  const login = await api('POST', '/api/auth/login', { body: await withCaptcha({ email, password }) });
+  const login = await api('POST', '/api/auth/login', { body: ({ email, password }) });
   let token = login.json.token;
   let cookie = login.headers.get('set-cookie');
   if (login.json.user?.mustChangePassword) {
@@ -812,8 +802,8 @@ const reset = await api('POST', '/api/auth/reset-password', { body: { token: res
 assert.equal(reset.json.ok, true);
 const reuse = await api('POST', '/api/auth/reset-password', { body: { token: resetToken, newPassword: REUSE_PASSWORD }, expected: 400 });
 assert.equal(reuse.status, 400);
-const oldLogin = await api('POST', '/api/auth/login', { body: await withCaptcha({ email: PATIENT_EMAIL, password: PATIENT_PASSWORD }), expected: 401 });
-const newLogin = await api('POST', '/api/auth/login', { body: await withCaptcha({ email: PATIENT_EMAIL, password: PATIENT_NEW_PASSWORD }) });
+const oldLogin = await api('POST', '/api/auth/login', { body: ({ email: PATIENT_EMAIL, password: PATIENT_PASSWORD }), expected: 401 });
+const newLogin = await api('POST', '/api/auth/login', { body: ({ email: PATIENT_EMAIL, password: PATIENT_NEW_PASSWORD }) });
 patientToken = newLogin.json.token; tokens.patientNew = patientToken;
 results.manualPasswordReset = { ...results.manualPasswordReset, genericRequest: true, noEnumeration: true,
   adminLinkIssued: true, singleUse: true, oldPasswordRejected: true, newLoginOk: true };
@@ -876,7 +866,7 @@ results.e2e.auditReporting = { auditTotal: auditApi.json.total, actionsVerified:
   round7bRows: dbRound7b };
 
 // Sanitized auth errors
-const badLogin = await api('POST', '/api/auth/login', { body: await withCaptcha({ email: PATIENT_EMAIL, password: WRONG_PASSWORD }), expected: 401 });
+const badLogin = await api('POST', '/api/auth/login', { body: ({ email: PATIENT_EMAIL, password: WRONG_PASSWORD }), expected: 401 });
 const malformed = await api('POST', '/api/auth/login', { body: '{"email":', expected: 400 });
 for (const r of [badLogin, malformed]) {
   for (const bad of ['Exception', 'StackTrace', '   at ', '.cs', 'SQLite', 'C:\\', '/backend/', 'C:\\Users']) {
@@ -943,7 +933,7 @@ try {
   assert.ok(!spoofed.headers.get('strict-transport-security'), 'untrusted X-Forwarded-Proto must not activate HSTS');
   results.security.untrustedForwardedProtoIgnored = true;
   for (let i = 0; i < 3; i++) {
-    await api('POST', '/api/auth/login', { body: await withCaptcha({ email: ADMIN_EMAIL, password: RATE_WRONG_PASSWORD }), expected: 401 });
+    await api('POST', '/api/auth/login', { body: ({ email: ADMIN_EMAIL, password: RATE_WRONG_PASSWORD }), expected: 401 });
   }
   const limited = await api('POST', '/api/auth/login', { body: { email: ADMIN_EMAIL, password: RATE_WRONG_PASSWORD }, expected: 429 });
   assert.equal(limited.json.error, 'rate_limited');
@@ -1028,7 +1018,7 @@ const drill = JSON.parse(restoreRun.stdout.slice(restoreRun.stdout.indexOf('{'))
 assert.equal(drill.ok, true);
 assert.equal(drill.cleanedUp, true);
 assert.equal(drill.migrationsOk, true);
-assert.equal(drill.migrations.length, 16);
+assert.equal(drill.migrations.length, 18);
 assert.equal(drill.integrity, 'ok');
 assert.equal(drill.foreignKeyViolations, 0);
 assert.equal(drill.round7aImmutability?.noteUpdateRejected, true);

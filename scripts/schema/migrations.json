@@ -1,5 +1,5 @@
 {
-  "description": "Expected EF Core migration ids in order, read by scripts/db-tool.mjs. 16 migrations through the 2026-12-24 merge (email removal + FK/EventKey).",
+  "description": "Expected EF Core migration ids in order, read by scripts/db-tool.mjs. 18 migrations through the 2026-12-24 clinic map coordinates + clinic location photos.",
   "migrations": [
     "20261219110358_Round3Baseline",
     "20261219112536_Round3AuditLogs",
@@ -16,6 +16,8 @@
     "20261224053140_DoctorInvitesAndSessionSource",
     "20261224070000_SecurityReviewSessionClose",
     "20261224080000_RemoveEmailManualPasswordReset",
-    "20261224090000_MergeFkOwnershipEventKey"
+    "20261224090000_MergeFkOwnershipEventKey",
+    "20261224175108_ClinicMapCoordinates",
+    "20261224175832_ClinicPhotos"
   ]
 }
