@@ -407,7 +407,117 @@ public class AdminSchedulesController(AppDbContext db, AuditService? audit = nul
         return Ok(new
         {
             added = sync.Added, updated = sync.Updated, adopted = sync.Adopted,
-            removed = sync.Removed, kept = sync.Kept, expiredHolds = expired
+            removed = sync.Removed, kept = sync.Kept, notified = sync.Notified,
+            expiredHolds = expired
         });
+    }
+}
+
+/// <summary>Doctor manages exceptions (day off / partial block / extra shift)
+/// for their OWN clinic assignments only. Weekly pattern is edited from
+/// «عياداتي»; sessions regenerate automatically after every change.</summary>
+[ApiController]
+[Route("api/doctor/schedule-exceptions")]
+[Authorize(Roles = "Doctor")]
+public class DoctorScheduleExceptionsController(AppDbContext db, AuditService? audit = null) : ControllerBase
+{
+    private int Uid => CurrentUser.Id(User);
+    private AuditService? _audit = audit;
+    private AuditService Audit => _audit ??= AuditService.ForHttp(db, HttpContext);
+    private static string HhMm(TimeOnly t) => t.ToString("HH:mm");
+
+    private async Task<Doctor?> MyDoctorAsync() => await db.Doctors
+        .FirstOrDefaultAsync(d => d.UserID == Uid && d.IsActive && d.User.IsActive &&
+                                  d.ApprovalStatus == DoctorApprovalStatuses.Approved);
+
+    [HttpPost]
+    public async Task<IActionResult> Add(ScheduleExceptionDto dto)
+    {
+        var doctor = await MyDoctorAsync();
+        if (doctor is null)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new { error = "حساب الطبيب غير مفعّل", code = "doctor_not_approved" });
+        dto.DoctorID = doctor.DoctorID; // never trust a client-supplied doctor id
+        if (!DateOnly.TryParseExact(dto.Date, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var date))
+            return BadRequest(new { error = "التاريخ غير صالح (yyyy-MM-dd)" });
+        if (date < CairoTime.Today)
+            return BadRequest(new { error = "لا يمكن إضافة استثناء في تاريخ ماضٍ" });
+        var assignment = await db.DoctorClinics.FirstOrDefaultAsync(dc =>
+            dc.DoctorID == doctor.DoctorID && dc.ClinicID == dto.ClinicID && dc.IsActive &&
+            dc.Clinic.IsActive);
+        if (assignment is null)
+            return BadRequest(new { error = "أنت غير مرتبط بهذه العيادة" });
+        bool hasStart = !string.IsNullOrWhiteSpace(dto.StartTime);
+        bool hasEnd = !string.IsNullOrWhiteSpace(dto.EndTime);
+        if (hasStart != hasEnd)
+            return BadRequest(new { error = "حدد وقت البدء والانتهاء معاً أو اتركهما فارغين ليوم إجازة كامل" });
+        TimeOnly? start = null, end = null;
+        if (hasStart)
+        {
+            if (!TimeOnly.TryParseExact(dto.StartTime, "HH:mm", System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var st) ||
+                !TimeOnly.TryParseExact(dto.EndTime, "HH:mm", System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var en))
+                return BadRequest(new { error = "صيغة الوقت غير صالحة (HH:mm)" });
+            if (en <= st) return BadRequest(new { error = "وقت الانتهاء يجب أن يكون بعد وقت البدء" });
+            start = st; end = en;
+        }
+        else if (dto.IsAvailable)
+            return BadRequest(new { error = "الوردية الإضافية تحتاج وقت بدء وانتهاء" });
+        var overlap = await db.DoctorScheduleExceptions.AnyAsync(e =>
+            e.DoctorID == doctor.DoctorID && e.ClinicID == dto.ClinicID && e.ExceptionDate == date &&
+            (e.StartTime == null || start == null || (e.StartTime < end && start < e.EndTime)));
+        if (overlap)
+            return Conflict(new { error = "يوجد استثناء متداخل في نفس اليوم", code = "exception_overlap" });
+        var exception = new DoctorScheduleException
+        {
+            DoctorID = doctor.DoctorID, ClinicID = dto.ClinicID, ExceptionDate = date,
+            StartTime = start, EndTime = end, IsAvailable = dto.IsAvailable,
+            Reason = dto.Reason?.Trim()
+        };
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.DoctorScheduleExceptions.Add(exception);
+        await db.SaveChangesAsync();
+        Audit.Record(AuditActions.ScheduleExceptionCreated, "DoctorScheduleException",
+            exception.ExceptionID.ToString(), AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["exceptionId"] = exception.ExceptionID, ["doctorId"] = exception.DoctorID,
+                ["clinicId"] = exception.ClinicID, ["date"] = exception.ExceptionDate,
+                ["startTime"] = start is null ? null : HhMm(start.Value),
+                ["endTime"] = end is null ? null : HhMm(end.Value),
+                ["isAvailable"] = exception.IsAvailable,
+            });
+        await db.SaveChangesAsync();
+        var sync = await SchedulingService.SyncSessionsAsync(db);
+        await tx.CommitAsync();
+        return Ok(new { exceptionId = exception.ExceptionID, sync });
+    }
+
+    [HttpDelete("{id:int}")]
+    public async Task<IActionResult> Delete(int id)
+    {
+        var doctor = await MyDoctorAsync();
+        if (doctor is null)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new { error = "حساب الطبيب غير مفعّل", code = "doctor_not_approved" });
+        var exception = await db.DoctorScheduleExceptions
+            .FirstOrDefaultAsync(e => e.ExceptionID == id && e.DoctorID == doctor.DoctorID);
+        if (exception is null) return NotFound(new { error = "الاستثناء غير موجود" });
+        db.DoctorScheduleExceptions.Remove(exception);
+        Audit.Record(AuditActions.ScheduleExceptionDeleted, "DoctorScheduleException",
+            exception.ExceptionID.ToString(), AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["exceptionId"] = exception.ExceptionID, ["doctorId"] = exception.DoctorID,
+                ["clinicId"] = exception.ClinicID, ["date"] = exception.ExceptionDate,
+                ["isAvailable"] = exception.IsAvailable,
+            });
+        await using var tx = await db.Database.BeginTransactionAsync();
+        await db.SaveChangesAsync();
+        var sync = await SchedulingService.SyncSessionsAsync(db);
+        await tx.CommitAsync();
+        return Ok(new { ok = true, sync });
     }
 }

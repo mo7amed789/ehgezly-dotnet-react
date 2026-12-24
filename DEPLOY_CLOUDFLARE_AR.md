@@ -57,8 +57,10 @@ Cloudflare Pages بيستضيف ملفات ثابتة (Static) ودوال خفي
   دقيقة** على ما يصحى (الموقع على Pages بيفتح فورًا، البيانات بتتأخر).
 - أداء متواضع: 512MB وCPU صغير، والدور اللحظي SignalR بينقطع مع النوم
   ويرجع لوحده.
-- **SMTP الصادر محجوب** على Render المجاني: الإيميل مش هيشتغل إلا بمزوّد
-  API خارجي لاحقًا (خلي `Email__Enabled=false` دلوقتي).
+- **مفيش بريد/SMTP أصلًا** (قرار منتج): لا تأكيد إيميل ولا إعادة تعيين
+  بالإيميل ولا تذكيرات بريدية، فحجب SMTP الصادر على Render المجاني مش
+  مشكلة. استعادة كلمة المرور برابط سري لمرة واحدة يولّده الأدمن من صفحة
+  المستخدمين ويُسلّمه يدويًا، والإشعارات داخل المنصة فقط.
 - 750 ساعة/شهر و5GB باندويث — تكفي خدمة واحدة للتجربة والإطلاق الأولي.
 - ده **مش لبيانات مرضى حقيقية**: يصلح ديمو حي وإطلاق أولي وعرض على عملاء.
   للتشغيل الحقيقي لاحقًا أرخص قفزة Fly/Railway بحوالي 5 دولار (قسم أ).
@@ -184,7 +186,7 @@ Dockerfile + فحص صحة) و`render.yaml` (Render Blueprint **للخطة ال�
 # بعد إنشاء حساب Fly وإضافة بطاقة (لازم للاستخدام المجاني $5)
 fly launch --no-deploy --name ehgezly-api --region fra
 fly volumes create ehgezly_data --size 1 --region fra
-fly secrets set Jwt__Key=<سر> PasswordReset__Key=<سر> AllowedHosts=ehgezly-api.fly.dev Cors__AllowedOrigins__0=https://ehgezly.pages.dev Database__MigrateOnStartup=true Email__PublicBaseUrl=https://ehgezly.pages.dev
+fly secrets set Jwt__Key=<سر> PasswordReset__Key=<سر> AllowedHosts=ehgezly-api.fly.dev Cors__AllowedOrigins__0=https://ehgezly.pages.dev Database__MigrateOnStartup=true
 fly deploy --ha=false
 ```
 
@@ -250,8 +252,6 @@ Cloudflare/البروكسي إن أمكن عند المضيف.
 | `ConnectionStrings__Default` | مسار SQLite داخل الـVolume |
 | `Database__Provider=Sqlite` و`Database__MigrateOnStartup` | حسب خطة الـMigrations في `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md` |
 | `DataProtection__KeysDirectory` | داخل الـVolume الدائم |
-| `Email__PublicBaseUrl` | دومين Pages العام |
-| `Email__Enabled` / `Email__Provider` / `Email__SmtpHost` / `Email__SmtpUsername` / `Email__SmtpPassword` | لو هتفعّل الإيميل |
 | `Payments__Provider` / `Payments__OnlineEnabled` | الدفع الأونلاين مقفول لحد ما يتركب مزوّد حقيقي |
 | `ForwardedHeaders__KnownProxies__0` أو `ForwardedHeaders__KnownNetworks__0` | شبكة البروكسي اللي قدام الباك إند فقط، عشان الـIP الحقيقي في الـRate Limit والتدقيق |
 | `AdminBootstrap__Enabled` + `EHGEZLY_BOOTSTRAP_ADMIN_*` | مرة واحدة لإنشاء أول PlatformAdmin، وبعدين اقفلها وامسح المتغيرات |
@@ -297,8 +297,9 @@ npx wrangler pages deploy backend\EhGezly.Api\wwwroot --project-name ehgezly
 Pages ← مشروعك ← Custom domains ← أضف دومينك، وCloudflare هيظبط الـDNS
 والشهادة تلقائيًا لو الدومين عنده. بعد ما الدومين يشتغل:
 
-- حدّث `Cors__AllowedOrigins__0` و`Email__PublicBaseUrl` عند الباك إند
-  للدومين النهائي وأعد تشغيله.
+- حدّث `Cors__AllowedOrigins__0` عند الباك إند للدومين النهائي وأعد تشغيله.
+  (روابط إعادة تعيين كلمة المرور نسبية `/#resetPassword=…` وتُبنى على دومين
+  الفرونت الحالي، فلا تحتاج إعداد دومين عام منفصل.)
 - جرّب: الصفحة الرئيسية، تسجيل الدخول، حجز، وتابع الدور (SignalR).
 
 ### 4) تجربة محلية لشكل Pages قبل النشر (اختياري)
@@ -375,7 +376,7 @@ cloudflared tunnel --url http://localhost:5080
 - [ ] دومين نهائي + TLS على الفرونت والباك إند، و`AllowedHosts`/CORS مقفولين عليه.
 - [ ] أسرار إنتاجية مولّدة عشوائيًا ومحفوظة في مدير أسرار، وتدوير أي سر اتشارك قبل كده.
 - [ ] `DemoMode=false` مؤكد في الإنتاج، ولا حسابات تجريبية في قاعدة الإنتاج.
-- [ ] مزوّد دفع حقيقي لو الدفع الأونلاين هيتفعّل، وSMTP حقيقي لو الإيميل هيتفعّل.
+- [ ] مزوّد دفع حقيقي لو الدفع الأونلاين هيتفعّل. (البريد/SMTP ملغي بقرار منتج — لا متطلبات بريد للنشر؛ استعادة كلمة المرور برابط سري من الأدمن.)
 - [ ] مراقبة وتنبيهات (صحة، أخطاء، امتلاء قرص الـVolume).
 - [ ] مراجعة خصوصية/قانونية لبيانات المرضى وسياسات الاحتفاظ والحذف.
 - [ ] اختبار فعلي على المضيف الحقيقي: حجز كامل، دور SignalR، موبايل، واسترجاع نسخة احتياطية.

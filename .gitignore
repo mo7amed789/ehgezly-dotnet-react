@@ -62,3 +62,9 @@ preview-ehgezly.html
 # Logs / temp
 **/*.log
 tmp/
+*.sqlite
+*.sqlite3
+*.bak
+*.enc
+credentials*.json
+data-protection-keys/

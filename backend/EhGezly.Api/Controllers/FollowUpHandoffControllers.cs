@@ -20,13 +20,12 @@ namespace EhGezly.Api.Controllers;
 public sealed class ReceptionFollowUpsController(AppDbContext db, TimeProvider clock, AuditService? audit = null) : ControllerBase
 {
     private int Uid => CurrentUser.Id(User);
+    private NoShowProtectionOptions Protection => NoShowProtection.OptionsFrom(HttpContext?.RequestServices);
     private AuditService Audit => audit ?? AuditService.ForHttp(db, HttpContext);
     private static bool IsBusy(Exception ex) =>
         DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex);
 
-    private Task<List<int>> ClinicIdsAsync() => db.ClinicReceptionists
-        .Where(cr => cr.Receptionist.UserID == Uid && cr.IsActive && cr.Clinic.IsActive)
-        .Select(cr => cr.ClinicID).Distinct().ToListAsync();
+    private Task<List<int>> ClinicIdsAsync() => Mapping.ReceptionistClinicIds(db, Uid);
 
     private static IQueryable<CareFollowUp> Scoped(AppDbContext db, List<int> clinicIds) =>
         db.CareFollowUps.Where(f => clinicIds.Contains(f.ClinicId) && f.Clinic.IsActive && f.Patient.IsActive &&
@@ -118,7 +117,7 @@ public sealed class ReceptionFollowUpsController(AppDbContext db, TimeProvider c
                 followUp.Status != FollowUpStates.MissedAppointment || followUp.BookedAppointmentId is not null)
                 throw new ApiException(409, "follow_up_not_schedulable");
             var appointment = await FollowUpBooking.BookInTransactionAsync(db, clock, Audit, followUp,
-                dto.SessionId, dto.StartMinutes, Uid, "Cash");
+                dto.SessionId, dto.StartMinutes, Uid, "Cash", noShowOptions: Protection);
             await tx.CommitAsync();
             return Ok(new
             {
@@ -129,7 +128,7 @@ public sealed class ReceptionFollowUpsController(AppDbContext db, TimeProvider c
         catch (ApiException ex)
         {
             await tx.RollbackAsync();
-            return StatusCode(ex.Status, new { error = ex.Message });
+            return StatusCode(ex.Status, new { error = ex.Message, code = ex.Code });
         }
         catch (Exception ex) when (IsBusy(ex))
         {
@@ -150,6 +149,7 @@ public sealed class ReceptionFollowUpsController(AppDbContext db, TimeProvider c
 public sealed class PatientFollowUpsController(AppDbContext db, TimeProvider clock, AuditService? audit = null) : ControllerBase
 {
     private int Uid => CurrentUser.Id(User);
+    private NoShowProtectionOptions Protection => NoShowProtection.OptionsFrom(HttpContext?.RequestServices);
     private AuditService Audit => audit ?? AuditService.ForHttp(db, HttpContext);
     private static bool IsBusy(Exception ex) =>
         DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex);
@@ -225,8 +225,10 @@ public sealed class PatientFollowUpsController(AppDbContext db, TimeProvider clo
             if (!FollowUpStates.Schedulable.Contains(followUp.Status, StringComparer.Ordinal) &&
                 followUp.Status != FollowUpStates.MissedAppointment || followUp.BookedAppointmentId is not null)
                 throw new ApiException(409, "follow_up_not_schedulable");
+            // Follow-up booking is clinician-recommended care (like rescheduling), so it is
+            // exempt from the no-show self-booking gate; the confirmation deadline still applies.
             var appointment = await FollowUpBooking.BookInTransactionAsync(db, clock, Audit, followUp,
-                dto.SessionId, dto.StartMinutes, Uid, "Cash");
+                dto.SessionId, dto.StartMinutes, Uid, "Cash", noShowOptions: Protection);
             await tx.CommitAsync();
             return Ok(new
             {
@@ -237,7 +239,7 @@ public sealed class PatientFollowUpsController(AppDbContext db, TimeProvider clo
         catch (ApiException ex)
         {
             await tx.RollbackAsync();
-            return StatusCode(ex.Status, new { error = ex.Message });
+            return StatusCode(ex.Status, new { error = ex.Message, code = ex.Code });
         }
         catch (Exception ex) when (IsBusy(ex))
         {

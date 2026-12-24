@@ -19,6 +19,7 @@ namespace EhGezly.Api.Controllers;
 public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, AuditService? audit = null) : ControllerBase
 {
     private int Uid => CurrentUser.Id(User);
+    private NoShowProtectionOptions Protection => NoShowProtection.OptionsFrom(HttpContext?.RequestServices);
     private AuditService Audit => audit ?? AuditService.ForHttp(db, HttpContext);
     private DateTime NowUtc => clock.GetUtcNow().UtcDateTime;
     private Task<int?> DoctorIdAsync() => DoctorScope.DoctorIdAsync(db, Uid);
@@ -266,7 +267,7 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
                 await db.SaveChangesAsync();
                 if (request!.NextBookNow is not null)
                     await FollowUpBooking.BookInTransactionAsync(db, clock, Audit, next,
-                        request.NextBookNow.SessionId, request.NextBookNow.StartMinutes, Uid);
+                        request.NextBookNow.SessionId, request.NextBookNow.StartMinutes, Uid, noShowOptions: Protection);
             }
             await tx.CommitAsync();
             return Ok(new
@@ -564,7 +565,7 @@ public sealed class DoctorVisitController(AppDbContext db, TimeProvider clock, A
                 await db.SaveChangesAsync();
                 if (request.NextFollowUpBookNow is not null)
                     await FollowUpBooking.BookInTransactionAsync(db, clock, Audit, nextFollowUp,
-                        request.NextFollowUpBookNow.SessionId, request.NextFollowUpBookNow.StartMinutes, Uid);
+                        request.NextFollowUpBookNow.SessionId, request.NextFollowUpBookNow.StartMinutes, Uid, noShowOptions: Protection);
             }
             await db.SaveChangesAsync();
             await tx.CommitAsync();

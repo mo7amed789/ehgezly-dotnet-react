@@ -11,9 +11,15 @@ namespace EhGezly.Api.Controllers;
 
 [ApiController]
 [Authorize]
-public class PortalController(AppDbContext db) : ControllerBase
+public class PortalController(AppDbContext db, AuditService? audit = null, TimeProvider? clock = null) : ControllerBase
 {
     private int Uid => CurrentUser.Id(User);
+    private AuditService? _audit = audit;
+    private AuditService Audit => _audit ??= AuditService.ForHttp(db, HttpContext);
+    private DateTime NowUtc => (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+
+    internal static readonly string[] FamilyRelationships =
+        { "Son", "Daughter", "Father", "Mother", "Spouse", "Brother", "Sister" };
 
     // ---- Family members (patient) ----
     [HttpGet("/api/patients/mine")]
@@ -122,23 +128,182 @@ public class PortalController(AppDbContext db) : ControllerBase
     [Authorize(Roles = "Patient")]
     public async Task<IActionResult> AddFamily(FamilyMemberDto dto)
     {
-        if (dto.RelationshipType is not ("Son" or "Daughter"))
-            return BadRequest(new { error = "حالياً يمكن إضافة الأبناء المعالين فقط" });
-        // Low-4: family size cap.
+        if (!FamilyRelationships.Contains(dto.RelationshipType))
+            return BadRequest(new { error = "نوع قرابة غير صالح", code = "invalid_relationship" });
+        string? phone = null;
+        if (!string.IsNullOrWhiteSpace(dto.Phone))
+        {
+            phone = IdentityNormalize.Phone(dto.Phone);
+            if (phone is null)
+                return BadRequest(new { error = "رقم الهاتف غير صالح", code = "invalid_phone" });
+        }
+        // Low-4: family size cap, enforced inside a transaction after touching
+        // the owner row (N-06 pattern) so parallel adds serialize on SQLite's
+        // write lock and re-count instead of racing check-then-insert past 20.
+        await using var tx = await db.Database.BeginTransactionAsync();
+        await db.Users.Where(u => u.UserID == Uid)
+            .ExecuteUpdateAsync(set => set.SetProperty(u => u.UpdatedAt, u => u.UpdatedAt));
         if (await db.Patients.CountAsync(p => p.OwnerUserID == Uid && p.IsActive) >= 20)
+        {
+            await tx.RollbackAsync();
             return Conflict(new { error = "وصلت للحد الأقصى لأفراد العائلة", code = "family_limit" });
+        }
         var patient = new Patient
         {
             OwnerUserID = Uid, FullName = dto.FullName.Trim(),
-            RelationshipType = dto.RelationshipType
+            RelationshipType = dto.RelationshipType, Phone = phone
         };
         db.Patients.Add(patient);
         await db.SaveChangesAsync();
+        await tx.CommitAsync();
         return Ok(new
         {
             id = patient.PatientID, fullName = patient.FullName,
             relationshipType = patient.RelationshipType, phone = patient.Phone
         });
+    }
+
+    /// <summary>Edit a family member (owner only). The Self profile is edited via PUT /api/me
+    /// and can neither be re-related nor removed through the family endpoints.</summary>
+    [HttpPut("/api/patients/family/{patientId:int}")]
+    [Authorize(Roles = "Patient")]
+    public async Task<IActionResult> UpdateFamily(int patientId, FamilyMemberDto dto)
+    {
+        if (!FamilyRelationships.Contains(dto.RelationshipType))
+            return BadRequest(new { error = "نوع قرابة غير صالح", code = "invalid_relationship" });
+        string? phone = null;
+        if (!string.IsNullOrWhiteSpace(dto.Phone))
+        {
+            phone = IdentityNormalize.Phone(dto.Phone);
+            if (phone is null)
+                return BadRequest(new { error = "رقم الهاتف غير صالح", code = "invalid_phone" });
+        }
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.ChangeTracker.Clear();
+        var patient = await db.Patients.FirstOrDefaultAsync(p =>
+            p.PatientID == patientId && p.OwnerUserID == Uid && p.IsActive);
+        if (patient is null) { await tx.RollbackAsync(); return NotFound(new { error = "patient_not_found" }); }
+        if (patient.RelationshipType == "Self")
+        {
+            await tx.RollbackAsync();
+            return BadRequest(new { error = "الملف الشخصي يُعدَّل من إعدادات الحساب", code = "self_patient_protected" });
+        }
+        var changed = new List<string>();
+        var fullName = dto.FullName.Trim();
+        if (patient.FullName != fullName) changed.Add("fullName");
+        if (patient.RelationshipType != dto.RelationshipType) changed.Add("relationshipType");
+        if (patient.Phone != phone) changed.Add("phone");
+        patient.FullName = fullName;
+        patient.RelationshipType = dto.RelationshipType;
+        patient.Phone = phone;
+        patient.UpdatedAt = NowUtc;
+        Audit.Record(AuditActions.FamilyMemberUpdated, "Patient", patient.PatientID.ToString(),
+            AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["patientId"] = patient.PatientID,
+                ["targetUserId"] = Uid,
+                ["changedFields"] = changed.Count == 0 ? "none" : string.Join(":", changed),
+            });
+        await db.SaveChangesAsync();
+        await tx.CommitAsync();
+        return Ok(new
+        {
+            id = patient.PatientID, fullName = patient.FullName,
+            relationshipType = patient.RelationshipType, phone = patient.Phone
+        });
+    }
+
+    /// <summary>
+    /// Remove a family member (owner only). With any clinical/booking history the row is
+    /// deactivated (history preserved); with no references at all it is hard-deleted.
+    /// A future occupying booking blocks removal until it is cancelled/completed.
+    /// </summary>
+    [HttpDelete("/api/patients/family/{patientId:int}")]
+    [Authorize(Roles = "Patient")]
+    public async Task<IActionResult> DeleteFamily(int patientId)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.ChangeTracker.Clear();
+        var patient = await db.Patients.FirstOrDefaultAsync(p =>
+            p.PatientID == patientId && p.OwnerUserID == Uid);
+        if (patient is null) { await tx.RollbackAsync(); return NotFound(new { error = "patient_not_found" }); }
+        if (patient.RelationshipType == "Self")
+        {
+            await tx.RollbackAsync();
+            return BadRequest(new { error = "لا يمكن حذف الملف الشخصي", code = "self_patient_protected" });
+        }
+        if (!patient.IsActive)
+        {
+            await tx.RollbackAsync();
+            return Ok(new { id = patient.PatientID, isActive = false, deleted = false });
+        }
+        var nowCairo = CairoTime.FromUtc(NowUtc);
+        var today = DateOnly.FromDateTime(nowCairo);
+        var nowMinutes = nowCairo.Hour * 60 + nowCairo.Minute;
+        var futureBookings = await db.Appointments.AsNoTracking()
+            .Where(a => a.PatientID == patientId &&
+                        Lookup.Occupying.Contains(a.BookingStatusID) &&
+                        a.AppointmentDate >= today)
+            .Select(a => new { a.AppointmentDate, a.AppointmentTime }).ToListAsync();
+        if (futureBookings.Any(a => a.AppointmentDate > today ||
+                a.AppointmentTime.Hour * 60 + a.AppointmentTime.Minute > nowMinutes))
+        {
+            await tx.RollbackAsync();
+            return Conflict(new
+            {
+                error = "لدى فرد العائلة حجز مستقبلي قائم؛ ألغه أولاً",
+                code = "family_member_has_future_bookings"
+            });
+        }
+        var hasHistory =
+            await db.Appointments.AnyAsync(a => a.PatientID == patientId) ||
+            await db.ClinicalNotes.AnyAsync(n => n.PatientId == patientId) ||
+            await db.CareCases.AnyAsync(c => c.PatientId == patientId) ||
+            await db.CareFollowUps.AnyAsync(f => f.PatientId == patientId) ||
+            await db.NoShowStrikes.AnyAsync(s => s.PatientID == patientId);
+        var deleted = false;
+        if (hasHistory)
+        {
+            patient.IsActive = false;
+            patient.UpdatedAt = NowUtc;
+        }
+        else
+        {
+            db.Patients.Remove(patient);
+            deleted = true;
+        }
+        Audit.Record(deleted ? AuditActions.FamilyMemberDeleted : AuditActions.FamilyMemberDeactivated,
+            "Patient", patientId.ToString(), AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["patientId"] = patientId,
+                ["targetUserId"] = Uid,
+                ["isActive"] = false,
+            });
+        try { await db.SaveChangesAsync(); await tx.CommitAsync(); }
+        catch (DbUpdateException)
+        {
+            // Unexpected reference (FK): fall back to safe deactivation in a fresh transaction.
+            await tx.RollbackAsync();
+            db.ChangeTracker.Clear();
+            await using var tx2 = await db.Database.BeginTransactionAsync();
+            var row = await db.Patients.FirstOrDefaultAsync(p =>
+                p.PatientID == patientId && p.OwnerUserID == Uid);
+            if (row is null) { await tx2.RollbackAsync(); return NotFound(new { error = "patient_not_found" }); }
+            row.IsActive = false;
+            row.UpdatedAt = NowUtc;
+            Audit.Record(AuditActions.FamilyMemberDeactivated, "Patient", patientId.ToString(),
+                AuditOutcomes.Success,
+                new Dictionary<string, object?>
+                {
+                    ["patientId"] = patientId, ["targetUserId"] = Uid, ["isActive"] = false,
+                });
+            await db.SaveChangesAsync();
+            await tx2.CommitAsync();
+            return Ok(new { id = patientId, isActive = false, deleted = false });
+        }
+        return Ok(new { id = patientId, isActive = false, deleted });
     }
 
     // ---- Notifications ----
@@ -192,12 +357,7 @@ public class PortalController(AppDbContext db) : ControllerBase
     public async Task<IActionResult> NotificationPreferences()
     {
         var preference = await db.NotificationPreferences.FirstOrDefaultAsync(p => p.UserID == Uid);
-        return Ok(new
-        {
-            preferredLanguage = preference?.PreferredLanguage ?? "ar",
-            emailRemindersEnabled = preference?.EmailRemindersEnabled ?? true,
-            emailUpdatesEnabled = preference?.EmailUpdatesEnabled ?? true
-        });
+        return Ok(new { preferredLanguage = preference?.PreferredLanguage ?? "ar" });
     }
 
     [HttpPut("/api/notifications/preferences")]
@@ -212,25 +372,15 @@ public class PortalController(AppDbContext db) : ControllerBase
             db.NotificationPreferences.Add(preference);
         }
         preference.PreferredLanguage = language;
-        preference.EmailRemindersEnabled = dto.EmailRemindersEnabled;
-        preference.EmailUpdatesEnabled = dto.EmailUpdatesEnabled;
         try { await db.SaveChangesAsync(); }
         catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex))
         {
             // B-24: concurrent first-write; apply to the winner's row.
             db.ChangeTracker.Clear();
             await db.NotificationPreferences.Where(p => p.UserID == Uid)
-                .ExecuteUpdateAsync(set => set
-                    .SetProperty(p => p.PreferredLanguage, language)
-                    .SetProperty(p => p.EmailRemindersEnabled, dto.EmailRemindersEnabled)
-                    .SetProperty(p => p.EmailUpdatesEnabled, dto.EmailUpdatesEnabled));
+                .ExecuteUpdateAsync(set => set.SetProperty(p => p.PreferredLanguage, language));
         }
-        return Ok(new
-        {
-            preferredLanguage = preference.PreferredLanguage,
-            emailRemindersEnabled = preference.EmailRemindersEnabled,
-            emailUpdatesEnabled = preference.EmailUpdatesEnabled
-        });
+        return Ok(new { preferredLanguage = preference.PreferredLanguage });
     }
 
     // ---- Sessions (doctor: own, receptionist: assigned clinics, admin: all) ----
@@ -271,7 +421,9 @@ public class PortalController(AppDbContext db) : ControllerBase
             startMinutes = s.StartTime.Hour * 60 + s.StartTime.Minute,
             endMinutes = s.EndTime.Hour * 60 + s.EndTime.Minute,
             capacity = s.MaxPatients,
-            bookedCount = counts.GetValueOrDefault(s.SessionID)
+            bookedCount = counts.GetValueOrDefault(s.SessionID),
+            isBookable = s.IsBookable,
+            source = s.SourceExceptionID is not null ? "extra" : s.ScheduleID is not null ? "schedule" : "manual"
         }));
     }
 }
@@ -289,7 +441,9 @@ public class AdminController(AppDbContext db, AuditService? audit = null) : Cont
     {
         var clinic = new Clinic
         {
-            Name = dto.Name.Trim(), Address = dto.Address.Trim(), Phone = dto.Phone?.Trim()
+            Name = dto.Name.Trim(), Address = dto.Address.Trim(),
+            Phone = string.IsNullOrWhiteSpace(dto.Phone) ? null : dto.Phone.Trim(),
+            Email = string.IsNullOrWhiteSpace(dto.Email) ? null : dto.Email.Trim().ToLowerInvariant()
         };
         await using var tx = await db.Database.BeginTransactionAsync();
         db.Clinics.Add(clinic);
@@ -421,60 +575,42 @@ public class AdminController(AppDbContext db, AuditService? audit = null) : Cont
         return Ok(new { ok = true });
     }
 
-    [HttpPost("sessions")]
-    public async Task<IActionResult> AddSession(SessionDto dto)
+    /// Supervision only: close a session to new bookings (existing bookings
+    /// are kept, their owners are notified in-app once, and reception handles
+    /// rescheduling). Sessions are generated from the doctor's own schedule;
+    /// there is deliberately no manual session-create endpoint.
+    [HttpPost("sessions/{id:int}/close")]
+    public async Task<IActionResult> CloseSession(int id)
     {
-        // Low-4/11: strict invariant formats only (no culture-ambiguous parsing).
-        if (!DateOnly.TryParseExact(dto.Date, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.None, out var date)
-            || !TimeOnly.TryParseExact(dto.StartTime, "HH:mm", System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.None, out var start)
-            || !TimeOnly.TryParseExact(dto.EndTime, "HH:mm", System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.None, out var end))
-            return BadRequest(new { error = "تاريخ أو وقت غير صالح" });
-        if (date < CairoTime.Today) return BadRequest(new { error = "لا يمكن إنشاء جلسة في الماضي" });
-        if (date > CairoTime.Today.AddDays(365)) return BadRequest(new { error = "تاريخ الجلسة بعيد جداً" });
-        if (end <= start) return BadRequest(new { error = "وقت الانتهاء يجب أن يكون بعد وقت البدء" });
-        var assignment = await db.DoctorClinics.FirstOrDefaultAsync(dc =>
-            dc.DoctorID == dto.DoctorID && dc.ClinicID == dto.ClinicID && dc.IsActive &&
-            dc.Doctor.IsActive && dc.Doctor.User.IsActive && dc.Clinic.IsActive);
-        if (assignment is null)
-            return BadRequest(new { error = "الطبيب غير مرتبط بهذه العيادة" });
-        var overlap = await db.DoctorSessions.AnyAsync(s =>
-            s.DoctorID == dto.DoctorID && s.SessionDate == date && s.IsActive
-            && s.StartTime < end && s.EndTime > start);
-        if (overlap)
-            return Conflict(new { error = "الطبيب لديه جلسة متداخلة في هذا الوقت" });
-        var duration = assignment.ConsultationDurationMinutes is >= 5 and <= 240
-            ? assignment.ConsultationDurationMinutes : 30;
-        var capacity = dto.MaxPatients
-            ?? (int)((end - start).TotalMinutes / duration);
-        if (capacity <= 0) return BadRequest(new { error = "الجلسة قصيرة جداً" });
-        var session = new DoctorSession
-        {
-            DoctorID = dto.DoctorID, ClinicID = dto.ClinicID, SessionDate = date,
-            StartTime = start, EndTime = end, MaxPatients = capacity, IsBookable = true
-        };
         await using var tx = await db.Database.BeginTransactionAsync();
-        db.DoctorSessions.Add(session);
-        try { await db.SaveChangesAsync(); }
-        catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex))
+        db.ChangeTracker.Clear();
+        var session = await db.DoctorSessions.FirstOrDefaultAsync(s => s.SessionID == id);
+        if (session is null)
         {
-            await tx.RollbackAsync(); db.ChangeTracker.Clear();
-            return Conflict(new { error = "الطبيب لديه جلسة متداخلة في هذا الوقت" });
+            await tx.RollbackAsync();
+            return NotFound(new { error = "الجلسة غير موجودة" });
         }
-        Audit.Record(AuditActions.SessionCreated, "DoctorSession", session.SessionID.ToString(),
+        var booked = await db.Appointments.CountAsync(a =>
+            a.SessionID == id && Lookup.Occupying.Contains(a.BookingStatusID));
+        var wasBookable = session.IsBookable;
+        session.IsBookable = false;
+        session.ClosedByAdminAtUtc = DateTime.UtcNow;
+        session.UpdatedAt = DateTime.UtcNow;
+        // Notify only on the open->closed transition; the dedupe inside also
+        // makes a repeat close (or a prior sync closure notice) a no-op.
+        var notified = wasBookable
+            ? await SchedulingService.NotifySessionChangeAsync(db, id, "closed")
+            : 0;
+        Audit.Record(AuditActions.SessionClosed, "DoctorSession", session.SessionID.ToString(),
             AuditOutcomes.Success,
             new Dictionary<string, object?>
             {
-                ["sessionId"] = session.SessionID,
-                ["doctorId"] = session.DoctorID,
-                ["clinicId"] = session.ClinicID,
-                ["maxPatients"] = capacity,
+                ["sessionId"] = session.SessionID, ["doctorId"] = session.DoctorID,
+                ["clinicId"] = session.ClinicID, ["count"] = booked
             });
         await db.SaveChangesAsync();
         await tx.CommitAsync();
-        return Ok(new { sessionId = session.SessionID });
+        return Ok(new { ok = true, bookedCount = booked, notifiedCount = notified });
     }
 
     [HttpGet("reports")]
@@ -599,4 +735,116 @@ public class AdminController(AppDbContext db, AuditService? audit = null) : Cont
             })
         });
     }
+
+    /// <summary>
+    /// CSV export of the admin report (PlatformAdmin only, controller-level):
+    /// one aggregate row per clinic plus a TOTAL row. No patient/doctor PII —
+    /// clinic name is the only free-text field and it is formula-escaped.
+    /// Window: ?from=yyyy-MM-dd&amp;to=yyyy-MM-dd (default today-90..today+90,
+    /// max 366 days; invalid/reversed/oversized windows are explicit 400s,
+    /// never silently clamped). UTF-8 with BOM so Arabic opens correctly in
+    /// Excel. The export is audited (report.exported, row count only).
+    /// </summary>
+    [HttpGet("reports/export.csv")]
+    public async Task<IActionResult> ExportReportsCsv([FromQuery] string? from = null,
+        [FromQuery] string? to = null)
+    {
+        var today = CairoTime.Today;
+        DateOnly fromDate, toDate;
+        if (from is null) fromDate = today.AddDays(-90);
+        else if (!DateOnly.TryParseExact(from, "yyyy-MM-dd",
+                     System.Globalization.CultureInfo.InvariantCulture,
+                     System.Globalization.DateTimeStyles.None, out fromDate))
+            return BadRequest(new { error = "تاريخ البداية غير صالح (yyyy-MM-dd)", code = "invalid_date_range" });
+        if (to is null) toDate = today.AddDays(90);
+        else if (!DateOnly.TryParseExact(to, "yyyy-MM-dd",
+                     System.Globalization.CultureInfo.InvariantCulture,
+                     System.Globalization.DateTimeStyles.None, out toDate))
+            return BadRequest(new { error = "تاريخ النهاية غير صالح (yyyy-MM-dd)", code = "invalid_date_range" });
+        if (toDate < fromDate)
+            return BadRequest(new { error = "تاريخ النهاية قبل تاريخ البداية", code = "invalid_date_range" });
+        if (toDate.DayNumber - fromDate.DayNumber > 366)
+            return BadRequest(new { error = "نافذة التقرير أكبر من 366 يوماً", code = "report_window_too_large" });
+
+        var appts = db.Appointments.AsNoTracking()
+            .Where(a => a.AppointmentDate >= fromDate && a.AppointmentDate <= toDate);
+        var clinicRows = await appts.GroupBy(a => a.ClinicID)
+            .Select(g => new
+            {
+                ClinicId = g.Key,
+                Appointments = g.Count(),
+                Completed = g.Count(a => a.BookingStatusID == Lookup.Completed),
+                Cancelled = g.Count(a => a.BookingStatusID == Lookup.Cancelled),
+                NoShow = g.Count(a => a.BookingStatusID == Lookup.NoShow),
+                PendingHolds = g.Count(a => a.BookingStatusID == Lookup.Pending),
+                Paid = g.Count(a => a.Payments.Any(p =>
+                    p.PaymentStatusID == Lookup.PayPaid || p.PaymentStatusID == Lookup.PayPartial)),
+            }).ToListAsync();
+        var apptIds = appts.Select(a => a.AppointmentID);
+        var clinicMoney = await db.Payments.AsNoTracking()
+            .Where(p => p.PaidAt != null && apptIds.Contains(p.AppointmentID))
+            .GroupBy(p => p.Appointment.ClinicID)
+            .Select(g => new
+            {
+                ClinicId = g.Key,
+                Gross = g.Sum(p => p.Amount),
+                Refunded = g.Sum(p => p.RefundedAmount),
+            }).ToListAsync();
+        var clinics = await db.Clinics.AsNoTracking().OrderBy(c => c.ClinicID)
+            .Select(c => new { c.ClinicID, c.Name }).ToListAsync();
+
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        string Money(decimal v) => v.ToString("0.00", inv);
+        var sb = new System.Text.StringBuilder();
+        sb.Append("clinic_id,clinic_name,appointments,completed,cancelled,no_show,pending_holds,paid_count,gross_captured,refunded,net_revenue\r\n");
+        long tAppts = 0, tCompleted = 0, tCancelled = 0, tNoShow = 0, tPending = 0, tPaid = 0;
+        decimal tGross = 0m, tRefunded = 0m;
+        foreach (var clinic in clinics)
+        {
+            var r = clinicRows.FirstOrDefault(x => x.ClinicId == clinic.ClinicID);
+            var m = clinicMoney.FirstOrDefault(x => x.ClinicId == clinic.ClinicID);
+            var gross = m?.Gross ?? 0m;
+            var refunded = m?.Refunded ?? 0m;
+            tAppts += r?.Appointments ?? 0;
+            tCompleted += r?.Completed ?? 0;
+            tCancelled += r?.Cancelled ?? 0;
+            tNoShow += r?.NoShow ?? 0;
+            tPending += r?.PendingHolds ?? 0;
+            tPaid += r?.Paid ?? 0;
+            tGross += gross;
+            tRefunded += refunded;
+            sb.Append(clinic.ClinicID.ToString(inv)).Append(',')
+              .Append(CsvExport.TextField(clinic.Name)).Append(',')
+              .Append((r?.Appointments ?? 0).ToString(inv)).Append(',')
+              .Append((r?.Completed ?? 0).ToString(inv)).Append(',')
+              .Append((r?.Cancelled ?? 0).ToString(inv)).Append(',')
+              .Append((r?.NoShow ?? 0).ToString(inv)).Append(',')
+              .Append((r?.PendingHolds ?? 0).ToString(inv)).Append(',')
+              .Append((r?.Paid ?? 0).ToString(inv)).Append(',')
+              .Append(Money(gross)).Append(',')
+              .Append(Money(refunded)).Append(',')
+              .Append(Money(gross - refunded)).Append("\r\n");
+        }
+        sb.Append(',').Append(CsvExport.TextField("الإجمالي")).Append(',')
+          .Append(tAppts.ToString(inv)).Append(',')
+          .Append(tCompleted.ToString(inv)).Append(',')
+          .Append(tCancelled.ToString(inv)).Append(',')
+          .Append(tNoShow.ToString(inv)).Append(',')
+          .Append(tPending.ToString(inv)).Append(',')
+          .Append(tPaid.ToString(inv)).Append(',')
+          .Append(Money(tGross)).Append(',')
+          .Append(Money(tRefunded)).Append(',')
+          .Append(Money(tGross - tRefunded)).Append("\r\n");
+
+        var entry = Audit.Record(AuditActions.ReportExported, "Report", null, AuditOutcomes.Success,
+            new Dictionary<string, object?> { ["count"] = clinics.Count, ["date"] = fromDate });
+        await Audit.TrySaveStandaloneAsync(entry);
+
+        // UTF-8 BOM: Excel otherwise guesses a legacy codepage and Arabic breaks.
+        var bytes = System.Text.Encoding.UTF8.GetPreamble()
+            .Concat(System.Text.Encoding.UTF8.GetBytes(sb.ToString())).ToArray();
+        return File(bytes, "text/csv; charset=utf-8",
+            $"ehgezly-report-{fromDate:yyyyMMdd}-{toDate:yyyyMMdd}.csv");
+    }
+
 }

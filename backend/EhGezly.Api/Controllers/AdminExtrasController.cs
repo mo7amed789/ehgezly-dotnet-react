@@ -85,6 +85,9 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
         }
         var previousActive = user.IsActive;
         UserActivation.Apply(user, dto.IsActive);
+        // Deactivation also kills any live manual reset link for the account.
+        if (!dto.IsActive)
+            await PasswordResetLinks.RevokeAllAsync(db, user.UserID, DateTime.UtcNow);
         Audit.Record(dto.IsActive ? AuditActions.UserActivated : AuditActions.UserDeactivated,
             "User", user.UserID.ToString(), AuditOutcomes.Success,
             new Dictionary<string, object?>
@@ -235,11 +238,342 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
         return Ok(rows);
     }
 
+
+    // ---------- Manual password-reset links (secret, one-time) ----------
+    // There is no email sending: the admin generates a link for any non-admin
+    // account (never for themselves or another admin) and hands it over
+    // personally. Only the token hash is stored; the raw link is returned
+    // exactly once. A new link revokes older live ones for the same user.
+    [HttpPost("users/{id:int}/password-reset-link")]
+    public async Task<IActionResult> CreatePasswordResetLink(int id)
+    {
+        if (id == Uid)
+            return BadRequest(new { error = "لا يمكنك إنشاء رابط إعادة تعيين لنفسك؛ غيّر كلمة المرور من حسابك", code = "reset_link_self_forbidden" });
+        var target = await db.Users.AsNoTracking()
+            .Include(u => u.UserRoles)
+            .FirstOrDefaultAsync(u => u.UserID == id);
+        if (target is null) return NotFound(new { error = "المستخدم غير موجود", code = "user_not_found" });
+        if (target.UserRoles.Any(ur => ur.RoleID == Lookup.RoleAdmin))
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new { error = "لا يمكن إنشاء رابط إعادة تعيين لحساب مدير آخر", code = "reset_link_admin_forbidden" });
+        if (!target.IsActive)
+            return Conflict(new { error = "الحساب غير مفعّل؛ فعّله أولًا قبل إنشاء رابط إعادة التعيين", code = "user_inactive" });
+        var now = DateTime.UtcNow;
+        var (link, token) = await PasswordResetLinks.CreateAsync(db, id, Uid, now);
+        Audit.Record(AuditActions.PasswordResetLinkCreated, "User", id.ToString(),
+            AuditOutcomes.Success,
+            new Dictionary<string, object?> { ["targetUserId"] = id, ["method"] = "admin_link" });
+        await db.SaveChangesAsync();
+        return Ok(new { resetPath = $"/#resetPassword={token}", expiresAtUtc = link.ExpiresAtUtc });
+    }
+
+    // ---------- Doctor invite links (secret, one-time) ----------
+    // The admin generates a link and sends it to the doctor personally; the
+    // doctor creates their own account from it. There is no public doctor
+    // self-signup. Only the token hash is stored; the raw link is returned
+    // exactly once, at generation/regeneration time.
+    private object InviteRow(Models.DoctorInvite i, DateTime now) => new
+    {
+        id = i.DoctorInviteID,
+        invitedEmail = i.InvitedEmail,
+        invitedName = i.InvitedName,
+        status = DoctorInvites.StatusOf(i, now),
+        expiresAtUtc = i.ExpiresAtUtc,
+        usedAtUtc = i.UsedAtUtc,
+        usedByDoctorId = i.UsedByDoctorID,
+        revokedAtUtc = i.RevokedAtUtc,
+        createdAtUtc = i.CreatedAtUtc
+    };
+
+    private async Task<(Models.DoctorInvite invite, string token)> CreateInviteAsync(
+        string? email, string? name, int expiresInDays)
+    {
+        var token = DoctorInvites.NewToken();
+        var invite = new Models.DoctorInvite
+        {
+            TokenHash = DoctorInvites.Hash(token),
+            InvitedEmail = string.IsNullOrWhiteSpace(email) ? null : IdentityNormalize.Email(email),
+            InvitedName = string.IsNullOrWhiteSpace(name) ? null : name.Trim(),
+            ExpiresAtUtc = DateTime.UtcNow.AddDays(Math.Clamp(expiresInDays, 1, 30)),
+            CreatedByUserID = Uid,
+            CreatedAtUtc = DateTime.UtcNow
+        };
+        // One live invite per invited email: a new link kills older ones.
+        if (invite.InvitedEmail is not null)
+            await db.DoctorInvites.Where(i => i.InvitedEmail == invite.InvitedEmail &&
+                    i.UsedAtUtc == null && i.RevokedAtUtc == null)
+                .ExecuteUpdateAsync(set => set.SetProperty(i => i.RevokedAtUtc, DateTime.UtcNow));
+        db.DoctorInvites.Add(invite);
+        await db.SaveChangesAsync();
+        Audit.Record(AuditActions.DoctorInviteCreated, "DoctorInvite",
+            invite.DoctorInviteID.ToString(), AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["inviteId"] = invite.DoctorInviteID,
+                ["boundToEmail"] = invite.InvitedEmail is not null,
+                ["expiresInDays"] = Math.Clamp(expiresInDays, 1, 30)
+            });
+        await db.SaveChangesAsync();
+        return (invite, token);
+    }
+
+    [HttpGet("doctor-invites")]
+    public async Task<IActionResult> DoctorInvitesList()
+    {
+        var now = DateTime.UtcNow;
+        var rows = await db.DoctorInvites.AsNoTracking()
+            .OrderByDescending(i => i.CreatedAtUtc).ThenByDescending(i => i.DoctorInviteID)
+            .Take(200).ToListAsync();
+        return Ok(rows.Select(i => InviteRow(i, now)));
+    }
+
+    [HttpPost("doctor-invites")]
+    public async Task<IActionResult> CreateDoctorInvite(CreateDoctorInviteDto dto)
+    {
+        var (invite, token) = await CreateInviteAsync(dto.Email, dto.Name, dto.ExpiresInDays);
+        return StatusCode(StatusCodes.Status201Created, new
+        {
+            invite = InviteRow(invite, DateTime.UtcNow),
+            token,
+            linkPath = $"/#doctorInvite={token}"
+        });
+    }
+
+    [HttpPost("doctor-invites/{id:int}/revoke")]
+    public async Task<IActionResult> RevokeDoctorInvite(int id)
+    {
+        var invite = await db.DoctorInvites.FirstOrDefaultAsync(i => i.DoctorInviteID == id);
+        if (invite is null) return NotFound(new { error = "الدعوة غير موجودة" });
+        if (invite.UsedAtUtc is not null)
+            return Conflict(new { error = "هذه الدعوة استُخدمت بالفعل", code = "invite_used" });
+        if (invite.RevokedAtUtc is null)
+        {
+            invite.RevokedAtUtc = DateTime.UtcNow;
+            Audit.Record(AuditActions.DoctorInviteRevoked, "DoctorInvite",
+                invite.DoctorInviteID.ToString(), AuditOutcomes.Success,
+                new Dictionary<string, object?> { ["inviteId"] = invite.DoctorInviteID });
+            await db.SaveChangesAsync();
+        }
+        return Ok(InviteRow(invite, DateTime.UtcNow));
+    }
+
+    [HttpPost("doctor-invites/{id:int}/regenerate")]
+    public async Task<IActionResult> RegenerateDoctorInvite(int id)
+    {
+        var old = await db.DoctorInvites.FirstOrDefaultAsync(i => i.DoctorInviteID == id);
+        if (old is null) return NotFound(new { error = "الدعوة غير موجودة" });
+        if (old.UsedAtUtc is not null)
+            return Conflict(new { error = "هذه الدعوة استُخدمت بالفعل", code = "invite_used" });
+        if (old.RevokedAtUtc is null)
+        {
+            old.RevokedAtUtc = DateTime.UtcNow;
+            Audit.Record(AuditActions.DoctorInviteRevoked, "DoctorInvite",
+                old.DoctorInviteID.ToString(), AuditOutcomes.Success,
+                new Dictionary<string, object?> { ["inviteId"] = old.DoctorInviteID, ["regenerated"] = true });
+            await db.SaveChangesAsync();
+        }
+        var days = Math.Clamp((int)Math.Ceiling((old.ExpiresAtUtc - old.CreatedAtUtc).TotalDays), 1, 30);
+        var (invite, token) = await CreateInviteAsync(old.InvitedEmail, old.InvitedName, days);
+        return StatusCode(StatusCodes.Status201Created, new
+        {
+            invite = InviteRow(invite, DateTime.UtcNow),
+            token,
+            linkPath = $"/#doctorInvite={token}"
+        });
+    }
+
+
+    // ---------- Doctor self-signup applications (legacy pending) ----------
+    [HttpGet("doctor-applications")]
+    public async Task<IActionResult> DoctorApplications([FromQuery] string? status = null,
+        [FromQuery] string? q = null)
+    {
+        var wanted = string.IsNullOrWhiteSpace(status)
+            ? DoctorApprovalStatuses.PendingApproval : status.Trim();
+        if (wanted is not (DoctorApprovalStatuses.PendingApproval or
+                DoctorApprovalStatuses.Approved or DoctorApprovalStatuses.Rejected))
+            return BadRequest(new { error = "حالة طلب غير صالحة", code = "invalid_status" });
+        var query = db.Doctors.AsNoTracking()
+            .Include(d => d.User).Include(d => d.Specialization)
+            .Where(d => d.ApprovalStatus == wanted);
+        if (!string.IsNullOrWhiteSpace(q))
+        {
+            var term = q.Trim();
+            query = query.Where(d => d.User.FullName.Contains(term) ||
+                d.User.Email.Contains(term) || d.User.Phone.Contains(term) ||
+                (d.LicenseNumber != null && d.LicenseNumber.Contains(term)));
+        }
+        var (skip, take) = Pagination.From(HttpContext);
+        Pagination.SetTotal(HttpContext, await query.CountAsync());
+        var rows = await query.OrderByDescending(d => d.CreatedAt).ThenByDescending(d => d.DoctorID)
+            .Skip(skip).Take(take)
+            .Select(d => new
+            {
+                doctorId = d.DoctorID, userId = d.UserID,
+                fullName = d.User.FullName, email = d.User.Email, phone = d.User.Phone,
+                specializationId = d.SpecializationID, specialty = d.Specialization.Name,
+                licenseNumber = d.LicenseNumber, bio = d.Bio,
+                experienceYears = d.ExperienceYears,
+                approvalStatus = d.ApprovalStatus, rejectionReason = d.RejectionReason,
+                requestedClinicId = d.RequestedClinicID,
+                requestedClinicName = d.RequestedClinicName ??
+                    db.Clinics.Where(c => c.ClinicID == d.RequestedClinicID)
+                        .Select(c => c.Name).FirstOrDefault(),
+                requestedClinicAddress = d.RequestedClinicAddress,
+                requestsNewClinic = d.RequestedClinicName != null,
+                createdAt = d.CreatedAt, reviewedAtUtc = d.ReviewedAtUtc
+            }).ToListAsync();
+        await AuditListReadAsync("DoctorApplication", rows.Count);
+        return Ok(rows);
+    }
+
+    [HttpPost("doctor-applications/{id:int}/approve")]
+    public async Task<IActionResult> ApproveDoctorApplication(int id, ApproveDoctorDto dto)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var doctor = await db.Doctors.Include(d => d.User).Include(d => d.DoctorClinics)
+            .FirstOrDefaultAsync(d => d.DoctorID == id);
+        if (doctor is null) { await tx.RollbackAsync(); return NotFound(new { error = "الطلب غير موجود" }); }
+        if (doctor.ApprovalStatus != DoctorApprovalStatuses.PendingApproval)
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { error = "تم البت في هذا الطلب بالفعل", code = "already_reviewed" });
+        }
+        // Linking a clinic at approval is an optional shortcut only. By
+        // default the doctor adds their own clinic from their portal after
+        // activation, so approval never forces the admin to create one.
+        Clinic? clinic = null;
+        DoctorClinic? assignment = null;
+        if (dto.LinkClinic)
+        {
+            var clinicId = dto.ClinicID ?? doctor.RequestedClinicID;
+            if (clinicId is { } cid)
+            {
+                clinic = await db.Clinics.FirstOrDefaultAsync(c => c.ClinicID == cid && c.IsActive);
+                if (clinic is null)
+                {
+                    await tx.RollbackAsync();
+                    return BadRequest(new { error = "عيادة غير صالحة أو غير مفعّلة", code = "invalid_clinic" });
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(doctor.RequestedClinicName) &&
+                     !string.IsNullOrWhiteSpace(doctor.RequestedClinicAddress))
+            {
+                clinic = new Clinic
+                {
+                    Name = doctor.RequestedClinicName.Trim(),
+                    Address = doctor.RequestedClinicAddress.Trim(),
+                    Phone = null, Email = null, // never publish personal contact
+                    CreatedByDoctorID = doctor.DoctorID
+                };
+                db.Clinics.Add(clinic);
+                await db.SaveChangesAsync();
+                Audit.Record(AuditActions.ClinicCreated, "Clinic", clinic.ClinicID.ToString(),
+                    AuditOutcomes.Success,
+                    new Dictionary<string, object?> { ["clinicId"] = clinic.ClinicID, ["doctorId"] = doctor.DoctorID });
+            }
+            else
+            {
+                await tx.RollbackAsync();
+                return BadRequest(new { error = "اختر عيادة للربط أو عطّل خيار الربط ليضيف الطبيب عيادته بنفسه", code = "clinic_required" });
+            }
+            assignment = doctor.DoctorClinics.FirstOrDefault(dc => dc.ClinicID == clinic.ClinicID);
+            if (assignment is null)
+            {
+                assignment = new DoctorClinic { DoctorID = doctor.DoctorID, ClinicID = clinic.ClinicID };
+                db.DoctorClinics.Add(assignment);
+            }
+            assignment.ConsultationPrice = dto.Price;
+            assignment.ConsultationDurationMinutes = dto.DurationMinutes;
+            assignment.MaxPatientsPerDay = dto.MaxPatientsPerDay;
+            assignment.IsActive = true;
+            assignment.UpdatedAt = DateTime.UtcNow;
+        }
+        doctor.ApprovalStatus = DoctorApprovalStatuses.Approved;
+        doctor.RejectionReason = null;
+        doctor.ReviewedAtUtc = DateTime.UtcNow;
+        doctor.ReviewedByUserID = Uid;
+        doctor.IsActive = true;
+        doctor.UpdatedAt = DateTime.UtcNow;
+        doctor.User.IsActive = true;
+        doctor.User.SecurityStamp = AuthCookies.NewStamp();
+        doctor.User.UpdatedAt = DateTime.UtcNow;
+        Audit.Record(AuditActions.DoctorApplicationApproved, "Doctor", doctor.DoctorID.ToString(),
+            AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["doctorId"] = doctor.DoctorID, ["targetUserId"] = doctor.UserID,
+                ["targetRole"] = "Doctor", ["clinicId"] = clinic?.ClinicID,
+                ["approvalStatus"] = DoctorApprovalStatuses.Approved,
+                ["price"] = dto.LinkClinic ? dto.Price : null,
+                ["durationMinutes"] = dto.LinkClinic ? dto.DurationMinutes : null
+            });
+        Mapping.Notify(db, doctor.UserID, "تمت الموافقة على طلب انضمامك",
+            clinic is not null
+                ? $"أهلًا بك في احجزلي. تم تفعيل حسابك وربطك بعيادة {clinic.Name}، ويمكنك الآن تسجيل الدخول إلى بوابة الطبيب."
+                : "أهلًا بك في احجزلي. تم تفعيل حسابك؛ سجّل الدخول إلى بوابة الطبيب وأضف عيادتك بنفسك من «عياداتي» لتظهر للمرضى وتصبح قابلًا للحجز.",
+            eventKey: $"doctor-application-approved:{doctor.DoctorID}");
+        await db.SaveChangesAsync();
+        object? sync = null;
+        if (assignment is not null)
+        {
+            // Same default schedule admin-created doctors get, so the linked
+            // doctor is bookable; otherwise the portal banners "add your clinic".
+            await SchedulingService.EnsureDefaultSchedulesAsync(db, assignment);
+            sync = await SchedulingService.SyncSessionsAsync(db);
+        }
+        await tx.CommitAsync();
+        return Ok(new
+        {
+            doctorId = doctor.DoctorID, approvalStatus = doctor.ApprovalStatus,
+            clinicId = clinic?.ClinicID, clinicName = clinic?.Name, sync
+        });
+    }
+
+    [HttpPost("doctor-applications/{id:int}/reject")]
+    public async Task<IActionResult> RejectDoctorApplication(int id, RejectDoctorDto dto)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var doctor = await db.Doctors.Include(d => d.User)
+            .FirstOrDefaultAsync(d => d.DoctorID == id);
+        if (doctor is null) { await tx.RollbackAsync(); return NotFound(new { error = "الطلب غير موجود" }); }
+        if (doctor.ApprovalStatus != DoctorApprovalStatuses.PendingApproval)
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { error = "تم البت في هذا الطلب بالفعل", code = "already_reviewed" });
+        }
+        doctor.ApprovalStatus = DoctorApprovalStatuses.Rejected;
+        doctor.RejectionReason = dto.Reason.Trim();
+        doctor.ReviewedAtUtc = DateTime.UtcNow;
+        doctor.ReviewedByUserID = Uid;
+        doctor.IsActive = false;
+        doctor.UpdatedAt = DateTime.UtcNow;
+        doctor.User.IsActive = false;
+        doctor.User.SecurityStamp = AuthCookies.NewStamp();
+        doctor.User.UpdatedAt = DateTime.UtcNow;
+        Audit.Record(AuditActions.DoctorApplicationRejected, "Doctor", doctor.DoctorID.ToString(),
+            AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["doctorId"] = doctor.DoctorID, ["targetUserId"] = doctor.UserID,
+                ["targetRole"] = "Doctor",
+                ["approvalStatus"] = DoctorApprovalStatuses.Rejected
+            });
+        Mapping.Notify(db, doctor.UserID, "قرار طلب انضمامك كطبيب",
+            $"نأسف، لم تتم الموافقة على طلب انضمامك. السبب: {doctor.RejectionReason}",
+            eventKey: $"doctor-application-rejected:{doctor.DoctorID}");
+        await db.SaveChangesAsync();
+        await tx.CommitAsync();
+        return Ok(new { doctorId = doctor.DoctorID, approvalStatus = doctor.ApprovalStatus });
+    }
+
     [HttpPost("doctors/{id:int}/active")]
     public async Task<IActionResult> SetDoctorActive(int id, ActiveDto dto)
     {
         var d = await db.Doctors.Include(x => x.User).FirstOrDefaultAsync(x => x.DoctorID == id);
         if (d is null) return NotFound(new { error = "الطبيب غير موجود" });
+        if (dto.IsActive && d.ApprovalStatus != DoctorApprovalStatuses.Approved)
+            return Conflict(new { error = "لا يمكن تفعيل طبيب قبل الموافقة على طلب انضمامه", code = "doctor_not_approved" });
         d.IsActive = dto.IsActive;
         d.UpdatedAt = DateTime.UtcNow;
         Audit.Record(dto.IsActive ? AuditActions.DoctorActivated : AuditActions.DoctorDeactivated,
@@ -303,6 +637,365 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
         var sync = await SchedulingService.SyncSessionsAsync(db);
         await tx.CommitAsync();
         return Ok(new { doctorId, clinicId, isActive = dc.IsActive, sync });
+    }
+
+    // ---------- Clinics (list / update / activate) ----------
+    // Admin list includes inactive clinics (public list is active-only, so a deactivated
+    // clinic would otherwise vanish from the admin page and could never be reactivated).
+    [HttpGet("clinics")]
+    public async Task<IActionResult> Clinics()
+    {
+        var (skip, take) = Pagination.From(HttpContext);
+        Pagination.SetTotal(HttpContext, await db.Clinics.CountAsync());
+        return Ok(await db.Clinics.AsNoTracking().OrderBy(c => c.Name).Skip(skip).Take(take)
+            .Select(c => new
+            {
+                id = c.ClinicID, name = c.Name, address = c.Address,
+                phone = c.Phone, email = c.Email, isActive = c.IsActive
+            }).ToListAsync());
+    }
+
+    [HttpPut("clinics/{id:int}")]
+    public async Task<IActionResult> UpdateClinic(int id, ClinicDto dto)
+    {
+        if (!string.IsNullOrWhiteSpace(dto.Phone) && IdentityNormalize.Phone(dto.Phone) is null)
+            return BadRequest(new { error = "رقم الهاتف غير صالح", code = "invalid_phone" });
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.ChangeTracker.Clear();
+        var clinic = await db.Clinics.FirstOrDefaultAsync(c => c.ClinicID == id);
+        if (clinic is null) { await tx.RollbackAsync(); return NotFound(new { error = "العيادة غير موجودة" }); }
+        var changed = new List<string>();
+        var name = dto.Name.Trim();
+        var address = dto.Address.Trim();
+        var phone = string.IsNullOrWhiteSpace(dto.Phone) ? null : dto.Phone.Trim();
+        var email = string.IsNullOrWhiteSpace(dto.Email) ? null : dto.Email.Trim().ToLowerInvariant();
+        if (clinic.Name != name) changed.Add("name");
+        if (clinic.Address != address) changed.Add("address");
+        if (clinic.Phone != phone) changed.Add("phone");
+        if (clinic.Email != email) changed.Add("email");
+        clinic.Name = name;
+        clinic.Address = address;
+        clinic.Phone = phone;
+        clinic.Email = email;
+        clinic.UpdatedAt = DateTime.UtcNow;
+        Audit.Record(AuditActions.ClinicUpdated, "Clinic", clinic.ClinicID.ToString(),
+            AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["clinicId"] = clinic.ClinicID,
+                ["changedFields"] = changed.Count == 0 ? "none" : string.Join(":", changed),
+            });
+        await db.SaveChangesAsync();
+        await tx.CommitAsync();
+        return Ok(new
+        {
+            id = clinic.ClinicID, name = clinic.Name, address = clinic.Address,
+            phone = clinic.Phone, email = clinic.Email, isActive = clinic.IsActive
+        });
+    }
+
+    [HttpPost("clinics/{id:int}/active")]
+    public async Task<IActionResult> SetClinicActive(int id, ActiveDto dto)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.ChangeTracker.Clear();
+        var clinic = await db.Clinics.FirstOrDefaultAsync(c => c.ClinicID == id);
+        if (clinic is null) { await tx.RollbackAsync(); return NotFound(new { error = "العيادة غير موجودة" }); }
+        clinic.IsActive = dto.IsActive;
+        clinic.UpdatedAt = DateTime.UtcNow;
+        Audit.Record(dto.IsActive ? AuditActions.ClinicActivated : AuditActions.ClinicDeactivated,
+            "Clinic", clinic.ClinicID.ToString(), AuditOutcomes.Success,
+            new Dictionary<string, object?> { ["clinicId"] = clinic.ClinicID, ["isActive"] = dto.IsActive });
+        await db.SaveChangesAsync();
+        // Deactivation closes generated sessions to new bookings (existing bookings keep their
+        // history); reactivation regenerates the rolling session window.
+        var sync = await SchedulingService.SyncSessionsAsync(db);
+        await tx.CommitAsync();
+        return Ok(new { id = clinic.ClinicID, isActive = clinic.IsActive, sync });
+    }
+
+    // ---------- Doctor / receptionist / assignment updates ----------
+    [HttpPut("doctors/{id:int}")]
+    public async Task<IActionResult> UpdateDoctor(int id, UpdateDoctorDto dto)
+    {
+        string? phone = null;
+        if (!string.IsNullOrWhiteSpace(dto.Phone))
+        {
+            phone = IdentityNormalize.Phone(dto.Phone);
+            if (phone is null)
+                return BadRequest(new { error = "رقم الهاتف غير صالح", code = "invalid_phone" });
+        }
+        DateOnly? practiceStart = null;
+        if (!string.IsNullOrWhiteSpace(dto.PracticeStartDate))
+        {
+            if (!DateOnly.TryParseExact(dto.PracticeStartDate.Trim(), "yyyy-MM-dd",
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var parsed) ||
+                parsed > CairoTime.Today)
+                return BadRequest(new { error = "تاريخ بدء الممارسة غير صالح", code = "invalid_practice_start_date" });
+            practiceStart = parsed;
+        }
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.ChangeTracker.Clear();
+        var doctor = await db.Doctors.Include(d => d.User).Include(d => d.Specialization)
+            .FirstOrDefaultAsync(d => d.DoctorID == id);
+        if (doctor is null) { await tx.RollbackAsync(); return NotFound(new { error = "الطبيب غير موجود" }); }
+        if (phone is not null && await db.Users.AnyAsync(u =>
+                u.UserID != doctor.UserID && u.NormalizedPhone == phone))
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { error = "رقم الهاتف مسجل لحساب آخر", code = "identity_conflict" });
+        }
+        if (dto.SpecializationID is { } specId && specId != doctor.SpecializationID &&
+            !await db.Specializations.AnyAsync(sp => sp.SpecializationID == specId && sp.IsActive))
+        {
+            await tx.RollbackAsync();
+            return BadRequest(new { error = "تخصص غير صالح" });
+        }
+        var changed = new List<string>();
+        if (!string.IsNullOrWhiteSpace(dto.FullName) && doctor.User.FullName != dto.FullName.Trim())
+        { doctor.User.FullName = dto.FullName.Trim(); changed.Add("fullName"); }
+        if (phone is not null && doctor.User.NormalizedPhone != phone)
+        {
+            doctor.User.Phone = phone;
+            doctor.User.NormalizedPhone = phone;
+            changed.Add("phone");
+        }
+        if (dto.SpecializationID is { } newSpec && doctor.SpecializationID != newSpec)
+        { doctor.SpecializationID = newSpec; changed.Add("specializationId"); }
+        if (dto.Subtitle is not null && doctor.Subtitle != dto.Subtitle.Trim())
+        { doctor.Subtitle = string.IsNullOrWhiteSpace(dto.Subtitle) ? null : dto.Subtitle.Trim(); changed.Add("subtitle"); }
+        if (dto.Achievement is not null && doctor.Achievement != dto.Achievement.Trim())
+        { doctor.Achievement = string.IsNullOrWhiteSpace(dto.Achievement) ? null : dto.Achievement.Trim(); changed.Add("achievement"); }
+        if (practiceStart is not null && doctor.PracticeStartDate != practiceStart)
+        { doctor.PracticeStartDate = practiceStart; changed.Add("practiceStartDate"); }
+        if (dto.PhotoUrl is not null && doctor.PhotoUrl != dto.PhotoUrl.Trim())
+        {
+            var photo = string.IsNullOrWhiteSpace(dto.PhotoUrl) ? null : dto.PhotoUrl.Trim();
+            if (photo is not null && !photo.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
+                !photo.StartsWith("/", StringComparison.Ordinal))
+                return BadRequest(new { error = "رابط الصورة يجب أن يكون https أو مسارًا داخليًا", code = "invalid_photo_url" });
+            doctor.PhotoUrl = photo; changed.Add("photoUrl");
+        }
+        doctor.UpdatedAt = DateTime.UtcNow;
+        doctor.User.UpdatedAt = DateTime.UtcNow;
+        Audit.Record(AuditActions.DoctorUpdated, "Doctor", doctor.DoctorID.ToString(),
+            AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["doctorId"] = doctor.DoctorID,
+                ["targetUserId"] = doctor.UserID,
+                ["targetRole"] = "Doctor",
+                ["changedFields"] = changed.Count == 0 ? "none" : string.Join(":", changed),
+            });
+        try { await db.SaveChangesAsync(); await tx.CommitAsync(); }
+        catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex) || DbErrors.IsTransientConflict(ex))
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { error = "رقم الهاتف مسجل لحساب آخر", code = "identity_conflict" });
+        }
+        var specialty = await db.Specializations.Where(sp => sp.SpecializationID == doctor.SpecializationID)
+            .Select(sp => sp.Name).FirstOrDefaultAsync();
+        return Ok(new
+        {
+            doctorId = doctor.DoctorID, userId = doctor.UserID,
+            fullName = doctor.User.FullName, email = doctor.User.Email, phone = doctor.User.Phone,
+            specializationId = doctor.SpecializationID, specialty,
+            subtitle = doctor.Subtitle, achievement = doctor.Achievement,
+            practiceStartDate = doctor.PracticeStartDate?.ToString("yyyy-MM-dd"),
+            photoUrl = doctor.PhotoUrl,
+            isActive = doctor.IsActive && doctor.User.IsActive
+        });
+    }
+
+    [HttpPut("receptionists/{id:int}")]
+    public async Task<IActionResult> UpdateReceptionist(int id, UpdateReceptionistDto dto)
+    {
+        string? phone = null;
+        if (!string.IsNullOrWhiteSpace(dto.Phone))
+        {
+            phone = IdentityNormalize.Phone(dto.Phone);
+            if (phone is null)
+                return BadRequest(new { error = "رقم الهاتف غير صالح", code = "invalid_phone" });
+        }
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.ChangeTracker.Clear();
+        var receptionist = await db.Receptionists.Include(r => r.User)
+            .Include(r => r.ClinicReceptionists).ThenInclude(cr => cr.Clinic)
+            .FirstOrDefaultAsync(r => r.ReceptionistID == id);
+        if (receptionist is null)
+        { await tx.RollbackAsync(); return NotFound(new { error = "موظف الاستقبال غير موجود" }); }
+        if (phone is not null && await db.Users.AnyAsync(u =>
+                u.UserID != receptionist.UserID && u.NormalizedPhone == phone))
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { error = "رقم الهاتف مسجل لحساب آخر", code = "identity_conflict" });
+        }
+        Clinic? targetClinic = null;
+        if (dto.ClinicID is { } clinicId)
+        {
+            targetClinic = await db.Clinics.FirstOrDefaultAsync(c => c.ClinicID == clinicId && c.IsActive);
+            if (targetClinic is null)
+            { await tx.RollbackAsync(); return BadRequest(new { error = "عيادة غير صالحة" }); }
+        }
+        var changed = new List<string>();
+        if (!string.IsNullOrWhiteSpace(dto.FullName) && receptionist.User.FullName != dto.FullName.Trim())
+        { receptionist.User.FullName = dto.FullName.Trim(); changed.Add("fullName"); }
+        if (phone is not null && receptionist.User.NormalizedPhone != phone)
+        {
+            receptionist.User.Phone = phone;
+            receptionist.User.NormalizedPhone = phone;
+            changed.Add("phone");
+        }
+        if (targetClinic is not null)
+        {
+            var alreadySole = receptionist.ClinicReceptionists.Count(cr => cr.IsActive) == 1 &&
+                receptionist.ClinicReceptionists.Any(cr => cr.IsActive && cr.ClinicID == targetClinic.ClinicID);
+            if (!alreadySole)
+            {
+                foreach (var link in receptionist.ClinicReceptionists.Where(cr => cr.ClinicID != targetClinic.ClinicID))
+                { link.IsActive = false; link.UpdatedAt = DateTime.UtcNow; }
+                var existing = receptionist.ClinicReceptionists
+                    .FirstOrDefault(cr => cr.ClinicID == targetClinic.ClinicID);
+                if (existing is null)
+                    db.ClinicReceptionists.Add(new ClinicReceptionist
+                    {
+                        ClinicID = targetClinic.ClinicID,
+                        ReceptionistID = receptionist.ReceptionistID,
+                        IsActive = true
+                    });
+                else { existing.IsActive = true; existing.UpdatedAt = DateTime.UtcNow; }
+                changed.Add("clinicId");
+            }
+        }
+        receptionist.UpdatedAt = DateTime.UtcNow;
+        receptionist.User.UpdatedAt = DateTime.UtcNow;
+        Audit.Record(AuditActions.ReceptionistUpdated, "Receptionist",
+            receptionist.ReceptionistID.ToString(), AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["targetUserId"] = receptionist.UserID,
+                ["targetRole"] = "Receptionist",
+                ["clinicId"] = targetClinic?.ClinicID,
+                ["changedFields"] = changed.Count == 0 ? "none" : string.Join(":", changed),
+            });
+        try { await db.SaveChangesAsync(); await tx.CommitAsync(); }
+        catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex) || DbErrors.IsTransientConflict(ex))
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { error = "رقم الهاتف مسجل لحساب آخر", code = "identity_conflict" });
+        }
+        db.ChangeTracker.Clear();
+        var fresh = await db.Receptionists.AsNoTracking().Include(r => r.User)
+            .Include(r => r.ClinicReceptionists).ThenInclude(cr => cr.Clinic)
+            .FirstAsync(r => r.ReceptionistID == id);
+        return Ok(new
+        {
+            id = fresh.ReceptionistID, userId = fresh.UserID,
+            fullName = fresh.User.FullName, email = fresh.User.Email, phone = fresh.User.Phone,
+            isActive = fresh.IsActive && fresh.User.IsActive,
+            clinics = fresh.ClinicReceptionists.Where(cr => cr.IsActive)
+                .Select(cr => new { clinicId = cr.ClinicID, clinicName = cr.Clinic.Name }).ToList()
+        });
+    }
+
+    [HttpPut("assignments/{doctorId:int}/{clinicId:int}")]
+    public async Task<IActionResult> UpdateAssignment(int doctorId, int clinicId, UpdateAssignmentDto dto)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.ChangeTracker.Clear();
+        var assignment = await db.DoctorClinics
+            .Include(dc => dc.Doctor).ThenInclude(d => d.User)
+            .Include(dc => dc.Clinic)
+            .FirstOrDefaultAsync(dc => dc.DoctorID == doctorId && dc.ClinicID == clinicId);
+        if (assignment is null)
+        { await tx.RollbackAsync(); return NotFound(new { error = "الارتباط غير موجود" }); }
+        var changed = new List<string>();
+        if (dto.Price is { } price && assignment.ConsultationPrice != price)
+        { assignment.ConsultationPrice = price; changed.Add("price"); }
+        if (dto.DurationMinutes is { } duration && assignment.ConsultationDurationMinutes != duration)
+        { assignment.ConsultationDurationMinutes = duration; changed.Add("durationMinutes"); }
+        // PUT semantics: MaxPatientsPerDay is the full value; null clears the daily cap.
+        if (assignment.MaxPatientsPerDay != dto.MaxPatientsPerDay)
+        { assignment.MaxPatientsPerDay = dto.MaxPatientsPerDay; changed.Add("maxPatientsPerDay"); }
+        assignment.UpdatedAt = DateTime.UtcNow;
+        Audit.Record(AuditActions.AssignmentUpdated, "DoctorClinic", $"{doctorId}:{clinicId}",
+            AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["doctorId"] = doctorId,
+                ["clinicId"] = clinicId,
+                ["changedFields"] = changed.Count == 0 ? "none" : string.Join(":", changed),
+            });
+        await db.SaveChangesAsync();
+        // Duration changes re-derive generated session capacities (booked sessions keep theirs).
+        var sync = await SchedulingService.SyncSessionsAsync(db);
+        await tx.CommitAsync();
+        return Ok(new
+        {
+            doctorId, doctorName = assignment.Doctor.User.FullName,
+            doctorActive = assignment.Doctor.IsActive && assignment.Doctor.User.IsActive,
+            clinicId, clinicName = assignment.Clinic.Name, clinicActive = assignment.Clinic.IsActive,
+            price = assignment.ConsultationPrice,
+            durationMinutes = assignment.ConsultationDurationMinutes,
+            maxPatientsPerDay = assignment.MaxPatientsPerDay,
+            isActive = assignment.IsActive, sync
+        });
+    }
+
+    // ---------- No-show strikes ----------
+    private static object StrikeDto(NoShowStrike s) => new
+    {
+        id = s.Id, userId = s.UserID, patientId = s.PatientID, appointmentId = s.AppointmentID,
+        kind = s.Kind, points = s.Points,
+        createdAtUtc = DateTime.SpecifyKind(s.CreatedAtUtc, DateTimeKind.Utc),
+        expiresAtUtc = DateTime.SpecifyKind(s.ExpiresAtUtc, DateTimeKind.Utc),
+        revokedAtUtc = s.RevokedAtUtc is { } r ? DateTime.SpecifyKind(r, DateTimeKind.Utc) : (DateTime?)null,
+        revokedByUserId = s.RevokedByUserID, revokeReason = s.RevokeReason
+    };
+
+    [HttpGet("no-show-strikes")]
+    public async Task<IActionResult> NoShowStrikes([FromQuery] int? userId = null)
+    {
+        var (skip, take) = Pagination.From(HttpContext);
+        var q = db.NoShowStrikes.AsNoTracking();
+        if (userId is { } uid) q = q.Where(s => s.UserID == uid);
+        Pagination.SetTotal(HttpContext, await q.CountAsync());
+        var rows = await q.OrderByDescending(s => s.CreatedAtUtc).ThenByDescending(s => s.Id)
+            .Skip(skip).Take(take).ToListAsync();
+        await AuditListReadAsync("NoShowStrike", rows.Count);
+        return Ok(rows.Select(StrikeDto));
+    }
+
+    [HttpPost("no-show-strikes/{id:int}/revoke")]
+    public async Task<IActionResult> RevokeStrike(int id, RevokeStrikeDto dto)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.ChangeTracker.Clear();
+        var strike = await db.NoShowStrikes.FirstOrDefaultAsync(s => s.Id == id);
+        if (strike is null)
+        { await tx.RollbackAsync(); return NotFound(new { error = "no_show_strike_not_found" }); }
+        if (strike.RevokedAtUtc is not null)
+        {
+            await tx.RollbackAsync();
+            return Ok(StrikeDto(strike)); // idempotent replay
+        }
+        strike.RevokedAtUtc = DateTime.UtcNow;
+        strike.RevokedByUserID = Uid;
+        strike.RevokeReason = dto.Reason.Trim();
+        Audit.Record(AuditActions.NoShowStrikeRevoked, "NoShowStrike", strike.Id.ToString(),
+            AuditOutcomes.Success,
+            new Dictionary<string, object?>
+            {
+                ["strikeId"] = strike.Id,
+                ["appointmentId"] = strike.AppointmentID,
+                ["patientId"] = strike.PatientID,
+                ["targetUserId"] = strike.UserID,
+                ["points"] = strike.Points,
+            });
+        await db.SaveChangesAsync();
+        await tx.CommitAsync();
+        return Ok(StrikeDto(strike));
     }
 
     // ---------- Reviews moderation ----------

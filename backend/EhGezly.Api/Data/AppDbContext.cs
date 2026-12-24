@@ -14,6 +14,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<User> Users => Set<User>();
     public DbSet<UserRole> UserRoles => Set<UserRole>();
     public DbSet<Doctor> Doctors => Set<Doctor>();
+    public DbSet<DoctorInvite> DoctorInvites => Set<DoctorInvite>();
     public DbSet<Patient> Patients => Set<Patient>();
     public DbSet<Receptionist> Receptionists => Set<Receptionist>();
     public DbSet<Clinic> Clinics => Set<Clinic>();
@@ -30,7 +31,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<PaymentRefund> PaymentRefunds => Set<PaymentRefund>();
     public DbSet<ContactMessage> ContactMessages => Set<ContactMessage>();
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
-    public DbSet<NotificationOutbox> NotificationOutbox => Set<NotificationOutbox>();
+    public DbSet<PasswordResetLink> PasswordResetLinks => Set<PasswordResetLink>();
     public DbSet<NotificationPreference> NotificationPreferences => Set<NotificationPreference>();
     public DbSet<ClinicPaymentPolicy> ClinicPaymentPolicies => Set<ClinicPaymentPolicy>();
     public DbSet<AppointmentFinancialTerms> AppointmentFinancialTerms => Set<AppointmentFinancialTerms>();
@@ -49,6 +50,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<ClinicalNoteAddendum> ClinicalNoteAddenda => Set<ClinicalNoteAddendum>();
     public DbSet<CareFollowUp> CareFollowUps => Set<CareFollowUp>();
     public DbSet<CareFollowUpEvent> CareFollowUpEvents => Set<CareFollowUpEvent>();
+    public DbSet<NoShowStrike> NoShowStrikes => Set<NoShowStrike>();
 
     // Append-only protection at the application layer (DB triggers in migrations are the
     // second layer): audit/history/financial-terms rows may be inserted, never updated or
@@ -67,6 +69,18 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         Block(ChangeTracker.Entries<CareFollowUpEvent>(), "Care follow-up events");
         Block(ChangeTracker.Entries<ClinicalNoteAddendum>(), "Clinical note addenda");
         Block(ChangeTracker.Entries<AppointmentFinancialTerms>(), "Booking financial terms");
+        // No-show strikes are append-only except the one-time revocation triple.
+        foreach (var entry in ChangeTracker.Entries<NoShowStrike>())
+        {
+            if (entry.State == EntityState.Deleted)
+                throw new InvalidOperationException("No-show strikes are append-only and cannot be deleted.");
+            if (entry.State == EntityState.Modified &&
+                entry.Properties.Any(pr => pr.IsModified && pr.Metadata.Name is not
+                    (nameof(NoShowStrike.RevokedAtUtc) or nameof(NoShowStrike.RevokedByUserID)
+                     or nameof(NoShowStrike.RevokeReason))))
+                throw new InvalidOperationException(
+                    "No-show strikes are append-only; only the revocation fields may change.");
+        }
         // Finalized notes: ANY property change (including CareCaseId/Version) is rejected,
         // matching the DB trigger exactly. Draft -> Finalized in one save is allowed.
         if (ChangeTracker.Entries<ClinicalNote>().Any(e => e.State == EntityState.Deleted ||
@@ -194,27 +208,17 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<DoctorSchedule>().HasKey(x => x.ScheduleID);
         b.Entity<DoctorScheduleException>().HasKey(x => x.ExceptionID);
         b.Entity<DoctorSession>().HasKey(x => x.SessionID);
+        b.Entity<DoctorSession>().HasOne(x => x.SourceException).WithMany()
+            .HasForeignKey(x => x.SourceExceptionID).OnDelete(DeleteBehavior.SetNull);
         b.Entity<Appointment>().HasKey(x => x.AppointmentID);
         b.Entity<SessionQueue>().HasKey(x => x.Id);
         b.Entity<QueueEntry>().HasKey(x => x.Id);
         b.Entity<Payment>().HasKey(x => x.PaymentID);
         b.Entity<Notification>().HasKey(x => x.NotificationID);
-        b.Entity<NotificationOutbox>().HasKey(x => x.Id);
-        b.Entity<NotificationOutbox>().Property(x => x.EventType).HasMaxLength(80).IsRequired();
-        b.Entity<NotificationOutbox>().Property(x => x.Channel).HasMaxLength(20).IsRequired();
-        b.Entity<NotificationOutbox>().Property(x => x.TemplateKey).HasMaxLength(80).IsRequired();
-        b.Entity<NotificationOutbox>().Property(x => x.Language).HasMaxLength(5).IsRequired();
-        b.Entity<NotificationOutbox>().Property(x => x.PayloadJson).HasMaxLength(4000).IsRequired();
-        b.Entity<NotificationOutbox>().Property(x => x.DeduplicationKey).HasMaxLength(220);
-        b.Entity<NotificationOutbox>().Property(x => x.Status).HasMaxLength(20).IsRequired();
-        b.Entity<NotificationOutbox>().Property(x => x.LastErrorCode).HasMaxLength(80);
-        b.Entity<NotificationOutbox>().Property(x => x.CorrelationId).HasMaxLength(64);
-        b.Entity<NotificationOutbox>().HasIndex(x => new { x.Status, x.AvailableAtUtc });
-        b.Entity<NotificationOutbox>().HasIndex(x => x.LeaseExpiresAtUtc);
-        b.Entity<NotificationOutbox>().HasIndex(x => x.RecipientUserID);
-        // Dedupe is scoped per recipient: the same key for two recipients is two intents.
-        b.Entity<NotificationOutbox>().HasIndex(x => new { x.RecipientUserID, x.DeduplicationKey }).IsUnique()
-            .HasFilter("\"DeduplicationKey\" IS NOT NULL AND \"RecipientUserID\" IS NOT NULL");
+        b.Entity<PasswordResetLink>().HasKey(x => x.PasswordResetLinkID);
+        b.Entity<PasswordResetLink>().Property(x => x.TokenHash).HasMaxLength(64).IsRequired();
+        b.Entity<PasswordResetLink>().HasIndex(x => x.TokenHash).IsUnique();
+        b.Entity<PasswordResetLink>().HasIndex(x => new { x.UserID, x.ExpiresAtUtc });
 
         b.Entity<NotificationPreference>().HasKey(x => x.UserID);
         b.Entity<NotificationPreference>().Property(x => x.PreferredLanguage).HasMaxLength(5).IsRequired();
@@ -231,6 +235,13 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<ClinicalNoteAddendum>().HasKey(x => x.Id);
         b.Entity<CareFollowUp>().HasKey(x => x.Id);
         b.Entity<CareFollowUpEvent>().HasKey(x => x.Id);
+        b.Entity<NoShowStrike>().HasKey(x => x.Id);
+        b.Entity<NoShowStrike>().Property(x => x.Kind).HasMaxLength(32).IsRequired();
+        b.Entity<NoShowStrike>().Property(x => x.RevokeReason).HasMaxLength(300);
+        // One strike per appointment ever: the central anti-double-count guard.
+        b.Entity<NoShowStrike>().HasIndex(x => x.AppointmentID).IsUnique();
+        b.Entity<NoShowStrike>().HasIndex(x => new { x.UserID, x.ExpiresAtUtc });
+        b.Entity<NoShowStrike>().HasIndex(x => x.PatientID);
 
         // Audit trail (Round 3 Task A): append-only, no FK to Users so deletion/deactivation of an
         // actor never cascades or blocks history. Composite entity lookup index + filter indexes.
@@ -274,6 +285,14 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<User>().HasIndex(x => x.Email);
         b.Entity<User>().HasIndex(x => x.Phone);
         b.Entity<Doctor>().HasIndex(x => x.UserID).IsUnique();
+        // Existing/admin-created doctors are approved; only public applicants pend.
+        b.Entity<Doctor>().Property(x => x.ApprovalStatus)
+            .HasDefaultValue(DoctorApprovalStatuses.Approved);
+        b.Entity<Doctor>().HasIndex(x => x.ApprovalStatus);
+        b.Entity<DoctorInvite>().HasKey(x => x.DoctorInviteID);
+        b.Entity<DoctorInvite>().Property(x => x.TokenHash).HasMaxLength(64).IsRequired();
+        b.Entity<DoctorInvite>().HasIndex(x => x.TokenHash).IsUnique();
+        b.Entity<DoctorInvite>().HasIndex(x => x.ExpiresAtUtc);
         b.Entity<Receptionist>().HasIndex(x => x.UserID).IsUnique();
         b.Entity<Review>().HasIndex(x => x.AppointmentID).IsUnique();
         b.Entity<PaymentRefund>().HasIndex(x => x.IdempotencyKey).IsUnique()
@@ -304,9 +323,17 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<Appointment>().HasIndex(x => new { x.PatientID, x.AppointmentDate });
         b.Entity<Appointment>().HasIndex(x => new { x.ClinicID, x.AppointmentDate });
         b.Entity<Appointment>().HasIndex(x => x.HoldExpiresAt);
+        // No-show protection sweeps: unconfirmed rows by confirmation deadline.
+        b.Entity<Appointment>().HasIndex(x => new { x.BookingStatusID, x.AttendanceConfirmationDeadlineUtc });
         b.Entity<Appointment>().HasIndex(x => x.RescheduledFromAppointmentID).IsUnique()
             .HasFilter("\"RescheduledFromAppointmentID\" IS NOT NULL");
         b.Entity<Notification>().HasIndex(x => new { x.UserID, x.IsRead, x.CreatedAt });
+        b.Entity<Notification>().Property(x => x.EventKey).HasMaxLength(200);
+        // Exactly-once event notifications (session shrink/close): filtered so
+        // ordinary notices (EventKey null) and unlinked events never collide.
+        b.Entity<Notification>().HasIndex(x => new { x.UserID, x.RelatedAppointmentID, x.EventKey })
+            .IsUnique()
+            .HasFilter("\"EventKey\" IS NOT NULL AND \"RelatedAppointmentID\" IS NOT NULL");
         b.Entity<Payment>().HasIndex(x => x.TransactionReference).IsUnique()
             .HasFilter("\"TransactionReference\" IS NOT NULL");
         b.Entity<SessionQueue>().HasIndex(x => x.DoctorSessionId).IsUnique();
@@ -394,6 +421,9 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<Patient>().HasOne(x => x.Gender).WithMany().HasForeignKey(x => x.GenderID)
             .OnDelete(DeleteBehavior.Restrict);
         b.Entity<Receptionist>().HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<Clinic>().HasOne(x => x.CreatedByDoctor).WithMany()
+            .HasForeignKey(x => x.CreatedByDoctorID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<Clinic>().HasIndex(x => x.CreatedByDoctorID);
         b.Entity<DoctorClinic>().HasOne(x => x.Doctor).WithMany(d => d.DoctorClinics).HasForeignKey(x => x.DoctorID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<DoctorClinic>().HasOne(x => x.Clinic).WithMany().HasForeignKey(x => x.ClinicID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<ClinicReceptionist>().HasOne(x => x.Clinic).WithMany().HasForeignKey(x => x.ClinicID).OnDelete(DeleteBehavior.Restrict);
@@ -453,6 +483,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<CareFollowUp>().HasOne(x => x.LastMissedAppointment).WithMany().HasForeignKey(x => x.LastMissedAppointmentId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareFollowUpEvent>().HasOne(x => x.CareFollowUp).WithMany(x => x.Events).HasForeignKey(x => x.CareFollowUpId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<CareFollowUpEvent>().HasOne(x => x.Appointment).WithMany().HasForeignKey(x => x.AppointmentId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<NoShowStrike>().HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserID)
+            .OnDelete(DeleteBehavior.Restrict);
+        b.Entity<NoShowStrike>().HasOne(x => x.Patient).WithMany().HasForeignKey(x => x.PatientID)
+            .OnDelete(DeleteBehavior.Restrict);
+        b.Entity<NoShowStrike>().HasOne(x => x.Appointment).WithMany().HasForeignKey(x => x.AppointmentID)
+            .OnDelete(DeleteBehavior.Restrict);
         b.Entity<Appointment>().HasOne(x => x.Review).WithOne(r => r.Appointment)
             .HasForeignKey<Review>(r => r.AppointmentID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<Payment>().HasOne(x => x.Appointment).WithMany(a => a.Payments).HasForeignKey(x => x.AppointmentID).OnDelete(DeleteBehavior.Restrict);
@@ -488,8 +524,51 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .OnDelete(DeleteBehavior.Restrict);
         b.Entity<NotificationPreference>().HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserID)
             .OnDelete(DeleteBehavior.Cascade);
-        b.Entity<NotificationOutbox>().HasOne(x => x.RecipientUser).WithMany()
-            .HasForeignKey(x => x.RecipientUserID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<PasswordResetLink>().HasOne(x => x.User).WithMany()
+            .HasForeignKey(x => x.UserID).OnDelete(DeleteBehavior.Cascade);
+        // FK/ownership strengthening (2026-12-24 merge): actor/owner id columns
+        // that were bare ints now reference their tables. SetNull where the
+        // reference is historical metadata (deleting the clinic/user must not
+        // cascade-delete the doctor/invite/reset history); Restrict where the
+        // row is meaningless without its actor. No cascade deletes added.
+        b.Entity<Doctor>().HasOne<Clinic>().WithMany()
+            .HasForeignKey(x => x.RequestedClinicID).OnDelete(DeleteBehavior.SetNull);
+        b.Entity<Doctor>().HasIndex(x => x.RequestedClinicID);
+        b.Entity<Doctor>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.ReviewedByUserID).OnDelete(DeleteBehavior.SetNull);
+        b.Entity<DoctorInvite>().HasOne<Doctor>().WithMany()
+            .HasForeignKey(x => x.UsedByDoctorID).OnDelete(DeleteBehavior.SetNull);
+        b.Entity<DoctorInvite>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.CreatedByUserID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<PasswordResetLink>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.CreatedByUserID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<Appointment>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.AttendanceConfirmedByUserID).OnDelete(DeleteBehavior.SetNull);
+        b.Entity<NoShowStrike>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.RevokedByUserID).OnDelete(DeleteBehavior.SetNull);
+        b.Entity<PaymentRefund>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.CreatedByUserID).OnDelete(DeleteBehavior.SetNull);
+        // Clinical/queue actor columns (same merge): Restrict — clinical
+        // history must never lose its author silently; users are deactivated,
+        // not deleted, in this product.
+        b.Entity<QueueDisplayDevice>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.CreatedByUserId).OnDelete(DeleteBehavior.SetNull);
+        b.Entity<CareCase>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.CreatedByUserId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<CareCaseMilestone>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.CreatedByUserId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<CareCaseMilestone>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.CompletedByUserId).OnDelete(DeleteBehavior.SetNull);
+        b.Entity<CareCaseEncounterLink>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.LinkedByUserId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<CareCaseNoteLink>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.LinkedByUserId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<ClinicalNote>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.AuthorUserId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<ClinicalNoteAddendum>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.AuthorUserId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<CareFollowUp>().HasOne<User>().WithMany()
+            .HasForeignKey(x => x.CreatedByUserId).OnDelete(DeleteBehavior.Restrict);
         // Composite-FK note (M2): ClinicalNote/CareCase/CareFollowUp denormalized
         // Patient/Clinic/Doctor ids are FK-checked individually; exact match against the
         // source appointment is enforced by the service layer + append-only triggers, since
@@ -508,7 +587,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             t.HasCheckConstraint("CK_Patients_1",
                 "\"OwnerUserID\" IS NOT NULL OR length(trim(coalesce(\"Phone\",''))) > 0");
             t.HasCheckConstraint("CK_Patients_2",
-                "[RelationshipType] IS NULL OR [RelationshipType] IN ('Self','Son','Daughter','Father','Mother','Spouse','Other')");
+                "[RelationshipType] IS NULL OR [RelationshipType] IN ('Self','Son','Daughter','Father','Mother','Spouse','Brother','Sister','Other')");
         });
         b.Entity<DoctorClinic>().ToTable(t =>
         {
@@ -584,13 +663,14 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<CareCaseMilestone>().ToTable(t =>
             t.HasCheckConstraint("CK_CareCaseMilestones_Status",
                 "\"Status\" IN ('Pending','Completed','Cancelled')"));
-        b.Entity<NotificationOutbox>().ToTable(t =>
-        {
-            t.HasCheckConstraint("CK_NotificationOutbox_Status",
-                "\"Status\" IN ('Pending','Processing','Sent','Failed','DeadLetter','Suppressed')");
-            t.HasCheckConstraint("CK_NotificationOutbox_Attempts", "\"AttemptCount\" >= 0");
-        });
         b.Entity<User>().ToTable(t =>
             t.HasCheckConstraint("CK_Users_FailedLoginCount", "\"FailedLoginCount\" >= 0"));
+        b.Entity<NoShowStrike>().ToTable(t =>
+        {
+            t.HasCheckConstraint("CK_NoShowStrikes_Kind",
+                "\"Kind\" IN ('LateCancel','AutoCancelUnconfirmed','NoShow','QueueNoShow','AutoNoShow')");
+            t.HasCheckConstraint("CK_NoShowStrikes_Points", "\"Points\" > 0");
+            t.HasCheckConstraint("CK_NoShowStrikes_Expiry", "\"ExpiresAtUtc\" > \"CreatedAtUtc\"");
+        });
     }
 }

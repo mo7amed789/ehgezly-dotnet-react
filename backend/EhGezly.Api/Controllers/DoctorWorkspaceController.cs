@@ -19,6 +19,7 @@ namespace EhGezly.Api.Controllers;
 public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider clock, AuditService? audit = null) : ControllerBase
 {
     private int Uid => CurrentUser.Id(User);
+    private NoShowProtectionOptions Protection => NoShowProtection.OptionsFrom(HttpContext?.RequestServices);
     private AuditService Audit => audit ?? AuditService.ForHttp(db, HttpContext);
     private DateTime NowUtc => clock.GetUtcNow().UtcDateTime;
     private static DateTime Utc(DateTime value) => DateTime.SpecifyKind(value, DateTimeKind.Utc);
@@ -521,7 +522,7 @@ public sealed class DoctorWorkspaceController(AppDbContext db, TimeProvider cloc
             if (request.BookNow is not null)
             {
                 await FollowUpBooking.BookInTransactionAsync(db, clock, Audit, followUp,
-                    request.BookNow.SessionId, request.BookNow.StartMinutes, Uid);
+                    request.BookNow.SessionId, request.BookNow.StartMinutes, Uid, noShowOptions: Protection);
             }
             await tx.CommitAsync();
             return Ok(FollowUpDto(followUp, now));

@@ -308,6 +308,17 @@ public static class DatabaseMigrator
                 AND NEW."OnlineBookingEnabled" IS OLD."OnlineBookingEnabled"
                 AND NEW."Version" IS OLD."Version" AND NEW."CreatedAtUtc" IS OLD."CreatedAtUtc")
             BEGIN SELECT RAISE(ABORT, 'Payment policies are versioned, not edited.'); END;
+            CREATE TRIGGER IF NOT EXISTS "trg_NoShowStrikes_NoDelete" BEFORE DELETE ON "NoShowStrikes"
+            BEGIN SELECT RAISE(ABORT, 'No-show strikes are append-only.'); END;
+            CREATE TRIGGER IF NOT EXISTS "trg_NoShowStrikes_NoUpdate" BEFORE UPDATE ON "NoShowStrikes"
+            WHEN NOT (OLD."RevokedAtUtc" IS NULL
+                AND NEW."Id" IS OLD."Id" AND NEW."UserID" IS OLD."UserID"
+                AND NEW."PatientID" IS OLD."PatientID"
+                AND NEW."AppointmentID" IS OLD."AppointmentID"
+                AND NEW."Kind" IS OLD."Kind" AND NEW."Points" IS OLD."Points"
+                AND NEW."CreatedAtUtc" IS OLD."CreatedAtUtc"
+                AND NEW."ExpiresAtUtc" IS OLD."ExpiresAtUtc")
+            BEGIN SELECT RAISE(ABORT, 'No-show strikes are append-only; only revocation may change.'); END;
             """;
 
     /// <summary>Online, WAL-consistent backup via VACUUM INTO before pending migrations run.

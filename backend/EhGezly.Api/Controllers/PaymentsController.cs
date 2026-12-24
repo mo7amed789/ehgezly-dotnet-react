@@ -131,6 +131,27 @@ public class AdminPaymentsController(AppDbContext db, AuditService? audit = null
     /// RequiresReconciliation (succeeded_after_terminal) instead of settling.
     /// Idempotent: resolving an already admin-resolved attempt returns 200.
     /// </summary>
+    /// Attempts stuck in RequiresReconciliation, newest first — the discovery
+    /// list for the resolve action below (ids only, no patient PII).
+    [HttpGet("attempts/reconciliation")]
+    public async Task<IActionResult> ReconciliationAttempts()
+    {
+        var (skip, take) = Pagination.From(HttpContext);
+        var q = db.PaymentAttempts.AsNoTracking()
+            .Where(x => x.Status == "RequiresReconciliation");
+        Pagination.SetTotal(HttpContext, await q.CountAsync());
+        var rows = await q.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
+            .Skip(skip).Take(take)
+            .Select(x => new
+            {
+                attemptId = x.Id, appointmentId = x.AppointmentID, purpose = x.Purpose,
+                provider = x.Provider, amountMinor = x.AmountMinor, currency = x.Currency,
+                status = x.Status, failureCode = x.FailureCode,
+                createdAtUtc = x.CreatedAtUtc, expiresAtUtc = x.ExpiresAtUtc,
+            }).ToListAsync();
+        return Ok(rows);
+    }
+
     [HttpPost("attempts/{attemptId:long}/resolve")]
     public async Task<IActionResult> ResolveReconciliation(long attemptId, ResolveReconciliationDto? dto)
     {
@@ -154,8 +175,13 @@ public class AdminPaymentsController(AppDbContext db, AuditService? audit = null
         }
         var now = DateTime.UtcNow;
         attempt.Status = "Failed";
-        attempt.ReconciliationStatus = "Resolved";
+        // "Clear" is the only non-pending value the DB check constraint allows
+        // (CK_PaymentAttempts_Reconciliation: Clear|PendingReview); the previous
+        // "Resolved" value violated it and made every resolve fail with a 500.
+        attempt.ReconciliationStatus = "Clear";
         attempt.FailureCode = "admin_resolved";
+        attempt.ResolveReason = string.IsNullOrWhiteSpace(dto?.Reason) ? null : dto.Reason.Trim();
+        attempt.ResolvedByUserId = CurrentUser.Id(User);
         attempt.CompletedAtUtc ??= now;
         attempt.UpdatedAtUtc = now;
         Audit.Record(AuditActions.PaymentReconciliationResolved, "PaymentAttempt", attempt.Id.ToString(),

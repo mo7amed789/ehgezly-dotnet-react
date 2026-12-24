@@ -16,7 +16,8 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
 {
     private int Uid => CurrentUser.Id(User);
     private AuditService Audit => audit ?? AuditService.ForHttp(db, HttpContext);
-    private QueueService Service => new(db, clock, realtime);
+    private QueueService Service => new(db, clock, realtime,
+        NoShowProtection.OptionsFrom(HttpContext?.RequestServices));
     private QueueWaitEstimateService Estimates => estimates ?? new(db,
         Microsoft.Extensions.Options.Options.Create(new QueueWaitEstimateOptions()), clock);
     private QueueDisplayService Displays => displays
@@ -25,13 +26,14 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
 
     private async Task<(DoctorSession? Session, bool Exists, bool Allowed)> ResolveSession(int sessionId)
     {
-        var session = await db.DoctorSessions.Include(x => x.DoctorClinic).ThenInclude(x => x.Doctor)
+        var session = await db.DoctorSessions.Include(x => x.DoctorClinic).ThenInclude(x => x.Doctor).Include(x => x.DoctorClinic).ThenInclude(x => x.Clinic)
             .SingleOrDefaultAsync(x => x.SessionID == sessionId);
         if (session is null) return (null, false, false);
         if (User.IsInRole("PlatformAdmin")) return (session, true, true);
         // B-28 union: doctor-own OR receptionist-clinic.
         var ownDoctor = User.IsInRole("Doctor") && session.DoctorClinic.Doctor.UserID == Uid &&
-                        session.DoctorClinic.Doctor.IsActive;
+                        session.DoctorClinic.Doctor.IsActive && session.DoctorClinic.IsActive &&
+                        session.DoctorClinic.Clinic.IsActive;
         var clinicIds = User.IsInRole("Receptionist")
             ? await Mapping.ReceptionistClinicIds(db, Uid) : new List<int>();
         return (session, true, ownDoctor || clinicIds.Contains(session.ClinicID));
@@ -40,12 +42,13 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
     private async Task<(QueueEntry? Entry, bool Exists, bool Allowed)> ResolveEntry(int entryId)
     {
         var entry = await db.QueueEntries.Include(x => x.SessionQueue).ThenInclude(x => x.DoctorSession)
-            .ThenInclude(x => x.DoctorClinic).ThenInclude(x => x.Doctor)
+            .ThenInclude(x => x.DoctorClinic).ThenInclude(x => x.Doctor).Include(x => x.SessionQueue).ThenInclude(x => x.DoctorSession).ThenInclude(x => x.DoctorClinic).ThenInclude(x => x.Clinic)
             .SingleOrDefaultAsync(x => x.Id == entryId);
         if (entry is null) return (null, false, false);
         if (User.IsInRole("PlatformAdmin")) return (entry, true, true);
-        var ownDoctor = User.IsInRole("Doctor") &&
-            entry.SessionQueue.DoctorSession.DoctorClinic.Doctor.UserID == Uid;
+        var dc = entry.SessionQueue.DoctorSession.DoctorClinic;
+        var ownDoctor = User.IsInRole("Doctor") && dc.Doctor.UserID == Uid &&
+                        dc.Doctor.IsActive && dc.IsActive && dc.Clinic.IsActive;
         var clinicIds = User.IsInRole("Receptionist")
             ? await Mapping.ReceptionistClinicIds(db, Uid) : new List<int>();
         return (entry, true, ownDoctor ||
@@ -60,7 +63,7 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
         if (!exists) return NotFound(new { error = "queue_not_found" });
         if (!allowed) return NotFound(new { error = "queue_not_found" });
         var queue = await Service.GetOrCreateAsync(sessionId);
-        var entries = await db.QueueEntries.Include(x => x.Appointment)
+        var entries = await db.QueueEntries.Include(x => x.Appointment).ThenInclude(x => x.Patient)
             .Where(x => x.SessionQueueId == queue.Id).ToListAsync();
         var estimatesByEntry = await Estimates.ForSessionAsync(session!.DoctorID, session.ClinicID,
             queue, entries, HttpContext.RequestAborted);
@@ -74,6 +77,7 @@ public sealed class QueuesController(AppDbContext db, TimeProvider clock, AuditS
             entries = entries.OrderBy(x => x.TicketNumber).Select(x => new
             {
                 x.Id, x.TicketNumber, x.Status, appointmentId = x.AppointmentId,
+                patientName = x.Appointment.Patient.FullName,
                 x.JoinedAtUtc, waitEstimate = estimatesByEntry[x.Id]
             })
         });

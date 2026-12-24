@@ -13,7 +13,7 @@ namespace EhGezly.Api.Controllers;
 [ApiController]
 [Route("api/public")]
 [AllowAnonymous]
-public class PublicController(AppDbContext db, IConfiguration? configuration = null) : ControllerBase
+public class PublicController(AppDbContext db, IConfiguration? configuration = null, TimeProvider? clock = null) : ControllerBase
 {
     private bool OnlinePaymentsEnabled => configuration?.GetValue<bool?>("Payments:OnlineEnabled") ??
         (HttpContext?.RequestServices?.GetService<IHostEnvironment>()?.IsDevelopment() ?? false); // B-42 fail closed
@@ -78,20 +78,30 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
             .Select(g => new { DoctorID = g.Key, Avg = g.Average(r => (double)r.Rating), Count = g.Count() })
             .ToDictionaryAsync(x => x.DoctorID);
 
-        return Ok(assignments.Select(dc => new
+        var nextAvailable = await NextAvailable.ComputeAsync(db,
+            assignments.Select(dc => new NextAvailable.Assignment(
+                dc.DoctorID, dc.ClinicID, dc.ConsultationDurationMinutes, dc.MaxPatientsPerDay)).ToList(),
+            clock);
+        return Ok(assignments.Select(dc =>
         {
-            doctorId = dc.DoctorID,
-            doctorName = dc.Doctor.User.FullName,
-            specializationId = dc.Doctor.SpecializationID,
-            specialty = dc.Doctor.Specialization.Name,
-            subtitle = dc.Doctor.Subtitle,
-            clinicId = dc.ClinicID,
-            clinicName = dc.Clinic.Name,
-            clinicAddress = dc.Clinic.Address,
-            price = dc.ConsultationPrice,
-            durationMinutes = dc.ConsultationDurationMinutes,
-            rating = ratings.TryGetValue(dc.DoctorID, out var r) ? Math.Round(r.Avg, 1) : (double?)null,
-            reviewCount = ratings.TryGetValue(dc.DoctorID, out var r2) ? r2.Count : 0
+            var next = nextAvailable.GetValueOrDefault((dc.DoctorID, dc.ClinicID));
+            return new
+            {
+                doctorId = dc.DoctorID,
+                doctorName = dc.Doctor.User.FullName,
+                specializationId = dc.Doctor.SpecializationID,
+                specialty = dc.Doctor.Specialization.Name,
+                subtitle = dc.Doctor.Subtitle,
+                clinicId = dc.ClinicID,
+                clinicName = dc.Clinic.Name,
+                clinicAddress = dc.Clinic.Address,
+                price = dc.ConsultationPrice,
+                durationMinutes = dc.ConsultationDurationMinutes,
+                rating = ratings.TryGetValue(dc.DoctorID, out var r) ? Math.Round(r.Avg, 1) : (double?)null,
+                reviewCount = ratings.TryGetValue(dc.DoctorID, out var r2) ? r2.Count : 0,
+                nextAvailableAt = NextAvailable.Iso(next),
+                nextAvailableClinicId = next is null ? (int?)null : dc.ClinicID
+            };
         }));
     }
 
@@ -128,6 +138,16 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
             return parts.Length == 1 ? parts[0] : $"{parts[0]} {parts[1][0]}.";
         }
 
+        var activeClinics = doctor.DoctorClinics
+            .Where(dc => dc.IsActive && dc.Clinic.IsActive).OrderBy(dc => dc.ClinicID).ToList();
+        var nextByClinic = await NextAvailable.ComputeAsync(db,
+            activeClinics.Select(dc => new NextAvailable.Assignment(
+                dc.DoctorID, dc.ClinicID, dc.ConsultationDurationMinutes, dc.MaxPatientsPerDay)).ToList(),
+            clock);
+        var earliest = activeClinics
+            .Select(dc => (dc.ClinicID, Next: nextByClinic.GetValueOrDefault((dc.DoctorID, dc.ClinicID))))
+            .Where(x => x.Next is not null).OrderBy(x => x.Next).FirstOrDefault();
+
         return Ok(new
         {
             doctorId = doctor.DoctorID,
@@ -146,18 +166,23 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
                 stars = star,
                 count = reviewStats.FirstOrDefault(x => x.Stars == star)?.Count ?? 0
             }),
-            clinics = doctor.DoctorClinics
-                .Where(dc => dc.IsActive && dc.Clinic.IsActive)
-                .OrderBy(dc => dc.ClinicID)
-                .Select(dc => new
+            nextAvailableAt = NextAvailable.Iso(earliest.Next),
+            nextAvailableClinicId = earliest.Next is null ? (int?)null : earliest.ClinicID,
+            clinics = activeClinics.Select(dc =>
+            {
+                var next = nextByClinic.GetValueOrDefault((dc.DoctorID, dc.ClinicID));
+                return new
                 {
                     clinicId = dc.ClinicID,
                     clinicName = dc.Clinic.Name,
                     clinicAddress = dc.Clinic.Address,
                     clinicPhone = dc.Clinic.Phone,
                     price = dc.ConsultationPrice,
-                    durationMinutes = dc.ConsultationDurationMinutes
-                }),
+                    durationMinutes = dc.ConsultationDurationMinutes,
+                    nextAvailableAt = NextAvailable.Iso(next),
+                    nextAvailableClinicId = next is null ? (int?)null : dc.ClinicID
+                };
+            }),
             reviews = reviews.Select(r => new
             {
                 rating = r.rating,

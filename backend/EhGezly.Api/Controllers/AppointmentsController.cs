@@ -17,6 +17,9 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
     TimeProvider? clock = null, IQueueUpdatePublisher? realtime = null) : ControllerBase
 {
     private int Uid => CurrentUser.Id(User);
+    private NoShowProtectionOptions Protection =>
+        NoShowProtection.OptionsFrom(HttpContext?.RequestServices);
+    private DateTime NowUtc => (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
     private AuditService? _audit = audit;
     private AuditService Audit => _audit ??= AuditService.ForHttp(db, HttpContext);
     private bool OnlinePaymentsEnabled =>
@@ -39,9 +42,10 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
     private Task<Appointment> BookCoreAsync(
         int sessionId, int startMinutes, int patientId, int bookedByUserId,
         int? rescheduledFromId = null, string? visitReason = null, bool onlineHold = false,
-        string? idempotencyKey = null) =>
+        string? idempotencyKey = null, bool enforceNoShowGate = false) =>
         BookingEngine.BookCoreAsync(db, clock, sessionId, startMinutes, patientId, bookedByUserId,
-            rescheduledFromId, visitReason, onlineHold, idempotencyKey);
+            rescheduledFromId, visitReason, onlineHold, idempotencyKey,
+            noShowOptions: Protection, enforceNoShowGate: enforceNoShowGate);
 
     [HttpPost]
     [Authorize(Roles = "Patient,Receptionist")]
@@ -67,24 +71,6 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                 return Ok(Mapping.AppointmentDto(existing));
             }
         }
-        // Email-verification gate only when configured (contracts, default off).
-        var requireVerified = HttpContext?.RequestServices
-            ?.GetService<Microsoft.Extensions.Configuration.IConfiguration>()
-            ?.GetValue("Email:RequireVerification", false) ?? false;
-        if (requireVerified && User.IsInRole("Patient") &&
-            !await db.Users.AnyAsync(u => u.UserID == Uid && u.EmailConfirmed))
-            return StatusCode(StatusCodes.Status403Forbidden,
-                new { error = "فعّل بريدك الإلكتروني قبل الحجز", code = "email_verification_required" });
-        // B-30: cap concurrent unpaid holds per owner (hold-abuse).
-        if (onlineHold)
-        {
-            var nowUtc = (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
-            var activeHolds = await db.Appointments.CountAsync(a =>
-                a.BookedByUserID == Uid && a.BookingStatusID == Lookup.Pending &&
-                a.HoldExpiresAt != null && a.HoldExpiresAt > nowUtc);
-            if (activeHolds >= 3)
-                return Conflict(new { error = "لديك حجوزات مؤقتة غير مدفوعة كثيرة؛ أكمل الدفع أو انتظر انتهاءها", code = "too_many_holds" });
-        }
         if (onlineHold && !OnlinePaymentsEnabled)
             return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "online_payments_disabled" });
         if (onlineHold && !User.IsInRole("Patient"))
@@ -93,6 +79,25 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
         await using var tx = await db.Database.BeginTransactionAsync();
         try
         {
+            // B-30: cap concurrent unpaid holds per owner (hold-abuse). The count
+            // runs INSIDE the booking transaction after touching the user row
+            // (N-06 pattern): the touch acquires SQLite's write lock first, so
+            // parallel hold requests from the same account serialize and each
+            // re-counts committed holds instead of racing check-then-act past 3.
+            if (onlineHold)
+            {
+                await db.Users.Where(u => u.UserID == Uid)
+                    .ExecuteUpdateAsync(set => set.SetProperty(u => u.UpdatedAt, u => u.UpdatedAt));
+                var nowUtc = (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+                var activeHolds = await db.Appointments.CountAsync(a =>
+                    a.BookedByUserID == Uid && a.BookingStatusID == Lookup.Pending &&
+                    a.HoldExpiresAt != null && a.HoldExpiresAt > nowUtc);
+                if (activeHolds >= 3)
+                {
+                    await tx.RollbackAsync();
+                    return Conflict(new { error = "لديك حجوزات مؤقتة غير مدفوعة كثيرة؛ أكمل الدفع أو انتظر انتهاءها", code = "too_many_holds" });
+                }
+            }
             int patientId;
             if (User.IsInRole("Patient"))
             {
@@ -122,6 +127,11 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                 // instead of minting a new patient on every visit.
                 var walkIn = await db.Patients.FirstOrDefaultAsync(p =>
                     p.OwnerUserID == null && p.Phone == walkInPhone && p.IsActive);
+                if (walkIn is not null && !string.Equals(
+                        string.Join(' ', walkIn.FullName.Split(' ', StringSplitOptions.RemoveEmptyEntries)),
+                        string.Join(' ', dto.WalkInName.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries)),
+                        StringComparison.OrdinalIgnoreCase))
+                    return Conflict(new { error = "رقم الهاتف مسجل باسم مريض مختلف؛ تحقق من الاسم والرقم قبل الحجز", code = "walk_in_identity_mismatch" });
                 if (walkIn is null)
                 {
                     walkIn = new Patient
@@ -137,7 +147,8 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
 
             var appointment = await BookCoreAsync(
                 dto.SessionID, dto.StartMinutes, patientId, Uid, visitReason: dto.VisitReason,
-                onlineHold: onlineHold, idempotencyKey: idempotencyKey);
+                onlineHold: onlineHold, idempotencyKey: idempotencyKey,
+                enforceNoShowGate: User.IsInRole("Patient"));
 
             var patientRow = await db.Patients.FindAsync(patientId);
             if (onlineHold)
@@ -198,7 +209,7 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
         catch (ApiException ex)
         {
             await tx.RollbackAsync();
-            return StatusCode(ex.Status, new { error = ex.Message });
+            return StatusCode(ex.Status, new { error = ex.Message, code = ex.Code });
         }
         catch (DbUpdateException ex) when (DbErrors.IsUniqueViolation(ex) || DbErrors.IsTransientConflict(ex))
         {
@@ -217,6 +228,13 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                 }
             }
             return Conflict(new { error = "هذا الموعد تم حجزه للتو، اختر موعداً آخر" });
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
+        {
+            // Write-lock wait exceeded busy_timeout under heavy concurrency: a
+            // retryable conflict, never a 500 and never a capacity overshoot.
+            await tx.RollbackAsync();
+            return Conflict(new { error = "عملية حجز متزامنة؛ أعد المحاولة", code = "booking_busy_retry" });
         }
     }
 
@@ -259,6 +277,69 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
     private Task<Appointment?> FindDoctorAsync(int id) =>
         Mapping.DoctorAppointments(db, User).FirstOrDefaultAsync(a => a.AppointmentID == id);
 
+    /// <summary>
+    /// Attendance confirmation by the patient OWNER only. Idempotent: replaying a successful
+    /// confirmation returns the same state. First confirmation after the deadline, or on a
+    /// non-Confirmed/Pending or past appointment, is 409.
+    /// </summary>
+    [HttpPost("{id:int}/confirm-attendance")]
+    [Authorize(Roles = "Patient")]
+    public async Task<IActionResult> ConfirmAttendance(int id)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        db.ChangeTracker.Clear();
+        var a = await FindOwnerAsync(id);
+        if (a is null) { await tx.RollbackAsync(); return NotFound(new { error = "الحجز غير متاح" }); }
+        if (a.AttendanceConfirmedAtUtc is not null)
+        {
+            await tx.RollbackAsync();
+            return Ok(Mapping.AppointmentDto(a));
+        }
+        var now = NowUtc;
+        var startUtc = NoShowProtection.StartUtc(a);
+        if (a.BookingStatusID is not (Lookup.Confirmed or Lookup.Pending) || startUtc <= now ||
+            (a.AttendanceConfirmationDeadlineUtc is { } deadline && now > deadline))
+        {
+            await tx.RollbackAsync();
+            return Conflict(new
+            {
+                error = "انتهت مهلة تأكيد الحضور أو الحجز غير قابل للتأكيد الآن",
+                code = "attendance_confirmation_closed"
+            });
+        }
+        a.AttendanceConfirmedAtUtc = now;
+        a.AttendanceConfirmedByUserID = Uid;
+        a.UpdatedAt = now;
+        Audit.Record(AuditActions.AppointmentAttendanceConfirmed, "Appointment",
+            a.AppointmentID.ToString(), AuditOutcomes.Success,
+            new Dictionary<string, object?> { ["appointmentId"] = a.AppointmentID });
+        try { await db.SaveChangesAsync(); await tx.CommitAsync(); }
+        catch (DbUpdateException ex) when (DbErrors.IsTransientConflict(ex) || DbErrors.IsUniqueViolation(ex))
+        {
+            await tx.RollbackAsync();
+            db.ChangeTracker.Clear();
+            var fresh = await FindOwnerAsync(id);
+            if (fresh?.AttendanceConfirmedAtUtc is not null)
+                return Ok(Mapping.AppointmentDto(fresh));
+            return Conflict(new { error = "عملية متزامنة؛ أعد المحاولة", code = "attendance_confirmation_conflict" });
+        }
+        return Ok(Mapping.AppointmentDto(a));
+    }
+
+    /// <summary>Current patient's no-show standing for the booking UI.</summary>
+    [HttpGet("no-show-standing")]
+    [Authorize(Roles = "Patient")]
+    public async Task<IActionResult> NoShowStanding()
+    {
+        var standing = await NoShowProtection.StandingAsync(db, Protection, Uid, NowUtc);
+        return Ok(new
+        {
+            activePoints = standing.ActivePoints,
+            restrictedUntilUtc = standing.RestrictedUntilUtc,
+            maxActiveBookings = standing.MaxActiveBookings
+        });
+    }
+
     [HttpPost("/api/doctor-workspace/follow-ups/{followUpId:int}/book")]
     [Authorize(Roles = "Doctor")]
     public async Task<IActionResult> BookFollowUp(int followUpId, DoctorFollowUpBookingDto dto)
@@ -278,7 +359,7 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
         try
         {
             var appointment = await FollowUpBooking.BookInTransactionAsync(db, clock ?? TimeProvider.System,
-                Audit, followUp, dto.SessionId, dto.StartMinutes, Uid);
+                Audit, followUp, dto.SessionId, dto.StartMinutes, Uid, noShowOptions: Protection);
             await tx.CommitAsync();
             return Ok(new { followUpId = followUp.Id, status = followUp.Status, bookedAppointmentId = appointment.AppointmentID,
                 dueAtUtc = followUp.DueAtUtc });
@@ -311,7 +392,7 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                 return NotFound(new { error = "الحجز غير متاح" });
             try
             {
-                var entry = await new QueueService(db, clock ?? TimeProvider.System, realtime).CheckInAsync(id, Audit);
+                var entry = await new QueueService(db, clock ?? TimeProvider.System, realtime, Protection).CheckInAsync(id, Audit);
                 return Ok(new { appointmentId = id, status = "CheckedIn", ticketNumber = entry.TicketNumber,
                     queueEntryId = entry.Id, queueStatus = entry.SessionQueueId });
             }
@@ -328,7 +409,7 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             var entry = await db.QueueEntries.Include(x => x.SessionQueue)
                 .ThenInclude(x => x.DoctorSession).SingleOrDefaultAsync(x => x.AppointmentId == id);
             if (entry is null) return Conflict(new { error = "appointment_has_no_queue_ticket" });
-            var queue = new QueueService(db, clock ?? TimeProvider.System, realtime);
+            var queue = new QueueService(db, clock ?? TimeProvider.System, realtime, Protection);
             try
             {
                 if (dto.Status == "InConsultation")
@@ -365,23 +446,27 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             : clinicIds.Contains(a.ClinicID) ? "Receptionist"
             : User.IsInRole("Doctor") ? "Doctor" : "Patient";
                 var current = Lookup.StatusName(a.BookingStatusID);
-        var today = CairoTime.Today;
+        // Use the injected clock (not wall time) so transitions are
+        // deterministic under test and consistent with strike recording.
+        var cairoNow = CairoTime.FromUtc(NowUtc);
+        var today = DateOnly.FromDateTime(cairoNow);
+        var nowMinutes = cairoNow.Hour * 60 + cairoNow.Minute;
         var startMinutes = a.AppointmentTime.Hour * 60 + a.AppointmentTime.Minute;
         var isFuture = a.AppointmentDate > today
-            || (a.AppointmentDate == today && startMinutes > CairoTime.NowMinutes);
+            || (a.AppointmentDate == today && startMinutes > nowMinutes);
         // Paid or partially refunded = money still held. Fully refunded frees the booking.
         var paid = a.Payments.Any(p => p.PaymentStatusID is Lookup.PayPaid or Lookup.PayPartial);
 
         var allowed = (role, current, dto.Status) switch
         {
-            ("Patient", "Pending", "Cancelled") => !paid,
+            ("Patient", "Pending", "Cancelled") => isFuture && !paid,
             ("Patient", "Confirmed", "Cancelled") => isFuture && !paid,
             ("Receptionist", "Pending", "Cancelled") => !paid,
             ("Receptionist", "Confirmed", "CheckedIn") => false,
             ("Receptionist", "Confirmed", "Cancelled") => !paid,
             ("Receptionist", "CheckedIn", "Cancelled") => !paid,
             ("Receptionist", "Confirmed", "NoShow") => a.AppointmentDate < today ||
-                (a.AppointmentDate == today && startMinutes < CairoTime.NowMinutes),
+                (a.AppointmentDate == today && startMinutes < nowMinutes),
             // Doctor consultation transitions are handled by the persistent queue engine only.
             ("Doctor", "CheckedIn", "InConsultation") => false,
             ("Doctor", "InConsultation", "Completed") => false,
@@ -412,6 +497,20 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             await FollowUpReconciler.ReconcileAppointmentAsync(db, a.AppointmentID,
                 newStatus == Lookup.Cancelled ? FollowUpReconciler.CancelledKind : FollowUpReconciler.NoShowKind,
                 now, Audit);
+        // No-show strikes (central recording, owner account, deduplicated by appointment):
+        // patient late-cancel inside the deadline window = 1; manual NoShow = 2.
+        // Receptionist/admin cancellations never strike the patient.
+        if (newStatus == Lookup.NoShow)
+            await NoShowProtection.RecordStrikeAsync(db, Protection, a,
+                NoShowStrikeKinds.NoShow, NoShowProtection.NoShowPoints, now, Audit);
+        else if (newStatus == Lookup.Cancelled && role == "Patient")
+        {
+            var startUtc = NoShowProtection.StartUtc(a);
+            if (startUtc > now &&
+                startUtc - now < TimeSpan.FromHours(Protection.DeadlineHoursBefore))
+                await NoShowProtection.RecordStrikeAsync(db, Protection, a,
+                    NoShowStrikeKinds.LateCancel, NoShowProtection.LateCancelPoints, now, Audit);
+        }
         if (newStatus == Lookup.Cancelled)
         {
             a.HoldExpiresAt = null;
@@ -691,16 +790,23 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             return BadRequest(new { error = "إعادة الجدولة متاحة للحجوزات المؤكدة فقط" });
         if (original.Payments.Any(p => p.PaymentStatusID is Lookup.PayPaid or Lookup.PayPartial))
             return BadRequest(new { error = "الحجز المدفوع يحتاج إجراء استرداد قبل إعادة الجدولة" });
-        var today = CairoTime.Today;
+        var cairoNow = CairoTime.FromUtc(NowUtc);
+        var today = DateOnly.FromDateTime(cairoNow);
         var startMinutes = original.AppointmentTime.Hour * 60 + original.AppointmentTime.Minute;
         if (original.AppointmentDate < today
-            || (original.AppointmentDate == today && startMinutes <= CairoTime.NowMinutes))
+            || (original.AppointmentDate == today &&
+                startMinutes <= cairoNow.Hour * 60 + cairoNow.Minute))
             return BadRequest(new { error = "لا يمكن إعادة جدولة حجز ماضٍ" });
 
         try
         {
             // Free the original slot first so the patient-overlap check passes
             // when moving within the same time window.
+            var nowUtc = (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+            var startUtc = NoShowProtection.StartUtc(original);
+            if (startUtc > nowUtc && startUtc - nowUtc < TimeSpan.FromHours(Protection.DeadlineHoursBefore))
+                await NoShowProtection.RecordStrikeAsync(db, Protection, original,
+                    NoShowStrikeKinds.LateCancel, NoShowProtection.LateCancelPoints, nowUtc, Audit);
             original.BookingStatusID = Lookup.Rescheduled;
             original.UpdatedAt = DateTime.UtcNow;
             await db.SaveChangesAsync();
@@ -708,7 +814,7 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             var replacement = await BookCoreAsync(
                 dto.SessionID, dto.StartMinutes, original.PatientID, Uid,
                 rescheduledFromId: original.AppointmentID,
-                visitReason: original.VisitReason);
+                visitReason: original.VisitReason); // reschedule exempt from gate: same booking moves
             // B-06: follow-up linked to the original moves to the replacement.
             await FollowUpReconciler.RelinkRescheduledAsync(db, original.AppointmentID, replacement,
                 (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime, Audit);
