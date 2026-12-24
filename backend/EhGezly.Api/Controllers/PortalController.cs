@@ -97,6 +97,8 @@ public class PortalController(AppDbContext db, AuditService? audit = null, TimeP
                 startMinutes = a.AppointmentTime.Hour * 60 + a.AppointmentTime.Minute,
                 doctorName = a.DoctorClinic.Doctor.User.FullName,
                 clinicName = a.DoctorClinic.Clinic.Name,
+                latitude = a.DoctorClinic.Clinic.Latitude,
+                longitude = a.DoctorClinic.Clinic.Longitude,
                 reason = a.VisitReason,
                 status = Lookup.StatusName(a.BookingStatusID)
             }),
@@ -119,6 +121,8 @@ public class PortalController(AppDbContext db, AuditService? audit = null, TimeP
                 status = f.Status,
                 doctorName = doctorNames.GetValueOrDefault(f.DoctorId, ""),
                 clinicName = f.Clinic.Name,
+                latitude = f.Clinic.Latitude,
+                longitude = f.Clinic.Longitude,
                 bookedAppointmentId = f.BookedAppointmentId
             })
         });
@@ -439,20 +443,38 @@ public class AdminController(AppDbContext db, AuditService? audit = null) : Cont
     [HttpPost("clinics")]
     public async Task<IActionResult> AddClinic(ClinicDto dto)
     {
+        if (!ClinicCoordinates.IsValid(dto.Latitude, dto.Longitude))
+            return BadRequest(new { error = ClinicCoordinates.ErrorMessage, code = ClinicCoordinates.ErrorCode });
+        // Photos are part of the create flow: validate the whole set before
+        // creating anything, so one bad photo rejects the request atomically.
+        if (ClinicPhotos.ValidateSet(dto.Photos) is { } photoError)
+            return BadRequest(new { error = photoError.Error, code = photoError.Code });
         var clinic = new Clinic
         {
             Name = dto.Name.Trim(), Address = dto.Address.Trim(),
             Phone = string.IsNullOrWhiteSpace(dto.Phone) ? null : dto.Phone.Trim(),
-            Email = string.IsNullOrWhiteSpace(dto.Email) ? null : dto.Email.Trim().ToLowerInvariant()
+            Email = string.IsNullOrWhiteSpace(dto.Email) ? null : dto.Email.Trim().ToLowerInvariant(),
+            Latitude = dto.Latitude, Longitude = dto.Longitude
         };
         await using var tx = await db.Database.BeginTransactionAsync();
         db.Clinics.Add(clinic);
         await db.SaveChangesAsync();
+        if (dto.Photos is { Count: > 0 })
+            ClinicPhotos.AddSet(db, clinic.ClinicID, dto.Photos);
         Audit.Record(AuditActions.ClinicCreated, "Clinic", clinic.ClinicID.ToString(), AuditOutcomes.Success,
-            new Dictionary<string, object?> { ["clinicId"] = clinic.ClinicID });
+            new Dictionary<string, object?>
+            {
+                ["clinicId"] = clinic.ClinicID,
+                ["photoCount"] = dto.Photos?.Count ?? 0
+            });
         await db.SaveChangesAsync();
         await tx.CommitAsync();
-        return Ok(new { id = clinic.ClinicID, name = clinic.Name, address = clinic.Address });
+        return Ok(new
+        {
+            id = clinic.ClinicID, name = clinic.Name, address = clinic.Address,
+            latitude = clinic.Latitude, longitude = clinic.Longitude,
+            photos = await ClinicPhotos.ListAsync(db, clinic.ClinicID)
+        });
     }
 
     [HttpPost("specializations")]
@@ -493,6 +515,13 @@ public class AdminController(AppDbContext db, AuditService? audit = null) : Cont
             return BadRequest(new { error = "تخصص غير صالح" });
         if (!await db.Clinics.AnyAsync(c => c.ClinicID == dto.ClinicID && c.IsActive))
             return BadRequest(new { error = "عيادة غير صالحة" });
+        var photoUrl = string.IsNullOrWhiteSpace(dto.PhotoUrl) ? null : dto.PhotoUrl.Trim();
+        if (photoUrl is not null && !SafeImageUrl.IsSafePublicHttps(photoUrl))
+            return BadRequest(new
+            {
+                error = "رابط صورة الطبيب غير صالح: يلزم رابط https عام (بدون روابط داخلية أو ملفات svg/تنفيذية)",
+                code = "invalid_photo_url"
+            });
 
         var user = new User
         {
@@ -505,7 +534,7 @@ public class AdminController(AppDbContext db, AuditService? audit = null) : Cont
         var doctor = new Doctor
         {
             User = user, SpecializationID = dto.SpecializationID,
-            Subtitle = dto.Subtitle?.Trim()
+            Subtitle = dto.Subtitle?.Trim(), PhotoUrl = photoUrl
         };
         doctor.DoctorClinics.Add(new DoctorClinic
         {
@@ -534,7 +563,7 @@ public class AdminController(AppDbContext db, AuditService? audit = null) : Cont
         await SchedulingService.EnsureDefaultSchedulesAsync(db, doctor.DoctorClinics.First());
         await SchedulingService.SyncSessionsAsync(db);
         await tx.CommitAsync();
-        return Ok(new { doctorId = doctor.DoctorID, doctorName = user.FullName });
+        return Ok(new { doctorId = doctor.DoctorID, doctorName = user.FullName, photoUrl = doctor.PhotoUrl });
     }
 
     [HttpPost("assignments")]

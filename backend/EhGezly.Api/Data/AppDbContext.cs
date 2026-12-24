@@ -18,6 +18,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<Patient> Patients => Set<Patient>();
     public DbSet<Receptionist> Receptionists => Set<Receptionist>();
     public DbSet<Clinic> Clinics => Set<Clinic>();
+    public DbSet<ClinicPhoto> ClinicPhotos => Set<ClinicPhoto>();
     public DbSet<DoctorClinic> DoctorClinics => Set<DoctorClinic>();
     public DbSet<ClinicReceptionist> ClinicReceptionists => Set<ClinicReceptionist>();
     public DbSet<DoctorSchedule> DoctorSchedules => Set<DoctorSchedule>();
@@ -421,6 +422,13 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<Patient>().HasOne(x => x.Gender).WithMany().HasForeignKey(x => x.GenderID)
             .OnDelete(DeleteBehavior.Restrict);
         b.Entity<Receptionist>().HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserID).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<ClinicPhoto>().HasKey(x => x.ClinicPhotoID);
+        // Photos are meaningless without their clinic; clinics are deactivated,
+        // never hard-deleted in the product, so cascade only fires on a manual
+        // DB delete of the clinic row itself.
+        b.Entity<ClinicPhoto>().HasOne(x => x.Clinic).WithMany(c => c.Photos)
+            .HasForeignKey(x => x.ClinicID).OnDelete(DeleteBehavior.Cascade);
+        b.Entity<ClinicPhoto>().HasIndex(x => new { x.ClinicID, x.SortOrder });
         b.Entity<Clinic>().HasOne(x => x.CreatedByDoctor).WithMany()
             .HasForeignKey(x => x.CreatedByDoctorID).OnDelete(DeleteBehavior.Restrict);
         b.Entity<Clinic>().HasIndex(x => x.CreatedByDoctorID);
@@ -511,6 +519,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         b.Entity<User>().Property(x => x.FullName).HasMaxLength(200).IsRequired();
         b.Entity<User>().Property(x => x.PasswordHash).HasMaxLength(512).IsRequired();
         b.Entity<Clinic>().Property(x => x.Name).HasMaxLength(200).IsRequired();
+        b.Entity<ClinicPhoto>().Property(x => x.Url).HasMaxLength(1000).IsRequired();
+        b.Entity<ClinicPhoto>().Property(x => x.SourceName).HasMaxLength(200).IsRequired();
+        b.Entity<ClinicPhoto>().Property(x => x.Attribution).HasMaxLength(500).IsRequired();
+        b.Entity<ClinicPhoto>().Property(x => x.CaptionAr).HasMaxLength(300);
+        b.Entity<ClinicPhoto>().Property(x => x.CaptionEn).HasMaxLength(300);
+        b.Entity<ClinicPhoto>().Property(x => x.Kind).HasMaxLength(20).IsRequired();
         b.Entity<Payment>().Property(x => x.Purpose).HasMaxLength(40).IsRequired();
         b.Entity<Payment>().Property(x => x.TransactionReference).HasMaxLength(200);
         b.Entity<PaymentRefund>().Property(x => x.IdempotencyKey).HasMaxLength(200);
@@ -598,6 +612,17 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         });
         b.Entity<Review>().ToTable(t =>
             t.HasCheckConstraint("CK_Reviews_1", "[Rating] BETWEEN 1 AND 5"));
+        b.Entity<ClinicPhoto>().ToTable(t =>
+        {
+            t.HasCheckConstraint("CK_ClinicPhotos_Kind",
+                "\"Kind\" IN ('Facade','Entrance','Landmark','Street','Other')");
+            t.HasCheckConstraint("CK_ClinicPhotos_SortOrder", "\"SortOrder\" >= 0");
+        });
+        // Map pin: both coordinates or neither, within WGS84 ranges.
+        b.Entity<Clinic>().ToTable(t =>
+            t.HasCheckConstraint("CK_Clinics_Coordinates",
+                "(\"Latitude\" IS NULL AND \"Longitude\" IS NULL) OR " +
+                "(\"Latitude\" BETWEEN -90 AND 90 AND \"Longitude\" BETWEEN -180 AND 180)"));
         b.Entity<Appointment>().ToTable(t =>
         {
             t.HasCheckConstraint("CK_Appointments_1", "[ConsultationPrice] >= 0");

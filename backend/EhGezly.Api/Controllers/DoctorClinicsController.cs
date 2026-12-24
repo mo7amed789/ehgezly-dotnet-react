@@ -144,6 +144,9 @@ public class DoctorClinicsController(AppDbContext db, AuditService? audit = null
             city = clinic.City,
             phone = clinic.Phone,
             email = clinic.Email,
+            latitude = clinic.Latitude,
+            longitude = clinic.Longitude,
+            photos = await ClinicPhotos.ListAsync(db, clinic.ClinicID),
             clinicActive = clinic.IsActive,
             isCreator = clinic.CreatedByDoctorID == doctor.DoctorID,
             canEditClinicDetails = await CanEditClinicDetailsAsync(doctor, clinic),
@@ -176,6 +179,12 @@ public class DoctorClinicsController(AppDbContext db, AuditService? audit = null
     {
         var doctor = await ApprovedDoctorAsync();
         if (doctor is null) return NotApproved();
+        if (!ClinicCoordinates.IsValid(dto.Latitude, dto.Longitude))
+            return BadRequest(new { error = ClinicCoordinates.ErrorMessage, code = ClinicCoordinates.ErrorCode });
+        // Photos ride along with clinic creation: validate the whole set
+        // before creating anything (atomic reject, no half-created clinic).
+        if (ClinicPhotos.ValidateSet(dto.Photos) is { } photoError)
+            return BadRequest(new { error = photoError.Error, code = photoError.Code });
         if (!TryParseSchedule(dto, out var days, out var start, out var end, out var error))
             return BadRequest(new { error, code = "invalid_schedule" });
         var name = dto.Name.Trim();
@@ -209,11 +218,15 @@ public class DoctorClinicsController(AppDbContext db, AuditService? audit = null
             City = string.IsNullOrWhiteSpace(dto.City) ? null : dto.City.Trim(),
             Phone = string.IsNullOrWhiteSpace(dto.Phone) ? null : dto.Phone.Trim(), // never publish personal phone
             Email = string.IsNullOrWhiteSpace(dto.Email) ? null : dto.Email.Trim(), // never publish personal email
+            Latitude = dto.Latitude,
+            Longitude = dto.Longitude,
             CreatedByDoctorID = doctor.DoctorID,
             IsActive = true
         };
         db.Clinics.Add(clinic);
         await db.SaveChangesAsync();
+        if (dto.Photos is { Count: > 0 })
+            ClinicPhotos.AddSet(db, clinic.ClinicID, dto.Photos);
         var assignment = new DoctorClinic
         {
             DoctorID = doctor.DoctorID,
@@ -251,6 +264,10 @@ public class DoctorClinicsController(AppDbContext db, AuditService? audit = null
     {
         var doctor = await ApprovedDoctorAsync();
         if (doctor is null) return NotApproved();
+        if (!ClinicCoordinates.IsValid(dto.Latitude, dto.Longitude))
+            return BadRequest(new { error = ClinicCoordinates.ErrorMessage, code = ClinicCoordinates.ErrorCode });
+        if (ClinicPhotos.ValidateSet(dto.Photos) is { } photoError)
+            return BadRequest(new { error = photoError.Error, code = photoError.Code });
         if (!TryParseSchedule(dto, out var days, out var start, out var end, out var error))
             return BadRequest(new { error, code = "invalid_schedule" });
         var assignment = await db.DoctorClinics.Include(dc => dc.Clinic)
@@ -263,8 +280,16 @@ public class DoctorClinicsController(AppDbContext db, AuditService? audit = null
         var city = string.IsNullOrWhiteSpace(dto.City) ? null : dto.City.Trim();
         var phone = string.IsNullOrWhiteSpace(dto.Phone) ? null : dto.Phone.Trim();
         var email = string.IsNullOrWhiteSpace(dto.Email) ? null : dto.Email.Trim();
+        // The map pin is a public clinic detail like name/address: changing it
+        // on a shared clinic needs creator/sole-doctor rights (guard below).
+        // Photos are public clinic details too: replacing the set on a shared
+        // clinic needs creator/sole-doctor rights (same guard as the pin).
+        var photosChanged = dto.Photos is not null &&
+            await ClinicPhotos.SetDiffersAsync(db, clinic.ClinicID, dto.Photos);
         var detailsChanged = clinic.Name != name || clinic.Address != address ||
-            clinic.City != city || clinic.Phone != phone || clinic.Email != email;
+            clinic.City != city || clinic.Phone != phone || clinic.Email != email ||
+            clinic.Latitude != dto.Latitude || clinic.Longitude != dto.Longitude ||
+            photosChanged;
         if (detailsChanged && !await CanEditClinicDetailsAsync(doctor, clinic))
             return StatusCode(StatusCodes.Status403Forbidden, new
             {
@@ -280,7 +305,11 @@ public class DoctorClinicsController(AppDbContext db, AuditService? audit = null
             clinic.City = city;
             clinic.Phone = phone;
             clinic.Email = email;
+            clinic.Latitude = dto.Latitude;
+            clinic.Longitude = dto.Longitude;
             clinic.UpdatedAt = DateTime.UtcNow;
+            if (photosChanged)
+                await ClinicPhotos.ReplaceSetAsync(db, clinic.ClinicID, dto.Photos!);
             Audit.Record(AuditActions.ClinicUpdated, "Clinic", clinic.ClinicID.ToString(),
                 AuditOutcomes.Success,
                 new Dictionary<string, object?> { ["clinicId"] = clinic.ClinicID, ["doctorId"] = doctor.DoctorID });
@@ -332,5 +361,82 @@ public class DoctorClinicsController(AppDbContext db, AuditService? audit = null
         var sync = await SchedulingService.SyncSessionsAsync(db);
         await tx.CommitAsync();
         return Ok(new { clinicId, assignmentActive = assignment.IsActive, sync });
+    }
+
+    // ---------- Clinic location photos (doctor, own clinic only) ----------
+    // Same rule as the other public clinic details: the creator (or sole
+    // linked doctor) manages photos; a shared clinic's photos are read-only
+    // for the other doctors. No assignment at all -> 404 clinic_not_mine.
+    private async Task<(Doctor? Doctor, Clinic? Clinic, IActionResult? Error)>
+        PhotoAccessAsync(int clinicId, bool write)
+    {
+        var doctor = await ApprovedDoctorAsync();
+        if (doctor is null) return (null, null, NotApproved());
+        var assignment = await db.DoctorClinics.Include(dc => dc.Clinic)
+            .FirstOrDefaultAsync(dc => dc.DoctorID == doctor.DoctorID && dc.ClinicID == clinicId);
+        if (assignment is null)
+            return (null, null, NotFound(new { error = "هذه ليست من عياداتك", code = "clinic_not_mine" }));
+        if (write && !await CanEditClinicDetailsAsync(doctor, assignment.Clinic))
+            return (null, null, StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                error = "هذه عيادة مشتركة؛ صور موقعها يعدّلها منشئها أو إدارة المنصة فقط.",
+                code = "clinic_shared_readonly"
+            }));
+        return (doctor, assignment.Clinic, null);
+    }
+
+    [HttpGet("{clinicId:int}/photos")]
+    public async Task<IActionResult> Photos(int clinicId)
+    {
+        var (_, _, error) = await PhotoAccessAsync(clinicId, write: false);
+        if (error is not null) return error;
+        return Ok(await ClinicPhotos.ListAsync(db, clinicId));
+    }
+
+    [HttpPost("{clinicId:int}/photos")]
+    public async Task<IActionResult> AddPhoto(int clinicId, ClinicPhotoDto dto)
+    {
+        var (doctor, _, error) = await PhotoAccessAsync(clinicId, write: true);
+        if (error is not null) return error;
+        var (status, body) = await ClinicPhotos.AddOneAsync(db, clinicId, dto, photo =>
+            Audit.Record(AuditActions.ClinicPhotoAdded, "ClinicPhoto",
+                photo.ClinicPhotoID.ToString(), AuditOutcomes.Success,
+                new Dictionary<string, object?>
+                {
+                    ["clinicId"] = clinicId, ["doctorId"] = doctor!.DoctorID,
+                    ["photoId"] = photo.ClinicPhotoID, ["photoKind"] = photo.Kind
+                }));
+        return StatusCode(status, body);
+    }
+
+    [HttpDelete("{clinicId:int}/photos/{photoId:int}")]
+    public async Task<IActionResult> DeletePhoto(int clinicId, int photoId)
+    {
+        var (doctor, _, error) = await PhotoAccessAsync(clinicId, write: true);
+        if (error is not null) return error;
+        var (status, body) = await ClinicPhotos.DeleteOneAsync(db, clinicId, photoId, photo =>
+            Audit.Record(AuditActions.ClinicPhotoDeleted, "ClinicPhoto",
+                photo.ClinicPhotoID.ToString(), AuditOutcomes.Success,
+                new Dictionary<string, object?>
+                {
+                    ["clinicId"] = clinicId, ["doctorId"] = doctor!.DoctorID,
+                    ["photoId"] = photo.ClinicPhotoID, ["photoKind"] = photo.Kind
+                }));
+        return StatusCode(status, body);
+    }
+
+    [HttpPut("{clinicId:int}/photos/order")]
+    public async Task<IActionResult> ReorderPhotos(int clinicId, ClinicPhotoOrderDto dto)
+    {
+        var (doctor, _, error) = await PhotoAccessAsync(clinicId, write: true);
+        if (error is not null) return error;
+        var (status, body) = await ClinicPhotos.ReorderAsync(db, clinicId, dto.PhotoIds, () =>
+            Audit.Record(AuditActions.ClinicPhotosReordered, "Clinic", clinicId.ToString(),
+                AuditOutcomes.Success,
+                new Dictionary<string, object?>
+                {
+                    ["clinicId"] = clinicId, ["doctorId"] = doctor!.DoctorID
+                }));
+        return StatusCode(status, body);
     }
 }

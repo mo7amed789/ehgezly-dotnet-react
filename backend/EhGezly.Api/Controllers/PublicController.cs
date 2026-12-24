@@ -40,9 +40,19 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
         var (skip, take) = Pagination.From(HttpContext);
         var q = db.Clinics.AsNoTracking().Where(c => c.IsActive);
         Pagination.SetTotal(HttpContext, await q.CountAsync());
-        return Ok(await q.OrderBy(c => c.Name).Skip(skip).Take(take)
-            .Select(c => new { id = c.ClinicID, name = c.Name, address = c.Address, phone = c.Phone })
-            .ToListAsync());
+        var clinics = await q.OrderBy(c => c.Name).Skip(skip).Take(take).ToListAsync();
+        var clinicIds = clinics.Select(c => c.ClinicID).ToList();
+        var photos = (await db.ClinicPhotos.AsNoTracking()
+                .Where(p => clinicIds.Contains(p.ClinicID))
+                .OrderBy(p => p.SortOrder).ThenBy(p => p.ClinicPhotoID).ToListAsync())
+            .GroupBy(p => p.ClinicID)
+            .ToDictionary(g => g.Key, g => g.Select(ClinicPhotos.Payload).ToList());
+        return Ok(clinics.Select(c => new
+        {
+            id = c.ClinicID, name = c.Name, address = c.Address, phone = c.Phone,
+            latitude = c.Latitude, longitude = c.Longitude,
+            photos = photos.GetValueOrDefault(c.ClinicID) ?? new List<object>()
+        }));
     }
 
     /// Doctor directory: one card per doctor-clinic assignment (price/duration live there).
@@ -92,9 +102,12 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
                 specializationId = dc.Doctor.SpecializationID,
                 specialty = dc.Doctor.Specialization.Name,
                 subtitle = dc.Doctor.Subtitle,
+                photoUrl = dc.Doctor.PhotoUrl,
                 clinicId = dc.ClinicID,
                 clinicName = dc.Clinic.Name,
                 clinicAddress = dc.Clinic.Address,
+                latitude = dc.Clinic.Latitude,
+                longitude = dc.Clinic.Longitude,
                 price = dc.ConsultationPrice,
                 durationMinutes = dc.ConsultationDurationMinutes,
                 rating = ratings.TryGetValue(dc.DoctorID, out var r) ? Math.Round(r.Avg, 1) : (double?)null,
@@ -147,6 +160,12 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
         var earliest = activeClinics
             .Select(dc => (dc.ClinicID, Next: nextByClinic.GetValueOrDefault((dc.DoctorID, dc.ClinicID))))
             .Where(x => x.Next is not null).OrderBy(x => x.Next).FirstOrDefault();
+        var profileClinicIds = activeClinics.Select(dc => dc.ClinicID).ToList();
+        var clinicPhotos = (await db.ClinicPhotos.AsNoTracking()
+                .Where(p => profileClinicIds.Contains(p.ClinicID))
+                .OrderBy(p => p.SortOrder).ThenBy(p => p.ClinicPhotoID).ToListAsync())
+            .GroupBy(p => p.ClinicID)
+            .ToDictionary(g => g.Key, g => g.Select(ClinicPhotos.Payload).ToList());
 
         return Ok(new
         {
@@ -177,6 +196,9 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
                     clinicName = dc.Clinic.Name,
                     clinicAddress = dc.Clinic.Address,
                     clinicPhone = dc.Clinic.Phone,
+                    latitude = dc.Clinic.Latitude,
+                    longitude = dc.Clinic.Longitude,
+                    photos = clinicPhotos.GetValueOrDefault(dc.ClinicID) ?? new List<object>(),
                     price = dc.ConsultationPrice,
                     durationMinutes = dc.ConsultationDurationMinutes,
                     nextAvailableAt = NextAvailable.Iso(next),
@@ -228,6 +250,9 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
             address = clinic.Address,
             phone = clinic.Phone,
             email = clinic.Email,
+            latitude = clinic.Latitude,
+            longitude = clinic.Longitude,
+            photos = await ClinicPhotos.ListAsync(db, clinic.ClinicID),
             doctors = assignments.Select(dc => new
             {
                 doctorId = dc.DoctorID,
@@ -235,9 +260,12 @@ public class PublicController(AppDbContext db, IConfiguration? configuration = n
                 specializationId = dc.Doctor.SpecializationID,
                 specialty = dc.Doctor.Specialization.Name,
                 subtitle = dc.Doctor.Subtitle,
+                photoUrl = dc.Doctor.PhotoUrl,
                 clinicId = clinic.ClinicID,
                 clinicName = clinic.Name,
                 clinicAddress = clinic.Address,
+                latitude = clinic.Latitude,
+                longitude = clinic.Longitude,
                 price = dc.ConsultationPrice,
                 durationMinutes = dc.ConsultationDurationMinutes,
                 rating = ratings.TryGetValue(dc.DoctorID, out var r) ? Math.Round(r.Avg, 1) : (double?)null,

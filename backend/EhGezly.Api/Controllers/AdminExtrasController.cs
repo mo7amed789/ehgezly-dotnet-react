@@ -430,6 +430,10 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
     [HttpPost("doctor-applications/{id:int}/approve")]
     public async Task<IActionResult> ApproveDoctorApplication(int id, ApproveDoctorDto dto)
     {
+        if (!ClinicCoordinates.IsValid(dto.Latitude, dto.Longitude))
+            return BadRequest(new { error = ClinicCoordinates.ErrorMessage, code = ClinicCoordinates.ErrorCode });
+        if (ClinicPhotos.ValidateSet(dto.Photos) is { } photoError)
+            return BadRequest(new { error = photoError.Error, code = photoError.Code });
         await using var tx = await db.Database.BeginTransactionAsync();
         var doctor = await db.Doctors.Include(d => d.User).Include(d => d.DoctorClinics)
             .FirstOrDefaultAsync(d => d.DoctorID == id);
@@ -464,10 +468,15 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
                     Name = doctor.RequestedClinicName.Trim(),
                     Address = doctor.RequestedClinicAddress.Trim(),
                     Phone = null, Email = null, // never publish personal contact
+                    // Pin from the approval form; an existing clinic's pin is
+                    // never overwritten through approval.
+                    Latitude = dto.Latitude, Longitude = dto.Longitude,
                     CreatedByDoctorID = doctor.DoctorID
                 };
                 db.Clinics.Add(clinic);
                 await db.SaveChangesAsync();
+                if (dto.Photos is { Count: > 0 })
+                    ClinicPhotos.AddSet(db, clinic.ClinicID, dto.Photos);
                 Audit.Record(AuditActions.ClinicCreated, "Clinic", clinic.ClinicID.ToString(),
                     AuditOutcomes.Success,
                     new Dictionary<string, object?> { ["clinicId"] = clinic.ClinicID, ["doctorId"] = doctor.DoctorID });
@@ -526,7 +535,11 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
         return Ok(new
         {
             doctorId = doctor.DoctorID, approvalStatus = doctor.ApprovalStatus,
-            clinicId = clinic?.ClinicID, clinicName = clinic?.Name, sync
+            clinicId = clinic?.ClinicID, clinicName = clinic?.Name,
+            latitude = clinic?.Latitude, longitude = clinic?.Longitude,
+            photos = clinic is null ? new List<object>()
+                : await ClinicPhotos.ListAsync(db, clinic.ClinicID),
+            sync
         });
     }
 
@@ -647,17 +660,32 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
     {
         var (skip, take) = Pagination.From(HttpContext);
         Pagination.SetTotal(HttpContext, await db.Clinics.CountAsync());
-        return Ok(await db.Clinics.AsNoTracking().OrderBy(c => c.Name).Skip(skip).Take(take)
-            .Select(c => new
-            {
-                id = c.ClinicID, name = c.Name, address = c.Address,
-                phone = c.Phone, email = c.Email, isActive = c.IsActive
-            }).ToListAsync());
+        var clinics = await db.Clinics.AsNoTracking().OrderBy(c => c.Name).Skip(skip).Take(take)
+            .ToListAsync();
+        var clinicIds = clinics.Select(c => c.ClinicID).ToList();
+        var photos = (await db.ClinicPhotos.AsNoTracking()
+                .Where(p => clinicIds.Contains(p.ClinicID))
+                .OrderBy(p => p.SortOrder).ThenBy(p => p.ClinicPhotoID).ToListAsync())
+            .GroupBy(p => p.ClinicID)
+            .ToDictionary(g => g.Key, g => g.Select(ClinicPhotos.Payload).ToList());
+        return Ok(clinics.Select(c => new
+        {
+            id = c.ClinicID, name = c.Name, address = c.Address,
+            phone = c.Phone, email = c.Email, isActive = c.IsActive,
+            latitude = c.Latitude, longitude = c.Longitude,
+            photos = photos.GetValueOrDefault(c.ClinicID) ?? new List<object>()
+        }));
     }
 
     [HttpPut("clinics/{id:int}")]
     public async Task<IActionResult> UpdateClinic(int id, ClinicDto dto)
     {
+        if (!ClinicCoordinates.IsValid(dto.Latitude, dto.Longitude))
+            return BadRequest(new { error = ClinicCoordinates.ErrorMessage, code = ClinicCoordinates.ErrorCode });
+        // Photos sent with the edit replace the whole set atomically; validate
+        // before any write so a bad photo leaves the clinic untouched.
+        if (ClinicPhotos.ValidateSet(dto.Photos) is { } photoError)
+            return BadRequest(new { error = photoError.Error, code = photoError.Code });
         if (!string.IsNullOrWhiteSpace(dto.Phone) && IdentityNormalize.Phone(dto.Phone) is null)
             return BadRequest(new { error = "رقم الهاتف غير صالح", code = "invalid_phone" });
         await using var tx = await db.Database.BeginTransactionAsync();
@@ -673,11 +701,21 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
         if (clinic.Address != address) changed.Add("address");
         if (clinic.Phone != phone) changed.Add("phone");
         if (clinic.Email != email) changed.Add("email");
+        if (clinic.Latitude != dto.Latitude || clinic.Longitude != dto.Longitude)
+            changed.Add("coordinates");
         clinic.Name = name;
         clinic.Address = address;
         clinic.Phone = phone;
         clinic.Email = email;
+        clinic.Latitude = dto.Latitude;
+        clinic.Longitude = dto.Longitude;
         clinic.UpdatedAt = DateTime.UtcNow;
+        if (dto.Photos is not null)
+        {
+            if (await ClinicPhotos.SetDiffersAsync(db, clinic.ClinicID, dto.Photos))
+                changed.Add("photos");
+            await ClinicPhotos.ReplaceSetAsync(db, clinic.ClinicID, dto.Photos);
+        }
         Audit.Record(AuditActions.ClinicUpdated, "Clinic", clinic.ClinicID.ToString(),
             AuditOutcomes.Success,
             new Dictionary<string, object?>
@@ -690,7 +728,9 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
         return Ok(new
         {
             id = clinic.ClinicID, name = clinic.Name, address = clinic.Address,
-            phone = clinic.Phone, email = clinic.Email, isActive = clinic.IsActive
+            phone = clinic.Phone, email = clinic.Email, isActive = clinic.IsActive,
+            latitude = clinic.Latitude, longitude = clinic.Longitude,
+            photos = await ClinicPhotos.ListAsync(db, clinic.ClinicID)
         });
     }
 
@@ -714,10 +754,66 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
         return Ok(new { id = clinic.ClinicID, isActive = clinic.IsActive, sync });
     }
 
+    // ---------- Clinic location photos (admin, any clinic) ----------
+    [HttpGet("clinics/{id:int}/photos")]
+    public async Task<IActionResult> ClinicPhotosList(int id)
+    {
+        if (!await db.Clinics.AnyAsync(c => c.ClinicID == id))
+            return NotFound(new { error = "العيادة غير موجودة" });
+        return Ok(await ClinicPhotos.ListAsync(db, id));
+    }
+
+    [HttpPost("clinics/{id:int}/photos")]
+    public async Task<IActionResult> AddClinicPhoto(int id, ClinicPhotoDto dto)
+    {
+        if (!await db.Clinics.AnyAsync(c => c.ClinicID == id))
+            return NotFound(new { error = "العيادة غير موجودة" });
+        var (status, body) = await ClinicPhotos.AddOneAsync(db, id, dto, photo =>
+            Audit.Record(AuditActions.ClinicPhotoAdded, "ClinicPhoto",
+                photo.ClinicPhotoID.ToString(), AuditOutcomes.Success,
+                new Dictionary<string, object?>
+                {
+                    ["clinicId"] = id, ["photoId"] = photo.ClinicPhotoID, ["photoKind"] = photo.Kind
+                }));
+        return StatusCode(status, body);
+    }
+
+    [HttpDelete("clinics/{id:int}/photos/{photoId:int}")]
+    public async Task<IActionResult> DeleteClinicPhoto(int id, int photoId)
+    {
+        var (status, body) = await ClinicPhotos.DeleteOneAsync(db, id, photoId, photo =>
+            Audit.Record(AuditActions.ClinicPhotoDeleted, "ClinicPhoto",
+                photo.ClinicPhotoID.ToString(), AuditOutcomes.Success,
+                new Dictionary<string, object?>
+                {
+                    ["clinicId"] = id, ["photoId"] = photo.ClinicPhotoID, ["photoKind"] = photo.Kind
+                }));
+        return StatusCode(status, body);
+    }
+
+    [HttpPut("clinics/{id:int}/photos/order")]
+    public async Task<IActionResult> ReorderClinicPhotos(int id, ClinicPhotoOrderDto dto)
+    {
+        if (!await db.Clinics.AnyAsync(c => c.ClinicID == id))
+            return NotFound(new { error = "العيادة غير موجودة" });
+        var (status, body) = await ClinicPhotos.ReorderAsync(db, id, dto.PhotoIds, () =>
+            Audit.Record(AuditActions.ClinicPhotosReordered, "Clinic", id.ToString(),
+                AuditOutcomes.Success,
+                new Dictionary<string, object?> { ["clinicId"] = id }));
+        return StatusCode(status, body);
+    }
+
     // ---------- Doctor / receptionist / assignment updates ----------
     [HttpPut("doctors/{id:int}")]
     public async Task<IActionResult> UpdateDoctor(int id, UpdateDoctorDto dto)
     {
+        if (!string.IsNullOrWhiteSpace(dto.PhotoUrl) &&
+            !SafeImageUrl.IsSafePublicHttps(dto.PhotoUrl.Trim()))
+            return BadRequest(new
+            {
+                error = "رابط صورة الطبيب غير صالح: يلزم رابط https عام (بدون روابط داخلية أو ملفات svg/تنفيذية)",
+                code = "invalid_photo_url"
+            });
         string? phone = null;
         if (!string.IsNullOrWhiteSpace(dto.Phone))
         {
@@ -771,10 +867,8 @@ public class AdminExtrasController(AppDbContext db, AuditService? audit = null) 
         { doctor.PracticeStartDate = practiceStart; changed.Add("practiceStartDate"); }
         if (dto.PhotoUrl is not null && doctor.PhotoUrl != dto.PhotoUrl.Trim())
         {
+            // Validated up front (before the transaction) with SafeImageUrl.
             var photo = string.IsNullOrWhiteSpace(dto.PhotoUrl) ? null : dto.PhotoUrl.Trim();
-            if (photo is not null && !photo.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
-                !photo.StartsWith("/", StringComparison.Ordinal))
-                return BadRequest(new { error = "رابط الصورة يجب أن يكون https أو مسارًا داخليًا", code = "invalid_photo_url" });
             doctor.PhotoUrl = photo; changed.Add("photoUrl");
         }
         doctor.UpdatedAt = DateTime.UtcNow;

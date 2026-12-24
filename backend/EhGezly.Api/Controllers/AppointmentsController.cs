@@ -48,9 +48,19 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
             noShowOptions: Protection, enforceNoShowGate: enforceNoShowGate);
 
     [HttpPost]
-    [Authorize(Roles = "Patient,Receptionist")]
+    [Authorize]
     public async Task<IActionResult> Book(BookDto dto)
     {
+        // Role gate with a machine-readable code (was a bare 403 from the
+        // Roles attribute, which the UI could only show as a generic
+        // "no permission" at confirm time). Patients book for themselves,
+        // reception books walk-ins; doctor/admin accounts cannot book.
+        if (!User.IsInRole("Patient") && !User.IsInRole("Receptionist"))
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                error = "الحجز متاح من حساب مريض فقط؛ سجّل الدخول بحساب مريض لحجز موعد، أو من حساب الاستقبال للحجز المباشر داخل العيادة",
+                code = "booking_role_not_allowed"
+            });
         // B-30: payment method whitelist — unknown strings are not silently cash.
         if (!string.IsNullOrWhiteSpace(dto.PaymentMethod) &&
             !dto.PaymentMethod.Equals("Cash", StringComparison.OrdinalIgnoreCase) &&
@@ -116,7 +126,7 @@ public class AppointmentsController(AppDbContext db, AuditService? audit = null,
                 if (session is null) return NotFound(new { error = "الجلسة غير موجودة" });
                 var clinicIds = await Mapping.ReceptionistClinicIds(db, Uid);
                 if (!clinicIds.Contains(session.ClinicID))
-                    return StatusCode(403, new { error = "هذه العيادة ليست ضمن عياداتك" });
+                    return StatusCode(403, new { error = "هذه العيادة ليست ضمن العيادات المسندة إليك", code = "reception_clinic_not_assigned" });
                 if (string.IsNullOrWhiteSpace(dto.WalkInName)
                     || string.IsNullOrWhiteSpace(dto.WalkInPhone))
                     return BadRequest(new { error = "اسم المريض ورقم الهاتف مطلوبان للحجز المباشر" });

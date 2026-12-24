@@ -17,25 +17,13 @@ namespace EhGezly.Api.Controllers;
 [ApiController]
 [Route("api/auth")]
 public class AuthController(AppDbContext db, IConfiguration config, IHostEnvironment? env = null,
-    ILogger<AuthController>? logger = null, CaptchaService? captcha = null,
+    ILogger<AuthController>? logger = null,
     TimeProvider? clock = null) : ControllerBase
 {
     private readonly PasswordHasher<User> _hasher = new();
     private AuditService? _audit;
     private AuditService Audit => _audit ??= AuditService.ForHttp(db, HttpContext, logger);
-    // DI supplies the singleton; direct-construction tests get a private store.
-    private readonly CaptchaService _captcha = captcha ?? new CaptchaService(clock);
     private DateTime NowUtc => (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
-
-    /// <summary>Captcha is enforced on register/login unless explicitly
-    /// disabled (Captcha:Enabled=false, test hosts) or the Development
-    /// DemoMode helpers are active.</summary>
-    private bool CaptchaRequired => config.GetValue("Captcha:Enabled", true) && !DemoActive;
-
-    private IActionResult? CheckCaptcha(string? captchaId, string? captchaAnswer) =>
-        !CaptchaRequired || _captcha.Verify(captchaId, captchaAnswer)
-            ? null
-            : BadRequest(new { error = "رمز التحقق غير صحيح أو منتهي، حدّث السؤال وحاول مرة أخرى", code = "captcha_invalid" });
 
     // Precomputed dummy hash so unknown/inactive accounts cost the same PBKDF2 work
     // as real ones (B-19 timing equalization).
@@ -110,24 +98,11 @@ public class AuthController(AppDbContext db, IConfiguration config, IHostEnviron
         db.ChangeTracker.Clear();
     }
 
-    /// <summary>Arithmetic captcha challenge: {id, question}. The answer is
-    /// hashed server-side, expires in 10 minutes, and works exactly once —
-    /// fetch a fresh challenge after every failed register/login attempt.</summary>
-    [AllowAnonymous]
-    [EnableRateLimiting("captcha")]
-    [HttpGet("captcha")]
-    public IActionResult Captcha()
-    {
-        var (id, question) = _captcha.Issue();
-        return Ok(new { id, question });
-    }
-
     [AllowAnonymous]
     [EnableRateLimiting("auth")]
     [HttpPost("register")]
     public async Task<IActionResult> Register(RegisterDto dto)
     {
-        if (CheckCaptcha(dto.CaptchaId, dto.CaptchaAnswer) is { } captchaError) return captchaError;
         var email = IdentityNormalize.Email(dto.Email);
         var phone = IdentityNormalize.Phone(dto.Phone);
         if (phone is null)
@@ -216,6 +191,13 @@ public class AuthController(AppDbContext db, IConfiguration config, IHostEnviron
             return BadRequest(new { error = "كلمة المرور ضعيفة أو شائعة؛ اختر 12 حرفًا على الأقل غير متوقعة", code = policyError });
         if (!await db.Specializations.AnyAsync(x => x.SpecializationID == dto.SpecializationID && x.IsActive))
             return BadRequest(new { error = "تخصص غير صالح", code = "invalid_specialization" });
+        var photoUrl = string.IsNullOrWhiteSpace(dto.PhotoUrl) ? null : dto.PhotoUrl.Trim();
+        if (photoUrl is not null && !SafeImageUrl.IsSafePublicHttps(photoUrl))
+            return BadRequest(new
+            {
+                error = "رابط صورة الطبيب غير صالح: يلزم رابط https عام (بدون روابط داخلية أو ملفات svg/تنفيذية)",
+                code = "invalid_photo_url"
+            });
         if (await db.Users.AnyAsync(u => u.NormalizedEmail == email || u.NormalizedPhone == phone))
             return Conflict(new { error = "البريد الإلكتروني أو رقم الهاتف مسجل بالفعل", code = "identity_conflict" });
 
@@ -233,6 +215,7 @@ public class AuthController(AppDbContext db, IConfiguration config, IHostEnviron
             ApprovalStatus = DoctorApprovalStatuses.Approved,
             LicenseNumber = dto.LicenseNumber?.Trim(),
             Bio = dto.Bio?.Trim(), ExperienceYears = dto.ExperienceYears,
+            PhotoUrl = photoUrl,
             ReviewedAtUtc = NowUtc, ReviewedByUserID = invite.CreatedByUserID
         };
         await using var tx = await db.Database.BeginTransactionAsync();
@@ -280,7 +263,6 @@ public class AuthController(AppDbContext db, IConfiguration config, IHostEnviron
     [HttpPost("login")]
     public async Task<IActionResult> Login(LoginDto dto)
     {
-        if (CheckCaptcha(dto.CaptchaId, dto.CaptchaAnswer) is { } captchaError) return captchaError;
         var email = IdentityNormalize.Email(dto.Email);
         if (email.EndsWith("@ehgezly.local", StringComparison.Ordinal) && !DemoActive)
         {
