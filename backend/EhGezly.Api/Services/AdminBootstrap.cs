@@ -22,7 +22,7 @@ public static class AdminBootstrap
         if (!password.Any(char.IsUpper) || !password.Any(char.IsLower) ||
             !password.Any(char.IsDigit) || !password.Any(c => !char.IsLetterOrDigit(c)))
             return "Password must contain upper-case, lower-case, digit, and symbol characters.";
-        return null;
+        return PasswordPolicy.Validate(password, null);
     }
 
     public static async Task<(bool Created, int UserId)> EnsureAdminAsync(AppDbContext db,
@@ -31,8 +31,8 @@ public static class AdminBootstrap
     {
         // Existing active admin: no-op before credential validation, so a missing
         // env var never crashes an already-provisioned deployment.
-        if (await db.UserRoles.AnyAsync(ur => ur.Role.RoleName == "PlatformAdmin" && ur.User.IsActive, ct))
-            return (false, 0);
+        if (await db.UserRoles.AnyAsync(ur => ur.Role.RoleName == "PlatformAdmin", ct))
+            return (false, 0); // bootstrap is one-time ever, even if admins later disabled
         var email = IdentityNormalize.Email(emailInput);
         var fullName = fullNameInput?.Trim();
         var phone = IdentityNormalize.Phone(phoneInput);
@@ -52,8 +52,8 @@ public static class AdminBootstrap
         {
             FullName = fullName, Email = email, Phone = phone, IsActive = true,
             NormalizedEmail = email, NormalizedPhone = phone!,
-            SecurityStamp = AuthCookies.NewStamp(), MustChangePassword = false,
-            EmailConfirmed = true, PhoneConfirmed = true
+            SecurityStamp = AuthCookies.NewStamp(), MustChangePassword = true,
+            PhoneConfirmed = true
         };
         user.PasswordHash = new PasswordHasher<User>().HashPassword(user, password!);
         await using var transaction = await db.Database.BeginTransactionAsync(ct);

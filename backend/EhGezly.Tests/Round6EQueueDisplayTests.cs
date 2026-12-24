@@ -199,7 +199,7 @@ public sealed class Round6EQueueDisplayTests
     {
         using var file = new FileTestDb();
         var clock = DisplayClock();
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false, clock: clock);
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false, clock: clock);
         var sessionId = await CreateExplicitTodaySessionAsync(host);
         var appointmentId = await SeedConfirmedInSessionAsync(host, sessionId);
         var otherSessionId = await CreateExplicitTodaySessionAsync(host, new TimeOnly(8, 0), new TimeOnly(8, 30));
@@ -350,7 +350,7 @@ public sealed class Round6EQueueDisplayTests
     public async Task BrowserDisplayPairing_UsesHttpOnlySameOriginCookieAndReturnsNoCredentialBody()
     {
         using var file = new FileTestDb();
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false);
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false);
         var (sessionId, _) = await SeedConfirmedTodayAsync(host);
         var staffToken = await host.LoginAsync("reception@ehgezly.local");
         var (_, code) = await CreatePairingAsync(host, staffToken, sessionId);
@@ -407,7 +407,7 @@ public sealed class Round6EQueueDisplayTests
     {
         using var file = new FileTestDb();
         var clock = DisplayClock();
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false, clock: clock);
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false, clock: clock);
         var sessionId = await CreateExplicitTodaySessionAsync(host);
         var appointment1 = await SeedConfirmedInSessionAsync(host, sessionId, PatientSelfId, 0);
         var appointment2 = await SeedConfirmedInSessionAsync(host, sessionId, PatientSonId, 60);
@@ -574,7 +574,7 @@ public sealed class Round6EQueueDisplayTests
     {
         using var file = new FileTestDb();
         var clock = DisplayClock();
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false, clock: clock);
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false, clock: clock);
         var sessionId = await CreateExplicitTodaySessionAsync(host);
         var appointmentId = await SeedConfirmedInSessionAsync(host, sessionId);
         var receptionToken = await host.LoginAsync("reception@ehgezly.local");
@@ -658,7 +658,7 @@ public sealed class Round6EQueueDisplayTests
     {
         using var file = new FileTestDb();
         var clock = DisplayClock();
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false, clock: clock);
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false, clock: clock);
         var sessionId = await CreateExplicitTodaySessionAsync(host);
         var appointmentId = await SeedConfirmedInSessionAsync(host, sessionId);
         var receptionToken = await host.LoginAsync("reception@ehgezly.local");
@@ -687,7 +687,7 @@ public sealed class Round6EQueueDisplayTests
     {
         using var file = new FileTestDb();
         var clock = new TestUtcClock(DateTimeOffset.UtcNow);
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false, clock: clock);
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false, clock: clock);
         var (sessionId, _) = await SeedConfirmedTodayAsync(host);
         var otherSessionId = await OtherSessionAsync(host, sessionId);
         var receptionToken = await host.LoginAsync("reception@ehgezly.local");

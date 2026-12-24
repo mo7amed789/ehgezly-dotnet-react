@@ -11,76 +11,78 @@ namespace EhGezly.Tests;
 public class AuthAndPublicTests
 {
     [Fact]
-    public async Task ForgotPassword_DemoToken_ResetsOnce_InvalidatesOldPassword_AndOldTokens()
+    public async Task ManualResetLink_ResetsOnce_InvalidatesOldPassword()
     {
         using var t = new TestDb();
         var db = t.Db;
         const string email = "patient@ehgezly.local";
-        var patient = await db.Users.FirstAsync(u => u.UserID == PatientUserId);
 
-        // Always-OK response for unknown emails (no account enumeration) and single-use token.
-        var (unk, unkBody) = await Result(await Auth(db).ForgotPassword(new ForgotPasswordDto { Email = "nobody@example.com" }));
+        // Public request: same generic 200 for unknown and known emails, no
+        // token anywhere in the response (nothing is emailed).
+        var (unk, unkBody) = await Result(await Auth(db).PasswordResetRequest(
+            new PasswordResetRequestDto { Email = "nobody@example.com" }));
+        var (known, knownBody) = await Result(await Auth(db).PasswordResetRequest(
+            new PasswordResetRequestDto { Email = "  PATIENT@ehgezly.local " }));
         Assert.Equal(200, unk);
-        Assert.Equal(System.Text.Json.JsonValueKind.Null, unkBody!.Value.GetProperty("demo").ValueKind);
+        Assert.Equal(200, known);
+        Assert.Equal(unkBody!.Value.GetRawText(), knownBody!.Value.GetRawText());
+        // The admins were notified in-app exactly once (cooldown on repeat).
+        await Auth(db).PasswordResetRequest(new PasswordResetRequestDto { Email = email });
+        Assert.Equal(1, await db.Notifications.CountAsync(n => n.UserID == AdminUserId &&
+            n.Title.Contains("إعادة تعيين")));
 
-        var (forgot, fb) = await Result(await Auth(db).ForgotPassword(new ForgotPasswordDto { Email = "  PATIENT@ehgezly.local " }));
-        Assert.Equal(200, forgot);
-        var token = fb!.Value.GetProperty("demo").GetProperty("token").GetString();
-        Assert.False(string.IsNullOrWhiteSpace(token));
+        // Admin generates the manual link and hands it over.
+        var (linkStatus, linkBody) = await Result(await AdminExtras(db)
+            .CreatePasswordResetLink(PatientUserId));
+        Assert.Equal(200, linkStatus);
+        var resetPath = linkBody!.Value.GetProperty("resetPath").GetString()!;
+        Assert.StartsWith("/#resetPassword=", resetPath);
+        var token = resetPath["/#resetPassword=".Length..];
+        // Only the hash is stored.
+        var stored = await db.PasswordResetLinks.SingleAsync();
+        Assert.NotEqual(token, stored.TokenHash);
+        Assert.Equal(PasswordResetLinks.Hash(token), stored.TokenHash);
 
         var (bad, badBody) = await Result(await Auth(db).ResetPassword(new ResetPasswordDto
         {
-            Token = (token ?? "") + "x", NewPassword = "NewPass@1234"
+            Token = "bogus-token", NewPassword = "NewPass@1234"
         }));
         Assert.Equal(400, bad);
         Assert.Contains("غير صالح", badBody!.Value.GetProperty("error").GetString());
 
-        // Successful reset.
         var (ok, _) = await Result(await Auth(db).ResetPassword(new ResetPasswordDto
         {
-            Token = token!, NewPassword = "NewPass@1234"
+            Token = token, NewPassword = "NewPass@1234"
         }));
         Assert.Equal(200, ok);
 
-        // Old password fails, new password works.
         var (oldLogin, _) = await Result(await Auth(db).Login(new LoginDto { Email = email, Password = TestKit.DemoPassword }));
         Assert.Equal(401, oldLogin);
         var (newLogin, newBody) = await Result(await Auth(db).Login(new LoginDto { Email = email, Password = "NewPass@1234" }));
         Assert.Equal(200, newLogin);
         Assert.Equal(PatientUserId, newBody!.Value.GetProperty("user").GetProperty("id").GetInt32());
 
-        // Same token replayed → rejected (fingerprint bound to the old hash).
+        // Replay of the same link is rejected (single use).
         var (replay, _) = await Result(await Auth(db).ResetPassword(new ResetPasswordDto
         {
-            Token = token!, NewPassword = "Another@1234"
+            Token = token, NewPassword = "OtherPass@1234"
         }));
         Assert.Equal(400, replay);
-
-        // A fresh token works; replaying it after the password changed (which changes the
-        // stored hash fingerprint) is rejected.
-        var token2 = (await Result(await Auth(db).ForgotPassword(new ForgotPasswordDto { Email = email })))!
-            .Body!.Value.GetProperty("demo").GetProperty("token").GetString();
-        Assert.Equal(200, (await Result(await Auth(db).ResetPassword(new ResetPasswordDto
-        {
-            Token = token2!, NewPassword = "Third@1234Zz9!"
-        }))).Status);
-        Assert.Equal(400, (await Result(await Auth(db).ResetPassword(new ResetPasswordDto
-        {
-            Token = token2!, NewPassword = "Fourth@1234Zz9!"
-        }))).Status);
     }
 
     [Fact]
-    public async Task ForgotPassword_InactiveUser_GetsNoToken()
+    public async Task PasswordResetRequest_InactiveUser_GenericOkAndNoAdminNotification()
     {
         using var t = new TestDb();
         var db = t.Db;
         var user = await db.Users.FirstAsync(u => u.UserID == PatientUserId);
         user.IsActive = false;
         await db.SaveChangesAsync();
-        var (st, body) = await Result(await Auth(db).ForgotPassword(new ForgotPasswordDto { Email = user.Email }));
+        var (st, _) = await Result(await Auth(db).PasswordResetRequest(
+            new PasswordResetRequestDto { Email = user.Email }));
         Assert.Equal(200, st);
-        Assert.Equal(System.Text.Json.JsonValueKind.Null, body!.Value.GetProperty("demo").ValueKind);
+        Assert.Equal(0, await db.Notifications.CountAsync(n => n.UserID == AdminUserId &&
+            n.Title.Contains("إعادة تعيين")));
     }
 
     [Fact]

@@ -10,7 +10,7 @@ README, and the code.
 | Document | What it covers |
 | --- | --- |
 | [`../README_AR.md`](../README_AR.md) | Local Development run, demo accounts (env-supplied password), feature/limit summary. |
-| [`PRODUCTION_DEPLOYMENT_RUNBOOK.md`](PRODUCTION_DEPLOYMENT_RUNBOOK.md) | Production pilot procedure: config fail-fast, 9 migrations, bootstrap, backup/restore, monitoring, prerequisites. |
+| [`PRODUCTION_DEPLOYMENT_RUNBOOK.md`](PRODUCTION_DEPLOYMENT_RUNBOOK.md) | Production pilot procedure: config fail-fast, 16 migrations, bootstrap, backup/restore, monitoring, prerequisites. |
 | [`OBSERVABILITY.md`](OBSERVABILITY.md) | Health endpoints (`/api/health/live`, `/api/health/ready`, `/api/health`), logs, alerts, backup freshness. |
 | [`../deploy/README.md`](../deploy/README.md) + [`../deploy/`](../deploy/) | Executable compose/systemd bring-up from empty volume/host (migrate/bootstrap one-shots, backup, drill) + placeholder templates: compose (proxy in-network), Caddy, nginx, systemd, backup timer, env/appsettings examples. |
 | [`DATABASE_BACKUP_LINEAGE.md`](DATABASE_BACKUP_LINEAGE.md) | Backup hash lineage. **Snapshot-dated** — see its status banner before trusting DB state. |
@@ -21,7 +21,7 @@ README, and the code.
 | Document | Round / note |
 | --- | --- |
 | [`../ROUND3_FINAL_REPORT.md`](../ROUND3_FINAL_REPORT.md), [`ROUND3_OPERATIONS.md`](ROUND3_OPERATIONS.md) | Round 3 backup/audit/schema operations. |
-| [`../ROUND4_FINAL_REPORT.md`](../ROUND4_FINAL_REPORT.md), [`ROUND4_OPERATIONS.md`](ROUND4_OPERATIONS.md), [`ROUND41_VERIFICATION.md`](ROUND41_VERIFICATION.md) | Round 4/4.1 notifications + email outbox/SMTP. |
+| [`../ROUND4_FINAL_REPORT.md`](../ROUND4_FINAL_REPORT.md), [`ROUND4_OPERATIONS.md`](ROUND4_OPERATIONS.md), [`ROUND41_VERIFICATION.md`](ROUND41_VERIFICATION.md) | Round 4/4.1 notifications + email outbox/SMTP (historical — email/SMTP since removed by product decision; notifications are in-app only and password reset is a manual secret link). |
 | [`ROUND5A_DESIGN.md`](ROUND5A_DESIGN.md), [`../ROUND5A_FINAL_REPORT.md`](../ROUND5A_FINAL_REPORT.md) | Round 5A payment architecture. |
 | [`ROUND6A_QUEUE_ENGINE.md`](ROUND6A_QUEUE_ENGINE.md), [`../ROUND6A_FINAL_REPORT.md`](../ROUND6A_FINAL_REPORT.md) | Round 6A persistent queue engine. |
 | [`ROUND6B_QUEUE_REALTIME.md`](ROUND6B_QUEUE_REALTIME.md), [`../ROUND6B_FINAL_REPORT.md`](../ROUND6B_FINAL_REPORT.md) | Round 6B SignalR realtime. Auth transport has since moved to HttpOnly cookie (no `access_token` query). |

@@ -11,12 +11,65 @@ namespace EhGezly.Api.Services;
 /// </summary>
 public static class BookingEngine
 {
+    /// <param name="enforceNoShowGate">True only for patient self-booking. Receptionist,
+    /// doctor follow-up and reschedule paths are exempt from the no-show booking gate.</param>
     public static async Task<Appointment> BookCoreAsync(AppDbContext db, TimeProvider? clock,
         int sessionId, int startMinutes, int patientId, int bookedByUserId,
         int? rescheduledFromId = null, string? visitReason = null, bool onlineHold = false,
-        string? idempotencyKey = null)
+        string? idempotencyKey = null, NoShowProtectionOptions? noShowOptions = null,
+        bool enforceNoShowGate = false)
     {
-        var session = await db.DoctorSessions
+        // Capacity checks (session MaxPatients, assignment MaxPatientsPerDay across
+        // sessions, overlap, queue number) are check-then-act: they only hold when
+        // serialized against concurrent bookings. Every production caller already
+        // runs inside a transaction; a direct caller without one gets its own
+        // transaction here so the checks below are never unguarded. The caller
+        // transaction is preferred: booking + caller side effects commit together.
+        if (db.Database.CurrentTransaction is not null)
+            return await BookCoreLockedAsync(db, clock, sessionId, startMinutes, patientId,
+                bookedByUserId, rescheduledFromId, visitReason, onlineHold, idempotencyKey,
+                noShowOptions, enforceNoShowGate);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        try
+        {
+            var appointment = await BookCoreLockedAsync(db, clock, sessionId, startMinutes,
+                patientId, bookedByUserId, rescheduledFromId, visitReason, onlineHold,
+                idempotencyKey, noShowOptions, enforceNoShowGate);
+            await db.SaveChangesAsync(); // persist the history row added by the core
+            await tx.CommitAsync();
+            return appointment;
+        }
+        catch
+        {
+            await tx.RollbackAsync();
+            throw;
+        }
+    }
+
+    private static async Task<Appointment> BookCoreLockedAsync(AppDbContext db, TimeProvider? clock,
+        int sessionId, int startMinutes, int patientId, int bookedByUserId,
+        int? rescheduledFromId, string? visitReason, bool onlineHold,
+        string? idempotencyKey, NoShowProtectionOptions? noShowOptions,
+        bool enforceNoShowGate)
+    {
+        var protection = noShowOptions ?? NoShowProtectionOptions.Default;
+        // Serialize capacity checks on the DoctorClinic row (N-06 pattern): touching
+        // it inside the caller's transaction acquires SQLite's write lock BEFORE any
+        // count is read, so a concurrent booking for the same doctor+clinic — in
+        // this session or a sibling session the same day — waits (busy_timeout) and
+        // then re-reads committed counts instead of racing check-then-act past
+        // MaxPatients / MaxPatientsPerDay. One indexed row update per booking; the
+        // tracker is deliberately NOT cleared (callers may hold pending changes,
+        // e.g. visit wrap-up), so the session graph below is read AsNoTracking to
+        // never decide on a stale tracked copy loaded before the lock.
+        var owner = await db.DoctorSessions.AsNoTracking()
+            .Where(s => s.SessionID == sessionId)
+            .Select(s => new { s.DoctorID, s.ClinicID }).FirstOrDefaultAsync();
+        if (owner is not null)
+            await db.DoctorClinics
+                .Where(dc => dc.DoctorID == owner.DoctorID && dc.ClinicID == owner.ClinicID)
+                .ExecuteUpdateAsync(set => set.SetProperty(dc => dc.UpdatedAt, dc => dc.UpdatedAt));
+        var session = await db.DoctorSessions.AsNoTracking()
             .Include(s => s.DoctorClinic).ThenInclude(dc => dc.Doctor).ThenInclude(d => d.User)
             .Include(s => s.DoctorClinic).ThenInclude(dc => dc.Clinic)
             // B-05: IsBookable is separate from existence; a session whose schedule
@@ -27,8 +80,10 @@ public static class BookingEngine
         if (!assignment.IsActive) throw new ApiException(400, "الطبيب غير مرتبط بهذه العيادة حالياً");
         if (!assignment.Doctor.IsActive || !assignment.Clinic.IsActive || !assignment.Doctor.User.IsActive)
             throw new ApiException(404, "الجلسة غير موجودة");
-        if (!await db.Patients.AnyAsync(p => p.PatientID == patientId && p.IsActive))
-            throw new ApiException(404, "المريض غير موجود");
+        var patientOwnerId = await db.Patients
+            .Where(p => p.PatientID == patientId && p.IsActive)
+            .Select(p => new { p.OwnerUserID }).FirstOrDefaultAsync()
+            ?? throw new ApiException(404, "المريض غير موجود");
 
         var duration = assignment.ConsultationDurationMinutes;
         // B-36: defensive guard — zero/negative duration must never reach modulo.
@@ -85,6 +140,12 @@ public static class BookingEngine
                 throw new ApiException(409, "اكتمل الحد اليومي لهذا الطبيب في هذه العيادة");
         }
 
+        // No-show gate: patient self-booking only, evaluated on the owner account inside the
+        // caller's transaction so concurrent bookings serialize on SQLite's write lock.
+        if (enforceNoShowGate && patientOwnerId.OwnerUserID is { } gateOwnerId)
+            await NoShowProtection.EnforceBookingGateAsync(db, protection, gateOwnerId,
+                (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime);
+
         var queue = (await db.Appointments
             .Where(a => a.SessionID == sessionId)
             .MaxAsync(a => (int?)a.QueueNumber) ?? 0) + 1;
@@ -108,7 +169,12 @@ public static class BookingEngine
             RescheduledFromAppointmentID = rescheduledFromId,
             IdempotencyKey = idempotencyKey,
             VisitReason = visitReason,
-            HoldExpiresAt = onlineHold ? (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime.AddMinutes(SchedulingService.OnlineHoldMinutes) : null
+            HoldExpiresAt = onlineHold ? (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime.AddMinutes(SchedulingService.OnlineHoldMinutes) : null,
+            // Attendance-confirmation deadline snapshot (null = exempt/implicitly confirmed).
+            AttendanceConfirmationDeadlineUtc = NoShowProtection.DeadlineFor(protection,
+                patientOwnerId.OwnerUserID, session.SessionDate,
+                new TimeOnly(startMinutes / 60, startMinutes % 60),
+                (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime)
         };
         db.Appointments.Add(appointment);
         await db.SaveChangesAsync(); // get ID inside the transaction

@@ -45,6 +45,8 @@ if (demoMode)
 {
     // B-17: demo logins grant PlatformAdmin; never expose them beyond loopback.
     var urls = builder.Configuration["Urls"] ?? Environment.GetEnvironmentVariable("ASPNETCORE_URLS") ?? "";
+    if (string.IsNullOrWhiteSpace(urls))
+        throw new InvalidOperationException("DemoMode=true requires explicit loopback-only URLs (B-17).");
     foreach (var url in urls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
     {
         if (!Uri.TryCreate(url.Replace("*", "0.0.0.0").Replace("+", "0.0.0.0"), UriKind.Absolute, out var uri) ||
@@ -63,10 +65,8 @@ builder.Logging.AddFilter("Microsoft.AspNetCore.Http.Connections", LogLevel.None
 builder.Logging.AddFilter("Microsoft.AspNetCore.SignalR", LogLevel.None);
 builder.Logging.AddFilter("Microsoft.EntityFrameworkCore.Database.Command", LogLevel.None);
 
-builder.Services.Configure<EmailOptions>(builder.Configuration.GetSection("Email"));
-builder.Services.AddSingleton<CaptureEmailStore>();
-builder.Services.AddSingleton<PasswordResetService>();
 builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<CaptchaService>();
 var paymentOptions = builder.Configuration.GetSection("Payments").Get<PaymentGatewayOptions>() ?? new PaymentGatewayOptions();
 paymentOptions.OnlineEnabled = builder.Configuration.GetValue<bool?>("Payments:OnlineEnabled")
     ?? isDevelopment;
@@ -83,54 +83,11 @@ builder.Services.AddScoped<PaymentReconciliationService>();
 builder.Services.AddScoped<PaymentRefundService>();
 builder.Services.AddScoped<ClinicPaymentPolicyService>();
 builder.Services.AddScoped<QueueService>();
-var emailEnabled = builder.Configuration.GetValue("Email:Enabled", false);
-var emailProvider = builder.Configuration["Email:Provider"] ?? "Disabled";
-var emailBaseUrl = builder.Configuration["Email:PublicBaseUrl"] ?? "";
-var isCaptureProvider = emailProvider.Equals("Capture", StringComparison.OrdinalIgnoreCase);
-var isSmtpProvider = emailProvider.Equals("Smtp", StringComparison.OrdinalIgnoreCase);
-if (!isDevelopment && isCaptureProvider)
-    throw new InvalidOperationException("Email:Provider=Capture is Development-only.");
-if (!isDevelopment)
-{
-    if (!Uri.TryCreate(emailBaseUrl, UriKind.Absolute, out var publicBaseUri) ||
-        publicBaseUri.Scheme != Uri.UriSchemeHttps ||
-        publicBaseUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-        (IPAddress.TryParse(publicBaseUri.Host, out var publicHostIp) && IPAddress.IsLoopback(publicHostIp)))
-        throw new InvalidOperationException("Email:PublicBaseUrl must be an absolute HTTPS URL with a non-local host outside Development.");
-}
-if (emailEnabled && !isDevelopment && !isSmtpProvider)
-    throw new InvalidOperationException("Enabled non-Development email delivery requires Email:Provider=Smtp.");
-if (emailEnabled && emailProvider.Equals("Disabled", StringComparison.OrdinalIgnoreCase))
-    throw new InvalidOperationException("Email:Enabled=true requires an explicit email provider.");
-if (emailEnabled && isSmtpProvider &&
-    (demoMode || builder.Configuration.GetValue<DateTime?>("Email:ActivationUtc") is null))
-    throw new InvalidOperationException("SMTP activation requires DemoMode=false and a reviewed Email:ActivationUtc boundary.");
-if (emailEnabled && isSmtpProvider && !isDevelopment)
-{
-    var smtpHost = builder.Configuration["Email:SmtpHost"] ?? Environment.GetEnvironmentVariable("EHGEZLY_SMTP_HOST");
-    var smtpUser = builder.Configuration["Email:SmtpUsername"] ?? Environment.GetEnvironmentVariable("EHGEZLY_SMTP_USERNAME");
-    var smtpPassword = builder.Configuration["Email:SmtpPassword"] ?? Environment.GetEnvironmentVariable("EHGEZLY_SMTP_PASSWORD");
-    var fromAddress = builder.Configuration["Email:FromAddress"];
-    var useTls = builder.Configuration.GetValue("Email:UseTls", true);
-    var smtpPort = builder.Configuration.GetValue("Email:SmtpPort", 587);
-    var smtpTimeout = builder.Configuration.GetValue("Email:TimeoutSeconds", 15);
-    var loopbackHost = string.Equals(smtpHost, "localhost", StringComparison.OrdinalIgnoreCase) ||
-        (IPAddress.TryParse(smtpHost, out var smtpIp) && IPAddress.IsLoopback(smtpIp));
-    var allowLocalPlain = builder.Configuration.GetValue("Email:AllowInsecureLocalSmtp", false) && loopbackHost;
-    if (string.IsNullOrWhiteSpace(smtpHost) || string.IsNullOrWhiteSpace(smtpUser) ||
-        string.IsNullOrWhiteSpace(smtpPassword) || string.IsNullOrWhiteSpace(fromAddress) ||
-        !System.Net.Mail.MailAddress.TryCreate(fromAddress, out _) || smtpPort is < 1 or > 65535 ||
-        smtpTimeout is < 1 or > 120 || (!useTls && !allowLocalPlain) ||
-        LooksPlaceholder(smtpUser) || LooksPlaceholder(smtpPassword))
-        throw new InvalidOperationException("Enabled SMTP delivery requires valid host/port/credentials/from-address, TLS for non-loopback hosts, and non-placeholder secrets.");
-}
-if (isSmtpProvider)
-    builder.Services.AddSingleton<IEmailSender, SmtpEmailSender>();
-else if (isCaptureProvider && isDevelopment)
-    builder.Services.AddSingleton<IEmailSender, CaptureEmailSender>();
-else
-    builder.Services.AddSingleton<IEmailSender, DisabledEmailSender>();
-
+builder.Services.AddOptions<NoShowProtectionOptions>()
+    .Bind(builder.Configuration.GetSection("NoShowProtection"))
+    .Validate(value => { NoShowProtectionOptions.Validate(value); return true; },
+        "Invalid NoShowProtection configuration.")
+    .ValidateOnStart();
 // Persist Data Protection keys across restarts. The directory must be writable only by the
 // service account and included in encrypted, access-controlled backups.
 var keysDirectory = Path.GetFullPath(builder.Configuration["DataProtection:KeysDirectory"] ??
@@ -248,7 +205,7 @@ builder.Services
 builder.Services.AddAuthorization(options =>
     options.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build());
 // Fixed-window rate limit for credential endpoints: 10 requests / 5 minutes per client IP.
-// Applied with [EnableRateLimiting("auth")] on login, forgot-password and reset-password.
+// Applied with [EnableRateLimiting("auth")] on login, register, password-reset request/consume.
 // Rejections are audited (sanitized, throttled per IP+endpoint to avoid 429-loop log spam).
 var rateLimitAuditSeen = new Dictionary<string, DateTime>();
 builder.Services.AddRateLimiter(options =>
@@ -294,6 +251,18 @@ builder.Services.AddRateLimiter(options =>
             QueueLimit = 0,
             AutoReplenishment = true
         }));
+    // Captcha issuance is cheap and needed before every login/register
+    // attempt (challenges are single-use), so it gets its own looser budget.
+    options.AddPolicy("captcha", context => RateLimitPartition.GetSlidingWindowLimiter(
+        partitionKey: PartitionKey(context),
+        factory: _ => new SlidingWindowRateLimiterOptions
+        {
+            PermitLimit = ClampLimit(builder.Configuration.GetValue("RateLimit:Captcha:PermitLimit", 60), 60),
+            Window = TimeSpan.FromSeconds(ClampWindow(builder.Configuration.GetValue("RateLimit:Captcha:WindowSeconds", 300), 300)),
+            SegmentsPerWindow = 5,
+            QueueLimit = 0,
+            AutoReplenishment = true
+        }));
     options.AddPolicy("public-contact", context => RateLimitPartition.GetSlidingWindowLimiter(
         PartitionKey(context),
         _ => new SlidingWindowRateLimiterOptions
@@ -335,7 +304,8 @@ builder.Services.AddRateLimiter(options =>
                 var endpoint = path switch
                 {
                     "/api/auth/login" => "login",
-                    "/api/auth/forgot-password" => "forgot_password",
+                    "/api/auth/password-reset/request" => "password_reset_request",
+                    "/api/auth/captcha" => "captcha",
                     "/api/auth/reset-password" => "reset_password",
                     "/api/auth/register" => "register",
                     _ => "auth"
@@ -379,10 +349,11 @@ builder.Services.AddRateLimiter(options =>
 builder.Services.AddHostedService<HoldExpiryService>();
 // Daily rolling sync so the generated +30 day session window keeps advancing.
 builder.Services.AddHostedService<SessionSyncHostedService>();
-// Durable email delivery is disabled unless Email:Enabled=true. It never runs when BackgroundJobs=false.
-builder.Services.AddSingleton<NotificationDeliveryService>();
-builder.Services.AddHostedService(sp => sp.GetRequiredService<NotificationDeliveryService>());
+// In-app appointment reminders only (no email sending in this product).
 builder.Services.AddHostedService<AppointmentReminderService>();
+// Attendance confirmation prompts + auto-cancel/auto-no-show sweep. Respects BackgroundJobs
+// and NoShowProtection:Enabled; not gated on email delivery.
+builder.Services.AddHostedService<NoShowProtectionService>();
 // Round 6B: authenticated queue realtime (single-instance in-process fan-out; DB stays authoritative).
 builder.Services.AddSignalR(options =>
 {
@@ -549,7 +520,7 @@ app.UseExceptionHandler(errorApp => errorApp.Run(async context =>
     if (exception is ApiException api)
     {
         context.Response.StatusCode = api.Status;
-        await context.Response.WriteAsJsonAsync(new { error = api.Message, correlationId = context.TraceIdentifier });
+        await context.Response.WriteAsJsonAsync(new { error = api.Message, code = api.Code, correlationId = context.TraceIdentifier });
         return;
     }
     context.Response.StatusCode = StatusCodes.Status500InternalServerError;
@@ -622,31 +593,13 @@ app.MapGet("/api/health", async (AppDbContext db) =>
         : Results.Json(new { status = "degraded" },
             statusCode: StatusCodes.Status503ServiceUnavailable);
 }).AllowAnonymous().RequireRateLimiting("health");
-
-app.MapGet("/api/admin/notification-delivery", async (AppDbContext db, NotificationDeliveryService delivery,
-    IOptions<EmailOptions> email, IConfiguration config) =>
+app.MapGet("/api/health/live", () => Results.Ok(new { status = "ok" }))
+    .AllowAnonymous().RequireRateLimiting("health");
+app.MapGet("/api/health/ready", async (AppDbContext db) =>
 {
-    var now = DateTime.UtcNow;
-    var pending = await db.NotificationOutbox.CountAsync(x => x.Status == "Pending");
-    var processing = await db.NotificationOutbox.CountAsync(x => x.Status == "Processing");
-    var deadLetter = await db.NotificationOutbox.CountAsync(x => x.Status == "DeadLetter");
-    var oldest = await db.NotificationOutbox.Where(x => x.Status == "Pending")
-        .OrderBy(x => x.CreatedAtUtc).Select(x => (DateTime?)x.CreatedAtUtc).FirstOrDefaultAsync();
-    return Results.Ok(new
-    {
-        pending, processing, deadLetter,
-        oldestPendingAgeSeconds = oldest is null ? (double?)null : Math.Max(0, (now - oldest.Value).TotalSeconds),
-        lastSuccessfulDeliveryUtc = delivery.LastSuccessUtc,
-        lastErrorCode = delivery.LastErrorCode,
-        lastAttemptUtc = delivery.LastAttemptUtc,
-        attempts = delivery.AttemptCount,
-        delivered = delivery.SentCount,
-        retries = delivery.RetryCount,
-        lastSuccessfulIterationUtc = delivery.LastIterationUtc,
-        emailEnabled = email.Value.Enabled,
-        backgroundJobsEnabled = config.GetValue("BackgroundJobs", true)
-    });
-}).RequireAuthorization(policy => policy.RequireRole("PlatformAdmin"));
+    try { await db.Database.ExecuteSqlRawAsync("SELECT 1"); return Results.Ok(new { status = "ok", db = "ok" }); }
+    catch { return Results.Json(new { status = "degraded", db = "error" }, statusCode: 503); }
+}).AllowAnonymous().RequireRateLimiting("health");
 
 // Serve the built React app from wwwroot (after `npm run build` copies dist there),
 // so a single `dotnet run` serves API + frontend. /api misses stay JSON 404s.
@@ -678,13 +631,6 @@ app.MapFallback(async context =>
 return app;
 }
 
-private static bool LooksPlaceholder(string? value)
-{
-    if (string.IsNullOrWhiteSpace(value)) return true;
-    var upper = value.ToUpperInvariant();
-    return upper.Contains("REPLACE") || upper.Contains("CHANGE-ME") || upper.Contains("CHANGE_ME") ||
-        upper.Contains("CHANGEME") || upper.Contains("PLACEHOLDER") || upper.Contains("DEV-ONLY") ||
-        upper.Contains("EXAMPLE") || upper.Contains("YOUR_SECRET") || upper.Contains("YOUR-SECRET");
-}
+
 
 }

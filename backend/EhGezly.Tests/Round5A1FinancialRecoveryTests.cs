@@ -86,9 +86,9 @@ public sealed partial class Round5A1PaymentReliabilityTests
             Assert.Equal(await db.PaymentAttempts.CountAsync(), await restored.PaymentAttempts.CountAsync());
             Assert.Equal(await db.PaymentProviderEvents.CountAsync(), await restored.PaymentProviderEvents.CountAsync());
             Assert.Equal(await db.PaymentRefundRequests.CountAsync(), await restored.PaymentRefundRequests.CountAsync());
-            Assert.Equal("Unknown", (await restored.PaymentRefundRequests.SingleAsync(r => r.IdempotencyKey == "matrix-reservation")).Status);
-            Assert.Equal("Pending", (await restored.PaymentAttempts.SingleAsync(a => a.IdempotencyKey == "matrix-pending")).Status);
-            Assert.Equal("RequiresReconciliation", (await restored.PaymentAttempts.SingleAsync(a => a.IdempotencyKey == "matrix-7")).Status);
+            Assert.Equal("Unknown", (await restored.PaymentRefundRequests.SingleAsync(r => r.IdempotencyKey == "u1:matrix-reservation")).Status);
+            Assert.Equal("Pending", (await restored.PaymentAttempts.SingleAsync(a => a.IdempotencyKey == "u2:matrix-pending")).Status);
+            Assert.Equal("RequiresReconciliation", (await restored.PaymentAttempts.SingleAsync(a => a.IdempotencyKey == "u2:matrix-7")).Status);
             Assert.All(await restored.PaymentRefundRequests.Where(r => r.Status == "Refunded").ToListAsync(), r => Assert.NotNull(r.RefundID));
             Assert.Equal("ok", Assert.Single(await restored.Database.SqlQueryRaw<string>("PRAGMA integrity_check").ToListAsync()));
             await using var foreignKeys = restored.Database.GetDbConnection().CreateCommand();
@@ -138,7 +138,6 @@ public sealed partial class Round5A1PaymentReliabilityTests
         Assert.Equal(20, (await check.Payments.SingleAsync()).RefundedAmount);
         Assert.Equal(1, await check.AuditLogs.CountAsync(a => a.Action == AuditActions.PaymentRefundPartial));
         Assert.Equal(3, await check.Notifications.CountAsync()); // booking, payment, refund
-        Assert.Equal(3, await check.NotificationOutbox.CountAsync());
     }
 
     [Fact]

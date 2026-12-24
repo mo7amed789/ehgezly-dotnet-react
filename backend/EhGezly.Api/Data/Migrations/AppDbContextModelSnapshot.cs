@@ -29,6 +29,18 @@ namespace EhGezly.Api.Data.Migrations
                     b.Property<TimeOnly>("AppointmentTime")
                         .HasColumnType("TEXT");
 
+                    b.Property<DateTime?>("AttendanceConfirmationDeadlineUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("AttendanceConfirmationPromptedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("AttendanceConfirmedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("AttendanceConfirmedByUserID")
+                        .HasColumnType("INTEGER");
+
                     b.Property<int>("BookedByUserID")
                         .HasColumnType("INTEGER");
 
@@ -89,7 +101,7 @@ namespace EhGezly.Api.Data.Migrations
 
                     b.HasKey("AppointmentID");
 
-                    b.HasIndex("BookingStatusID");
+                    b.HasIndex("AttendanceConfirmedByUserID");
 
                     b.HasIndex("HoldExpiresAt");
 
@@ -100,6 +112,8 @@ namespace EhGezly.Api.Data.Migrations
                     b.HasIndex("BookedByUserID", "IdempotencyKey")
                         .IsUnique()
                         .HasFilter("\"IdempotencyKey\" IS NOT NULL");
+
+                    b.HasIndex("BookingStatusID", "AttendanceConfirmationDeadlineUtc");
 
                     b.HasIndex("ClinicID", "AppointmentDate");
 
@@ -372,6 +386,8 @@ namespace EhGezly.Api.Data.Migrations
 
                     b.HasIndex("ClinicId");
 
+                    b.HasIndex("CreatedByUserId");
+
                     b.HasIndex("SourceAppointmentId");
 
                     b.HasIndex("DoctorId", "ClinicId", "Status", "UpdatedAtUtc");
@@ -407,6 +423,8 @@ namespace EhGezly.Api.Data.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("AppointmentId");
+
+                    b.HasIndex("LinkedByUserId");
 
                     b.HasIndex("CareCaseId", "AppointmentId")
                         .IsUnique();
@@ -507,6 +525,10 @@ namespace EhGezly.Api.Data.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("CompletedByUserId");
+
+                    b.HasIndex("CreatedByUserId");
+
                     b.HasIndex("LinkedAppointmentId");
 
                     b.HasIndex("CareCaseId", "Status", "TargetDate");
@@ -538,6 +560,8 @@ namespace EhGezly.Api.Data.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("ClinicalNoteId");
+
+                    b.HasIndex("LinkedByUserId");
 
                     b.HasIndex("CareCaseId", "ClinicalNoteId")
                         .IsUnique();
@@ -618,6 +642,8 @@ namespace EhGezly.Api.Data.Migrations
 
                     b.HasIndex("ClinicId");
 
+                    b.HasIndex("CreatedByUserId");
+
                     b.HasIndex("LastMissedAppointmentId");
 
                     b.HasIndex("PatientId");
@@ -682,8 +708,14 @@ namespace EhGezly.Api.Data.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("City")
+                        .HasColumnType("TEXT");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("TEXT");
+
+                    b.Property<int?>("CreatedByDoctorID")
+                        .HasColumnType("INTEGER");
 
                     b.Property<string>("Email")
                         .HasColumnType("TEXT");
@@ -703,6 +735,8 @@ namespace EhGezly.Api.Data.Migrations
                         .HasColumnType("TEXT");
 
                     b.HasKey("ClinicID");
+
+                    b.HasIndex("CreatedByDoctorID");
 
                     b.ToTable("Clinics");
                 });
@@ -845,6 +879,8 @@ namespace EhGezly.Api.Data.Migrations
                     b.HasIndex("AppointmentId")
                         .IsUnique();
 
+                    b.HasIndex("AuthorUserId");
+
                     b.HasIndex("CareCaseId");
 
                     b.HasIndex("ClinicId");
@@ -880,6 +916,8 @@ namespace EhGezly.Api.Data.Migrations
                         .HasColumnType("TEXT");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("AuthorUserId");
 
                     b.HasIndex("ClinicalNoteId", "CreatedAtUtc");
 
@@ -932,17 +970,50 @@ namespace EhGezly.Api.Data.Migrations
                     b.Property<string>("Achievement")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("ApprovalStatus")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("Approved");
+
+                    b.Property<string>("Bio")
+                        .HasColumnType("TEXT");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<int?>("ExperienceYears")
+                        .HasColumnType("INTEGER");
+
                     b.Property<bool>("IsActive")
                         .HasColumnType("INTEGER");
+
+                    b.Property<string>("LicenseNumber")
+                        .HasColumnType("TEXT");
 
                     b.Property<string>("PhotoUrl")
                         .HasColumnType("TEXT");
 
                     b.Property<DateOnly?>("PracticeStartDate")
                         .HasColumnType("TEXT");
+
+                    b.Property<string>("RejectionReason")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RequestedClinicAddress")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("RequestedClinicID")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("RequestedClinicName")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("ReviewedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("ReviewedByUserID")
+                        .HasColumnType("INTEGER");
 
                     b.Property<int>("SpecializationID")
                         .HasColumnType("INTEGER");
@@ -957,6 +1028,12 @@ namespace EhGezly.Api.Data.Migrations
                         .HasColumnType("INTEGER");
 
                     b.HasKey("DoctorID");
+
+                    b.HasIndex("ApprovalStatus");
+
+                    b.HasIndex("RequestedClinicID");
+
+                    b.HasIndex("ReviewedByUserID");
 
                     b.HasIndex("SpecializationID");
 
@@ -1005,6 +1082,55 @@ namespace EhGezly.Api.Data.Migrations
 
                             t.HasCheckConstraint("CK_DoctorClinics_MaxPatientsPerDay", "\"MaxPatientsPerDay\" IS NULL OR \"MaxPatientsPerDay\" > 0");
                         });
+                });
+
+            modelBuilder.Entity("EhGezly.Api.Models.DoctorInvite", b =>
+                {
+                    b.Property<int>("DoctorInviteID")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("CreatedByUserID")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("ExpiresAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("InvitedEmail")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("InvitedName")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("RevokedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("UsedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("UsedByDoctorID")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("DoctorInviteID");
+
+                    b.HasIndex("CreatedByUserID");
+
+                    b.HasIndex("ExpiresAtUtc");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique();
+
+                    b.HasIndex("UsedByDoctorID");
+
+                    b.ToTable("DoctorInvites");
                 });
 
             modelBuilder.Entity("EhGezly.Api.Models.DoctorSchedule", b =>
@@ -1119,6 +1245,9 @@ namespace EhGezly.Api.Data.Migrations
                     b.Property<int>("ClinicID")
                         .HasColumnType("INTEGER");
 
+                    b.Property<DateTime?>("ClosedByAdminAtUtc")
+                        .HasColumnType("TEXT");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("TEXT");
 
@@ -1143,6 +1272,9 @@ namespace EhGezly.Api.Data.Migrations
                     b.Property<DateOnly>("SessionDate")
                         .HasColumnType("TEXT");
 
+                    b.Property<int?>("SourceExceptionID")
+                        .HasColumnType("INTEGER");
+
                     b.Property<TimeOnly>("StartTime")
                         .HasColumnType("TEXT");
 
@@ -1152,6 +1284,8 @@ namespace EhGezly.Api.Data.Migrations
                     b.HasKey("SessionID");
 
                     b.HasIndex("ScheduleID");
+
+                    b.HasIndex("SourceExceptionID");
 
                     b.HasIndex("DoctorID", "ClinicID", "SessionDate", "StartTime")
                         .IsUnique();
@@ -1184,6 +1318,66 @@ namespace EhGezly.Api.Data.Migrations
                     b.ToTable("Genders");
                 });
 
+            modelBuilder.Entity("EhGezly.Api.Models.NoShowStrike", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("AppointmentID")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("ExpiresAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("PatientID")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("Points")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("RevokeReason")
+                        .HasMaxLength(300)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("RevokedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("RevokedByUserID")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("UserID")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AppointmentID")
+                        .IsUnique();
+
+                    b.HasIndex("PatientID");
+
+                    b.HasIndex("RevokedByUserID");
+
+                    b.HasIndex("UserID", "ExpiresAtUtc");
+
+                    b.ToTable("NoShowStrikes", t =>
+                        {
+                            t.HasCheckConstraint("CK_NoShowStrikes_Expiry", "\"ExpiresAtUtc\" > \"CreatedAtUtc\"");
+
+                            t.HasCheckConstraint("CK_NoShowStrikes_Kind", "\"Kind\" IN ('LateCancel','AutoCancelUnconfirmed','NoShow','QueueNoShow','AutoNoShow')");
+
+                            t.HasCheckConstraint("CK_NoShowStrikes_Points", "\"Points\" > 0");
+                        });
+                });
+
             modelBuilder.Entity("EhGezly.Api.Models.Notification", b =>
                 {
                     b.Property<int>("NotificationID")
@@ -1196,6 +1390,10 @@ namespace EhGezly.Api.Data.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("EventKey")
+                        .HasMaxLength(200)
                         .HasColumnType("TEXT");
 
                     b.Property<bool>("IsRead")
@@ -1221,110 +1419,16 @@ namespace EhGezly.Api.Data.Migrations
 
                     b.HasIndex("UserID", "IsRead", "CreatedAt");
 
-                    b.ToTable("Notifications");
-                });
-
-            modelBuilder.Entity("EhGezly.Api.Models.NotificationOutbox", b =>
-                {
-                    b.Property<long>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("INTEGER");
-
-                    b.Property<int>("AttemptCount")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<DateTime>("AvailableAtUtc")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Channel")
-                        .IsRequired()
-                        .HasMaxLength(20)
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("CorrelationId")
-                        .HasMaxLength(64)
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTime>("CreatedAtUtc")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("DeduplicationKey")
-                        .HasMaxLength(220)
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("EventType")
-                        .IsRequired()
-                        .HasMaxLength(80)
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Language")
-                        .IsRequired()
-                        .HasMaxLength(5)
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTime?>("LastAttemptAtUtc")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("LastErrorCode")
-                        .HasMaxLength(80)
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTime?>("LeaseExpiresAtUtc")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("LeaseId")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("PayloadJson")
-                        .IsRequired()
-                        .HasMaxLength(4000)
-                        .HasColumnType("TEXT");
-
-                    b.Property<int?>("RecipientUserID")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<DateTime?>("SentAtUtc")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Status")
-                        .IsRequired()
-                        .HasMaxLength(20)
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("TemplateKey")
-                        .IsRequired()
-                        .HasMaxLength(80)
-                        .HasColumnType("TEXT");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("LeaseExpiresAtUtc");
-
-                    b.HasIndex("RecipientUserID");
-
-                    b.HasIndex("RecipientUserID", "DeduplicationKey")
+                    b.HasIndex("UserID", "RelatedAppointmentID", "EventKey")
                         .IsUnique()
-                        .HasFilter("\"DeduplicationKey\" IS NOT NULL AND \"RecipientUserID\" IS NOT NULL");
+                        .HasFilter("\"EventKey\" IS NOT NULL AND \"RelatedAppointmentID\" IS NOT NULL");
 
-                    b.HasIndex("Status", "AvailableAtUtc");
-
-                    b.ToTable("NotificationOutbox", t =>
-                        {
-                            t.HasCheckConstraint("CK_NotificationOutbox_Attempts", "\"AttemptCount\" >= 0");
-
-                            t.HasCheckConstraint("CK_NotificationOutbox_Status", "\"Status\" IN ('Pending','Processing','Sent','Failed','DeadLetter','Suppressed')");
-                        });
+                    b.ToTable("Notifications");
                 });
 
             modelBuilder.Entity("EhGezly.Api.Models.NotificationPreference", b =>
                 {
                     b.Property<int>("UserID")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<bool>("EmailRemindersEnabled")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<bool>("EmailUpdatesEnabled")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("PreferredLanguage")
@@ -1335,6 +1439,47 @@ namespace EhGezly.Api.Data.Migrations
                     b.HasKey("UserID");
 
                     b.ToTable("NotificationPreferences");
+                });
+
+            modelBuilder.Entity("EhGezly.Api.Models.PasswordResetLink", b =>
+                {
+                    b.Property<int>("PasswordResetLinkID")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("CreatedByUserID")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("ExpiresAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("RevokedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("UsedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("UserID")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("PasswordResetLinkID");
+
+                    b.HasIndex("CreatedByUserID");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique();
+
+                    b.HasIndex("UserID", "ExpiresAtUtc");
+
+                    b.ToTable("PasswordResetLinks");
                 });
 
             modelBuilder.Entity("EhGezly.Api.Models.Patient", b =>
@@ -1383,7 +1528,7 @@ namespace EhGezly.Api.Data.Migrations
                         {
                             t.HasCheckConstraint("CK_Patients_1", "\"OwnerUserID\" IS NOT NULL OR length(trim(coalesce(\"Phone\",''))) > 0");
 
-                            t.HasCheckConstraint("CK_Patients_2", "[RelationshipType] IS NULL OR [RelationshipType] IN ('Self','Son','Daughter','Father','Mother','Spouse','Other')");
+                            t.HasCheckConstraint("CK_Patients_2", "[RelationshipType] IS NULL OR [RelationshipType] IN ('Self','Son','Daughter','Father','Mother','Spouse','Brother','Sister','Other')");
                         });
                 });
 
@@ -1462,6 +1607,9 @@ namespace EhGezly.Api.Data.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("INTEGER");
 
+                    b.Property<int?>("ActorUserId")
+                        .HasColumnType("INTEGER");
+
                     b.Property<long>("AmountMinor")
                         .HasColumnType("INTEGER");
 
@@ -1517,6 +1665,13 @@ namespace EhGezly.Api.Data.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("ResolveReason")
+                        .HasMaxLength(300)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("ResolvedByUserId")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(32)
@@ -1527,6 +1682,8 @@ namespace EhGezly.Api.Data.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("ActorUserId");
+
                     b.HasIndex("IdempotencyKey")
                         .IsUnique();
 
@@ -1534,6 +1691,8 @@ namespace EhGezly.Api.Data.Migrations
                         .IsUnique();
 
                     b.HasIndex("PaymentID");
+
+                    b.HasIndex("ResolvedByUserId");
 
                     b.HasIndex("AppointmentID", "Purpose")
                         .IsUnique()
@@ -1676,6 +1835,8 @@ namespace EhGezly.Api.Data.Migrations
 
                     b.HasKey("RefundID");
 
+                    b.HasIndex("CreatedByUserID");
+
                     b.HasIndex("IdempotencyKey")
                         .IsUnique()
                         .HasFilter("\"IdempotencyKey\" IS NOT NULL");
@@ -1692,6 +1853,9 @@ namespace EhGezly.Api.Data.Migrations
                 {
                     b.Property<long>("Id")
                         .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("ActorUserId")
                         .HasColumnType("INTEGER");
 
                     b.Property<long>("AmountMinor")
@@ -1737,6 +1901,8 @@ namespace EhGezly.Api.Data.Migrations
                         .HasColumnType("TEXT");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ActorUserId");
 
                     b.HasIndex("IdempotencyKey")
                         .IsUnique();
@@ -1827,6 +1993,8 @@ namespace EhGezly.Api.Data.Migrations
                         .HasColumnType("TEXT");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("CreatedByUserId");
 
                     b.HasIndex("DoctorSessionId");
 
@@ -2094,12 +2262,6 @@ namespace EhGezly.Api.Data.Migrations
                         .HasMaxLength(254)
                         .HasColumnType("TEXT");
 
-                    b.Property<bool>("EmailConfirmed")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<DateTime?>("EmailVerificationIssuedAtUtc")
-                        .HasColumnType("TEXT");
-
                     b.Property<int>("FailedLoginCount")
                         .HasColumnType("INTEGER");
 
@@ -2138,7 +2300,7 @@ namespace EhGezly.Api.Data.Migrations
                         .HasMaxLength(512)
                         .HasColumnType("TEXT");
 
-                    b.Property<DateTime?>("PasswordResetIssuedAtUtc")
+                    b.Property<DateTime?>("PasswordResetRequestedAtUtc")
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Phone")
@@ -2197,6 +2359,11 @@ namespace EhGezly.Api.Data.Migrations
 
             modelBuilder.Entity("EhGezly.Api.Models.Appointment", b =>
                 {
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("AttendanceConfirmedByUserID")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("EhGezly.Api.Models.User", "BookedByUser")
                         .WithMany()
                         .HasForeignKey("BookedByUserID")
@@ -2293,6 +2460,12 @@ namespace EhGezly.Api.Data.Migrations
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("CreatedByUserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
                     b.HasOne("EhGezly.Api.Models.Doctor", "Doctor")
                         .WithMany()
                         .HasForeignKey("DoctorId")
@@ -2333,6 +2506,12 @@ namespace EhGezly.Api.Data.Migrations
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("LinkedByUserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
                     b.Navigation("Appointment");
 
                     b.Navigation("CareCase");
@@ -2354,6 +2533,17 @@ namespace EhGezly.Api.Data.Migrations
                     b.HasOne("EhGezly.Api.Models.CareCase", "CareCase")
                         .WithMany("Milestones")
                         .HasForeignKey("CareCaseId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("CompletedByUserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("CreatedByUserId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
@@ -2381,6 +2571,12 @@ namespace EhGezly.Api.Data.Migrations
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("LinkedByUserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
                     b.Navigation("CareCase");
 
                     b.Navigation("ClinicalNote");
@@ -2401,6 +2597,12 @@ namespace EhGezly.Api.Data.Migrations
                     b.HasOne("EhGezly.Api.Models.Clinic", "Clinic")
                         .WithMany()
                         .HasForeignKey("ClinicId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("CreatedByUserId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
@@ -2460,6 +2662,16 @@ namespace EhGezly.Api.Data.Migrations
                     b.Navigation("CareFollowUp");
                 });
 
+            modelBuilder.Entity("EhGezly.Api.Models.Clinic", b =>
+                {
+                    b.HasOne("EhGezly.Api.Models.Doctor", "CreatedByDoctor")
+                        .WithMany()
+                        .HasForeignKey("CreatedByDoctorID")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.Navigation("CreatedByDoctor");
+                });
+
             modelBuilder.Entity("EhGezly.Api.Models.ClinicPaymentPolicy", b =>
                 {
                     b.HasOne("EhGezly.Api.Models.Clinic", null)
@@ -2493,6 +2705,12 @@ namespace EhGezly.Api.Data.Migrations
                     b.HasOne("EhGezly.Api.Models.Appointment", "Appointment")
                         .WithMany()
                         .HasForeignKey("AppointmentId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("AuthorUserId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
@@ -2532,6 +2750,12 @@ namespace EhGezly.Api.Data.Migrations
 
             modelBuilder.Entity("EhGezly.Api.Models.ClinicalNoteAddendum", b =>
                 {
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("AuthorUserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
                     b.HasOne("EhGezly.Api.Models.ClinicalNote", "ClinicalNote")
                         .WithMany("Addenda")
                         .HasForeignKey("ClinicalNoteId")
@@ -2543,6 +2767,16 @@ namespace EhGezly.Api.Data.Migrations
 
             modelBuilder.Entity("EhGezly.Api.Models.Doctor", b =>
                 {
+                    b.HasOne("EhGezly.Api.Models.Clinic", null)
+                        .WithMany()
+                        .HasForeignKey("RequestedClinicID")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("ReviewedByUserID")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("EhGezly.Api.Models.Specialization", "Specialization")
                         .WithMany()
                         .HasForeignKey("SpecializationID")
@@ -2579,6 +2813,20 @@ namespace EhGezly.Api.Data.Migrations
                     b.Navigation("Doctor");
                 });
 
+            modelBuilder.Entity("EhGezly.Api.Models.DoctorInvite", b =>
+                {
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("CreatedByUserID")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("EhGezly.Api.Models.Doctor", null)
+                        .WithMany()
+                        .HasForeignKey("UsedByDoctorID")
+                        .OnDelete(DeleteBehavior.SetNull);
+                });
+
             modelBuilder.Entity("EhGezly.Api.Models.DoctorSchedule", b =>
                 {
                     b.HasOne("EhGezly.Api.Models.DoctorClinic", "DoctorClinic")
@@ -2608,6 +2856,11 @@ namespace EhGezly.Api.Data.Migrations
                         .HasForeignKey("ScheduleID")
                         .OnDelete(DeleteBehavior.Restrict);
 
+                    b.HasOne("EhGezly.Api.Models.DoctorScheduleException", "SourceException")
+                        .WithMany()
+                        .HasForeignKey("SourceExceptionID")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("EhGezly.Api.Models.DoctorClinic", "DoctorClinic")
                         .WithMany()
                         .HasForeignKey("DoctorID", "ClinicID")
@@ -2617,6 +2870,40 @@ namespace EhGezly.Api.Data.Migrations
                     b.Navigation("DoctorClinic");
 
                     b.Navigation("Schedule");
+
+                    b.Navigation("SourceException");
+                });
+
+            modelBuilder.Entity("EhGezly.Api.Models.NoShowStrike", b =>
+                {
+                    b.HasOne("EhGezly.Api.Models.Appointment", "Appointment")
+                        .WithMany()
+                        .HasForeignKey("AppointmentID")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("EhGezly.Api.Models.Patient", "Patient")
+                        .WithMany()
+                        .HasForeignKey("PatientID")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("RevokedByUserID")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("EhGezly.Api.Models.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserID")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Appointment");
+
+                    b.Navigation("Patient");
+
+                    b.Navigation("User");
                 });
 
             modelBuilder.Entity("EhGezly.Api.Models.Notification", b =>
@@ -2637,18 +2924,25 @@ namespace EhGezly.Api.Data.Migrations
                     b.Navigation("User");
                 });
 
-            modelBuilder.Entity("EhGezly.Api.Models.NotificationOutbox", b =>
-                {
-                    b.HasOne("EhGezly.Api.Models.User", "RecipientUser")
-                        .WithMany()
-                        .HasForeignKey("RecipientUserID")
-                        .OnDelete(DeleteBehavior.Restrict);
-
-                    b.Navigation("RecipientUser");
-                });
-
             modelBuilder.Entity("EhGezly.Api.Models.NotificationPreference", b =>
                 {
+                    b.HasOne("EhGezly.Api.Models.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserID")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("User");
+                });
+
+            modelBuilder.Entity("EhGezly.Api.Models.PasswordResetLink", b =>
+                {
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("CreatedByUserID")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
                     b.HasOne("EhGezly.Api.Models.User", "User")
                         .WithMany()
                         .HasForeignKey("UserID")
@@ -2704,6 +2998,11 @@ namespace EhGezly.Api.Data.Migrations
 
             modelBuilder.Entity("EhGezly.Api.Models.PaymentAttempt", b =>
                 {
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("ActorUserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("EhGezly.Api.Models.Appointment", null)
                         .WithMany()
                         .HasForeignKey("AppointmentID")
@@ -2714,6 +3013,11 @@ namespace EhGezly.Api.Data.Migrations
                         .WithMany()
                         .HasForeignKey("PaymentID")
                         .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("ResolvedByUserId")
+                        .OnDelete(DeleteBehavior.SetNull);
                 });
 
             modelBuilder.Entity("EhGezly.Api.Models.PaymentProviderEvent", b =>
@@ -2726,6 +3030,11 @@ namespace EhGezly.Api.Data.Migrations
 
             modelBuilder.Entity("EhGezly.Api.Models.PaymentRefund", b =>
                 {
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("CreatedByUserID")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("EhGezly.Api.Models.Payment", "Payment")
                         .WithMany("Refunds")
                         .HasForeignKey("PaymentID")
@@ -2737,6 +3046,11 @@ namespace EhGezly.Api.Data.Migrations
 
             modelBuilder.Entity("EhGezly.Api.Models.PaymentRefundRequest", b =>
                 {
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("ActorUserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("EhGezly.Api.Models.Payment", null)
                         .WithMany()
                         .HasForeignKey("PaymentID")
@@ -2751,6 +3065,11 @@ namespace EhGezly.Api.Data.Migrations
 
             modelBuilder.Entity("EhGezly.Api.Models.QueueDisplayDevice", b =>
                 {
+                    b.HasOne("EhGezly.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("CreatedByUserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("EhGezly.Api.Models.DoctorSession", "DoctorSession")
                         .WithMany()
                         .HasForeignKey("DoctorSessionId")

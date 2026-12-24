@@ -41,6 +41,12 @@ public static class CairoTime
     }
     public static DateTime FromUtc(DateTime value) => TimeZoneInfo.ConvertTimeFromUtc(
         value.Kind == DateTimeKind.Utc ? value : DateTime.SpecifyKind(value, DateTimeKind.Utc), Tz);
+    /// <summary>Cairo wall-clock instant with its UTC offset (ISO 8601 local time).</summary>
+    public static DateTimeOffset ToOffset(DateOnly date, TimeOnly time)
+    {
+        var utc = ToUtc(date, time);
+        return new DateTimeOffset(FromUtc(utc), Tz.GetUtcOffset(utc));
+    }
 }
 
 public static class CurrentUser
@@ -51,9 +57,11 @@ public static class CurrentUser
     public static bool Is(ClaimsPrincipal user, string role) => user.IsInRole(role);
 }
 
-public class ApiException(int status, string message) : Exception(message)
+public class ApiException(int status, string message, string? code = null) : Exception(message)
 {
     public int Status { get; } = status;
+    /// <summary>Stable machine-readable error code for the frontend, when the contract defines one.</summary>
+    public string? Code { get; } = code;
 }
 
 public static class Mapping
@@ -96,6 +104,17 @@ public static class Mapping
             financial,
             refundedAmount = Money.Major(financial.ConfirmedRefundedMinor),
             holdExpiresAt = a.HoldExpiresAt,
+            // No-show protection contract: ISO UTC instants or null; required only while the
+            // booking is live, unconfirmed, has a deadline and holds no captured funds
+            // (paid bookings are never auto-cancelled, so no confirmation is demanded).
+            attendanceConfirmedAtUtc = a.AttendanceConfirmedAtUtc is { } confirmedAt
+                ? DateTime.SpecifyKind(confirmedAt, DateTimeKind.Utc) : (DateTime?)null,
+            attendanceConfirmationDeadlineUtc = a.AttendanceConfirmationDeadlineUtc is { } deadline
+                ? DateTime.SpecifyKind(deadline, DateTimeKind.Utc) : (DateTime?)null,
+            attendanceConfirmationRequired = a.AttendanceConfirmationDeadlineUtc is not null &&
+                a.AttendanceConfirmedAtUtc is null &&
+                a.BookingStatusID is Lookup.Pending or Lookup.Confirmed &&
+                !a.Payments.Any(p => p.PaymentStatusID is Lookup.PayPaid or Lookup.PayPartial),
             rating = a.Review?.Rating,
             rescheduledFromId = a.RescheduledFromAppointmentID
         };
@@ -179,15 +198,10 @@ public static class Mapping
                          cr.Receptionist.IsActive && cr.Clinic.IsActive)
             .Select(cr => cr.ClinicID).ToListAsync();
 
-    /// <param name="eventKey">N-04: unique discriminator for THIS event occurrence
-    /// (e.g. "refund-request:42", "checkout:7", "cash-payment:9"). Callers whose
-    /// event can legitimately repeat for the same appointment/title (partial
-    /// refunds, repeated cash collections) must pass it: each distinct event then
-    /// emails once, while a retry of the same event (same key) dedupes. When
-    /// omitted, the discriminator defaults to a stable SHA-256 of title+body, so
-    /// an identical retried notification dedupes across restarts (string
-    /// GetHashCode is randomized per process and must not be used here), while a
-    /// different body (amount/status/id) is a different event.</param>
+    /// <summary>In-app notification only: this product sends no email, so
+    /// every notification lands in the recipient's notification list and
+    /// nowhere else. <paramref name="eventKey"/> is accepted for call-site
+    /// stored and, with the filtered unique index, makes event notices exactly-once.</summary>
     public static void Notify(AppDbContext db, int? userId, string title, string body, int? appointmentId = null,
         string? eventKey = null)
     {
@@ -195,23 +209,8 @@ public static class Mapping
         db.Notifications.Add(new Notification
         {
             UserID = userId.Value, Title = title, Body = body,
-            RelatedAppointmentID = appointmentId
+            RelatedAppointmentID = appointmentId, EventKey = eventKey
         });
-        // B-46: single preference lookup (tracked local first, else one query).
-        var pref = db.NotificationPreferences.Local.FirstOrDefault(p => p.UserID == userId.Value)
-            ?? db.NotificationPreferences.AsNoTracking()
-                .FirstOrDefault(p => p.UserID == userId.Value);
-        if (pref is { EmailUpdatesEnabled: false }) return;
-        var discriminator = !string.IsNullOrWhiteSpace(eventKey)
-            ? eventKey.Trim()
-            : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                System.Text.Encoding.UTF8.GetBytes(title + "\n" + body)))[..32];
-        var dedupe = appointmentId is { } aid
-            ? $"notify:{userId.Value}:{aid}:{discriminator}"
-            : null;
-        NotificationOutboxService.EnqueueEmail(db, userId, "InAppNotification", "generic_notification",
-            new { title, body, appointmentId }, language: pref?.PreferredLanguage ?? "ar",
-            deduplicationKey: dedupe);
     }
 
     public static void History(AppDbContext db, int appointmentId, int statusId, int? byUserId, string? reason = null)

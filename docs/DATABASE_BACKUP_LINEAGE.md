@@ -3,8 +3,8 @@
 > **Status (2026-12-23 fix): snapshot-dated.** The hashes/counts below were verified
 > read-only on 2026-12-22 and describe that moment only. The project path is
 > `C:\Users\RDP\Desktop\ehgezly-dotnet-react` (an earlier `C:\Users\mohamed\...`
-> reference was stale). The codebase has since reached 9 migrations
-> (`20261223035544_Round7BCaseManagement` + `20261223092546_Round8FixAllHardening`); the live Development DB
+> reference was stale). The codebase has since reached 16 migrations
+> (through `20261224090000_MergeFkOwnershipEventKey`, 2026-12-24 merge); the live Development DB
 > state below (6 migrations, Round 7A absent) must be re-verified before any migration
 > or restore decision — do not act on it as current state.
 

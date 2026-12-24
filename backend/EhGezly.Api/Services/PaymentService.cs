@@ -21,6 +21,13 @@ public sealed class PaymentService(AppDbContext db, PaymentGatewayResolver gatew
             !System.Text.RegularExpressions.Regex.IsMatch(key.Trim(), "^[A-Za-z0-9_.:-]+$"))
             throw new ApiException(400, "invalid_idempotency_key");
         key = key.Trim();
+        // Idempotency keys are scoped to the acting user: the stored key carries
+        // a "u{userId}:" prefix (column is 200 chars, client key <= 100), so one
+        // patient can never burn/replay another patient's key — the same client
+        // key from two accounts is two independent checkouts. Legacy rows stored
+        // before scoping are still honoured as replays, but only for the SAME
+        // appointment (which the caller already proved they own above).
+        var scopedKey = $"u{userId}:{key}";
         var gateway = gateways.Resolve();
         PaymentAttempt attempt;
         try
@@ -33,7 +40,9 @@ public sealed class PaymentService(AppDbContext db, PaymentGatewayResolver gatew
                 db.ChangeTracker.Clear();
                 var a = await db.WithDetails().SingleOrDefaultAsync(x => x.AppointmentID == appointmentId && x.Patient.OwnerUserID == userId, ct)
                     ?? throw new ApiException(404, "appointment_not_found");
-                var previous = await db.PaymentAttempts.SingleOrDefaultAsync(x => x.IdempotencyKey == key, ct);
+                var previous = await db.PaymentAttempts.SingleOrDefaultAsync(x => x.IdempotencyKey == scopedKey, ct)
+                    ?? await db.PaymentAttempts.SingleOrDefaultAsync(
+                        x => x.IdempotencyKey == key && x.AppointmentID == appointmentId, ct);
                 if (previous is not null)
                 {
                     // B-44: replay is scoped to this appointment/provider and amount.
@@ -90,7 +99,8 @@ public sealed class PaymentService(AppDbContext db, PaymentGatewayResolver gatew
                 if (amount <= 0) throw new ApiException(400, "invalid_payment_amount");
                 attempt = new PaymentAttempt
                 {
-                    AppointmentID = appointmentId, Provider = gateway.Provider, IdempotencyKey = key,
+                    AppointmentID = appointmentId, Provider = gateway.Provider, IdempotencyKey = scopedKey,
+                    ActorUserId = userId,
                     MerchantReference = $"EHG-{Guid.NewGuid():N}", AmountMinor = amount, Currency = f.Currency,
                     Purpose = deposit ? PaymentModels.BookingDeposit : PaymentModels.FullPayment,
                     CreatedAtUtc = now, UpdatedAtUtc = now, ExpiresAtUtc = a.HoldExpiresAt ?? now.AddMinutes(15)
@@ -115,7 +125,9 @@ public sealed class PaymentService(AppDbContext db, PaymentGatewayResolver gatew
             // Another independent request may have won the idempotency or active-obligation
             // uniqueness race. Resolve the committed row instead of leaking a 500.
             db.ChangeTracker.Clear();
-            var previous = await db.PaymentAttempts.SingleOrDefaultAsync(x => x.IdempotencyKey == key, ct);
+            var previous = await db.PaymentAttempts.SingleOrDefaultAsync(x => x.IdempotencyKey == scopedKey, ct)
+                ?? await db.PaymentAttempts.SingleOrDefaultAsync(
+                    x => x.IdempotencyKey == key && x.AppointmentID == appointmentId, ct);
             if (previous is not null)
             {
                 if (previous.AppointmentID != appointmentId || previous.Provider != gateway.Provider)

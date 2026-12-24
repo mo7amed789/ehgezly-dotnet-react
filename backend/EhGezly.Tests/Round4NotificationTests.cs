@@ -1,29 +1,30 @@
-using System.Text.Json;
-using EhGezly.Api.Dtos;
 using EhGezly.Api.Models;
 using EhGezly.Api.Services;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 using static EhGezly.Tests.TestKit;
 
 namespace EhGezly.Tests;
 
+/// <summary>Notifications are in-app only: there is no email/outbox anymore.</summary>
 public class Round4NotificationTests
 {
     [Fact]
-    public async Task InAppNotification_EnqueuesEmailIntentInSameSave()
+    public async Task Notify_CreatesInAppNotificationOnly()
     {
         using var t = new TestDb();
         Mapping.Notify(t.Db, PatientUserId, "Booking", "Booking reference 123");
         await t.Db.SaveChangesAsync();
-
-        var item = Assert.Single(t.Db.NotificationOutbox);
-        Assert.Equal("InAppNotification", item.EventType);
-        Assert.Equal("Pending", item.Status);
-        Assert.Contains("Booking reference 123", item.PayloadJson);
+        var item = Assert.Single(await t.Db.Notifications.ToListAsync());
+        Assert.Equal(PatientUserId, item.UserID);
+        Assert.Contains("Booking reference 123", item.Body);
     }
 
     [Fact]
-    public async Task NotificationIntent_RollsBackWithBusinessTransaction()
+    public async Task Notification_RollsBackWithBusinessTransaction()
     {
         using var t = new TestDb();
         await using (var tx = await t.Db.Database.BeginTransactionAsync())
@@ -33,56 +34,69 @@ public class Round4NotificationTests
             await tx.RollbackAsync();
         }
         t.Db.ChangeTracker.Clear();
-        Assert.Empty(t.Db.Notifications);
-        Assert.Empty(t.Db.NotificationOutbox);
+        Assert.Empty(await t.Db.Notifications.ToListAsync());
     }
 
     [Fact]
-    public async Task ExplicitDeduplicationKey_AllowsOnlyOneIntent()
+    public async Task NotificationOwnershipAndCursorPagination_AreScopedAndStable()
     {
-        using var t = new TestDb();
-        NotificationOutboxService.EnqueueEmail(t.Db, PatientUserId, "Payment", "generic_notification",
-            new { title = "Paid", body = "Payment reference 4" }, deduplicationKey: "payment:4");
-        NotificationOutboxService.EnqueueEmail(t.Db, PatientUserId, "Payment", "generic_notification",
-            new { title = "Paid", body = "Payment reference 4" }, deduplicationKey: "payment:4");
-        await t.Db.SaveChangesAsync();
-        Assert.Single(t.Db.NotificationOutbox);
+        using var file = new FileTestDb();
+        await using var db = file.NewContext();
+        for (var i = 0; i < 3; i++) db.Notifications.Add(new Notification { UserID = PatientUserId, Title = "Synthetic", Body = "Synthetic" });
+        var foreign = new Notification { UserID = AdminUserId, Title = "Synthetic", Body = "Synthetic" };
+        db.Notifications.Add(foreign);
+        await db.SaveChangesAsync();
+        var portal = As(new EhGezly.Api.Controllers.PortalController(db), PatientUserId, "Patient");
+        var first = await Result(await portal.Notifications(2));
+        Assert.Equal(2, first.Body!.Value.GetArrayLength());
+        var cursor = first.Body.Value[1].GetProperty("id").GetInt32();
+        var next = await Result(await portal.Notifications(2, cursor));
+        Assert.Equal(1, next.Body!.Value.GetArrayLength());
+        Assert.Equal(400, (await Result(await portal.Notifications(0))).Status);
+        Assert.Equal(404, (await Result(await portal.ReadOne(foreign.NotificationID))).Status);
+        await portal.ReadAll();
+        Assert.False(foreign.IsRead);
+        Assert.Equal(0, (await Result(await portal.UnreadCount())).Body!.Value.GetProperty("count").GetInt32());
     }
 
     [Fact]
-    public async Task PasswordResetOutbox_ContainsNoPlaintextToken()
+    public async Task AppointmentReminder_CreatesInAppNotificationOncePerOffset()
     {
-        using var t = new TestDb();
-        var (status, body) = await Result(await Auth(t.Db).ForgotPassword(
-            new ForgotPasswordDto { Email = "patient@ehgezly.local" }));
-        Assert.Equal(200, status);
-        var token = body!.Value.GetProperty("demo").GetProperty("token").GetString();
-        Assert.False(string.IsNullOrWhiteSpace(token));
-        var payload = Assert.Single(t.Db.NotificationOutbox).PayloadJson;
-        Assert.DoesNotContain(token, payload, StringComparison.Ordinal);
-        Assert.DoesNotContain("password", payload, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("issuedAtUtc", payload, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task EmailTemplate_EncodesDynamicValuesAndProvidesPlainText()
-    {
-        using var t = new TestDb();
-        t.Db.NotificationOutbox.Add(new NotificationOutbox
+        using var file = new FileTestDb();
+        var now = DateTime.UtcNow;
+        // Confirmed appointment ~23h ahead (inside the 24h reminder window).
+        var local = CairoTime.FromUtc(now.AddHours(23));
+        int appointmentId;
+        await using (var db = file.NewContext())
         {
-            RecipientUserID = PatientUserId,
-            EventType = "Test",
-            TemplateKey = "generic_notification",
-            Language = "en",
-            PayloadJson = JsonSerializer.Serialize(new { title = "<script>", body = "A & B" })
-        });
-        await t.Db.SaveChangesAsync();
-        var item = Assert.Single(t.Db.NotificationOutbox);
-        var rendered = await EmailTemplateRenderer.RenderAsync(t.Db, item,
-            new PasswordResetService(Config()), new EmailOptions { PublicBaseUrl = "https://example.test" },
-            CancellationToken.None);
-        Assert.NotNull(rendered.Message);
-        Assert.Contains("&lt;script&gt;", rendered.Message!.HtmlBody);
-        Assert.Contains("A & B", rendered.Message.TextBody);
+            var session = await db.DoctorSessions.FirstAsync();
+            var appointment = new Appointment
+            {
+                DoctorID = session.DoctorID, ClinicID = session.ClinicID,
+                PatientID = PatientSelfId, BookedByUserID = PatientUserId,
+                BookingStatusID = Lookup.Confirmed,
+                AppointmentDate = DateOnly.FromDateTime(local),
+                AppointmentTime = TimeOnly.FromDateTime(local),
+                DurationMinutes = 30, ConsultationPrice = 100, SessionID = session.SessionID
+            };
+            db.Appointments.Add(appointment);
+            await db.SaveChangesAsync();
+            appointmentId = appointment.AppointmentID;
+        }
+        var services = new ServiceCollection()
+            .AddDbContext<EhGezly.Api.Data.AppDbContext>(o => o.UseSqlite($"Data Source={file.Path}"))
+            .BuildServiceProvider();
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["BackgroundJobs"] = "true" }).Build();
+        var reminders = new AppointmentReminderService(
+            services.GetRequiredService<IServiceScopeFactory>(), config,
+            NullLogger<AppointmentReminderService>.Instance,
+            new TestUtcClock(new DateTimeOffset(now, TimeSpan.Zero)));
+        await reminders.RunOnceAsync();
+        await reminders.RunOnceAsync(); // deduped, no second copy
+        await using var check = file.NewContext();
+        var reminder = Assert.Single(await check.Notifications
+            .Where(n => n.RelatedAppointmentID == appointmentId).ToListAsync());
+        Assert.Equal(PatientUserId, reminder.UserID);
     }
 }

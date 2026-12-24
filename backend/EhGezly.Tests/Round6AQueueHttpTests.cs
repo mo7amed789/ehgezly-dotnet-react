@@ -67,7 +67,7 @@ public sealed class Round6AQueueHttpTests
     public async Task ActualHttp_QueueAuthorizationPrivacyAndLifecycle()
     {
         using var file = new FileTestDb();
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false);
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false);
         const string syntheticPassword = "Synthetic!12345";
 
         // A second receptionist scoped to clinic 2 only.

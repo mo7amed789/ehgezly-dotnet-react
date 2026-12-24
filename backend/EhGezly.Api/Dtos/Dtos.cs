@@ -8,23 +8,24 @@ public class RegisterDto
     [Required, EmailAddress, StringLength(254)] public string Email { get; set; } = "";
     [Required, StringLength(32, MinimumLength = 7)] public string Phone { get; set; } = "";
     [Required, StringLength(256, MinimumLength = 12)] public string Password { get; set; } = "";
+    // Arithmetic captcha from GET /api/auth/captcha. Optional in the DTO so
+    // DemoMode/test clients keep working; the server enforces it otherwise.
+    [StringLength(64)] public string? CaptchaId { get; set; }
+    [StringLength(16)] public string? CaptchaAnswer { get; set; }
 }
 
 public class LoginDto
 {
     [Required, EmailAddress, StringLength(254)] public string Email { get; set; } = "";
     [Required, StringLength(256)] public string Password { get; set; } = "";
+    [StringLength(64)] public string? CaptchaId { get; set; }
+    [StringLength(16)] public string? CaptchaAnswer { get; set; }
 }
 
 public class ChangePasswordDto
 {
     [Required, StringLength(256)] public string CurrentPassword { get; set; } = "";
     [Required, StringLength(256, MinimumLength = 12)] public string NewPassword { get; set; } = "";
-}
-
-public class VerifyEmailDto
-{
-    [Required, StringLength(512)] public string Token { get; set; } = "";
 }
 
 public class DemoLoginDto
@@ -35,7 +36,22 @@ public class DemoLoginDto
 public class FamilyMemberDto
 {
     [Required, StringLength(150, MinimumLength = 2)] public string FullName { get; set; } = "";
-    [Required, StringLength(20)] public string RelationshipType { get; set; } = ""; // Son | Daughter
+    // Son | Daughter | Father | Mother | Spouse | Brother | Sister (never Self: that is /api/me)
+    [Required, StringLength(20)] public string RelationshipType { get; set; } = "";
+    [StringLength(32)] public string? Phone { get; set; }
+}
+
+/// PUT /api/me: profile fields only. Email and roles are never changed through this DTO;
+/// unknown/extra JSON fields (email, roles, ...) are ignored by model binding.
+public class UpdateMeDto
+{
+    [Required, StringLength(150, MinimumLength = 2)] public string FullName { get; set; } = "";
+    [Required, StringLength(32, MinimumLength = 7)] public string Phone { get; set; } = "";
+}
+
+public class RevokeStrikeDto
+{
+    [Required, StringLength(300, MinimumLength = 3)] public string Reason { get; set; } = "";
 }
 
 public class BookDto
@@ -122,7 +138,10 @@ public class ReviewVisibilityDto
     public bool IsVisible { get; set; }
 }
 
-public class ForgotPasswordDto
+/// Public "forgot password" request. Always answered with the same generic
+/// 200; when the account exists the admins get an in-app notification and
+/// hand over a manual reset link. Nothing is emailed.
+public class PasswordResetRequestDto
 {
     [Required, EmailAddress, StringLength(254)] public string Email { get; set; } = "";
 }
@@ -136,8 +155,6 @@ public class ResetPasswordDto
 public class NotificationPreferenceDto
 {
     [Required, StringLength(5)] public string PreferredLanguage { get; set; } = "ar";
-    public bool EmailRemindersEnabled { get; set; } = true;
-    public bool EmailUpdatesEnabled { get; set; } = true;
 }
 
 public class StatusDto
@@ -163,6 +180,39 @@ public class ClinicDto
     [Required, StringLength(150, MinimumLength = 2)] public string Name { get; set; } = "";
     [Required, StringLength(500, MinimumLength = 3)] public string Address { get; set; } = "";
     [StringLength(32)] public string? Phone { get; set; }
+    [Required, EmailAddress, StringLength(254)] public string Email { get; set; } = "";
+}
+
+/// PUT /api/admin/doctors/{id}: same shape as creation minus identity fields (email/password
+/// are not editable here) and minus the clinic assignment (separate assignment endpoint).
+/// Fields are nullable so a partial PUT applies only what was sent.
+public class UpdateDoctorDto
+{
+    [StringLength(150, MinimumLength = 2)] public string? FullName { get; set; }
+    [StringLength(32, MinimumLength = 7)] public string? Phone { get; set; }
+    public int? SpecializationID { get; set; }
+    [StringLength(200)] public string? Subtitle { get; set; }
+    [StringLength(500)] public string? Achievement { get; set; }
+    [StringLength(10)] public string? PracticeStartDate { get; set; } // yyyy-MM-dd
+    [StringLength(500)] public string? PhotoUrl { get; set; }
+}
+
+/// PUT /api/admin/receptionists/{id}: identity fields (email/password) are not editable;
+/// ClinicID, when sent, moves the receptionist to that single clinic.
+public class UpdateReceptionistDto
+{
+    [StringLength(150, MinimumLength = 2)] public string? FullName { get; set; }
+    [StringLength(32, MinimumLength = 7)] public string? Phone { get; set; }
+    public int? ClinicID { get; set; }
+}
+
+/// PUT /api/admin/assignments/{doctorId}/{clinicId}: price/duration apply when sent;
+/// MaxPatientsPerDay is the full value (null clears the daily cap).
+public class UpdateAssignmentDto
+{
+    [Range(0, 100000)] public decimal? Price { get; set; }
+    [Range(5, 240)] public int? DurationMinutes { get; set; }
+    [Range(1, 500)] public int? MaxPatientsPerDay { get; set; }
 }
 
 public class SpecializationDto
@@ -191,12 +241,74 @@ public class AssignmentDto
     [Range(5, 240)] public int DurationMinutes { get; set; } = 30;
 }
 
-public class SessionDto
+/// Public doctor self-signup. Clinic fields are OPTIONAL information/shortcut:
+/// ClinicID (existing) or NewClinicName+NewClinicAddress, or neither — after
+/// approval the doctor adds their own clinic from their portal.
+// Class (not a positional record): validation attributes on a record
+// property throw InvalidOperationException during model validation, which
+// made every invite link validate as a 500 -> "invalid invite" screen.
+public class DoctorInviteValidateDto
 {
-    [Required] public int DoctorID { get; set; }
-    [Required] public int ClinicID { get; set; }
-    [Required, StringLength(10, MinimumLength = 10)] public string Date { get; set; } = "";        // yyyy-MM-dd
-    [Required, StringLength(5)] public string StartTime { get; set; } = "";   // HH:mm
-    [Required, StringLength(5)] public string EndTime { get; set; } = "";     // HH:mm
-    [Range(1, 500)] public int? MaxPatients { get; set; }
+    [Required, StringLength(200)] public string Token { get; set; } = "";
+}
+public class DoctorSignupDto
+{
+    [Required, StringLength(150, MinimumLength = 2)] public string FullName { get; set; } = "";
+    [Required, EmailAddress, StringLength(254)] public string Email { get; set; } = "";
+    [Required, StringLength(32, MinimumLength = 7)] public string Phone { get; set; } = "";
+    [Required, StringLength(256, MinimumLength = 12)] public string Password { get; set; } = "";
+    [Required] public int SpecializationID { get; set; }
+    [StringLength(100)] public string? LicenseNumber { get; set; }
+    [StringLength(1000)] public string? Bio { get; set; }
+    [Range(0, 70)] public int? ExperienceYears { get; set; }
+    public int? ClinicID { get; set; }
+    /// Secret invite token from the admin-generated link. Required: there is
+    /// no public doctor self-signup anymore.
+    [StringLength(200)] public string? InviteToken { get; set; }
+    [StringLength(150, MinimumLength = 2)] public string? NewClinicName { get; set; }
+    [StringLength(500, MinimumLength = 3)] public string? NewClinicAddress { get; set; }
+}
+
+/// Admin approval activates the account. Linking a clinic is an OPTIONAL shortcut
+/// (LinkClinic): by default the doctor adds their own clinic from their portal
+/// after activation. When LinkClinic is true, clinic may be overridden and
+/// price/duration/capacity are the assignment settings (defaults 300/30/no cap).
+/// Admin generates a secret one-time doctor invite link.
+public class CreateDoctorInviteDto
+{
+    [EmailAddress, StringLength(254)] public string? Email { get; set; }
+    [StringLength(150)] public string? Name { get; set; }
+    [Range(1, 30)] public int ExpiresInDays { get; set; } = 3;
+}
+
+public class ApproveDoctorDto
+{
+    public bool LinkClinic { get; set; }
+    public int? ClinicID { get; set; }
+    [Range(0, 100000)] public decimal Price { get; set; } = 300;
+    [Range(5, 240)] public int DurationMinutes { get; set; } = 30;
+    [Range(1, 500)] public int? MaxPatientsPerDay { get; set; }
+}
+
+public class RejectDoctorDto
+{
+    [Required, StringLength(500, MinimumLength = 3)] public string Reason { get; set; } = "";
+}
+
+/// Doctor adds/edits their OWN clinic from the doctor portal. WorkingDays uses
+/// .NET DayOfWeek (0=Sunday..6=Saturday); omitted = Saturday..Thursday.
+/// Start/End are HH:mm Cairo wall-clock; omitted = 17:00-22:00.
+public class MyClinicDto
+{
+    [Required, StringLength(150, MinimumLength = 2)] public string Name { get; set; } = "";
+    [Required, StringLength(500, MinimumLength = 3)] public string Address { get; set; } = "";
+    [StringLength(100)] public string? City { get; set; }
+    [StringLength(32)] public string? Phone { get; set; }
+    [EmailAddress, StringLength(254)] public string? Email { get; set; }
+    [Range(0, 100000)] public decimal Price { get; set; } = 300;
+    [Range(5, 240)] public int DurationMinutes { get; set; } = 30;
+    [Range(1, 500)] public int? MaxPatientsPerDay { get; set; }
+    [MaxLength(7)] public int[]? WorkingDays { get; set; }
+    [StringLength(5)] public string? StartTime { get; set; }
+    [StringLength(5)] public string? EndTime { get; set; }
 }

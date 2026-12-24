@@ -101,7 +101,7 @@ public static class TestKit
             ["Jwt:Key"] = "test-only-signing-key-for-ehg ezly-unit-tests-0123456789-abcdefghijklmnopqrstuvwxyz",
             ["Jwt:Issuer"] = "EhGezly",
             ["Jwt:Audience"] = "EhGezly",
-            ["DemoMode"] = "true",
+            ["DemoMode"] = "true", // Development+DemoMode also bypasses the captcha in direct-controller tests
             ["Demo:Password"] = DemoPassword
         }).Build();
 
@@ -146,6 +146,7 @@ public static class TestKit
     public static T WithHttp<T>(T controller) where T : ControllerBase
     {
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { RequestServices = TestServices } };
+        controller.HttpContext.Connection.RemoteIpAddress = System.Net.IPAddress.Loopback;
         controller.HttpContext.Request.Headers["X-EhGezly-Client"] = "web";
         controller.HttpContext.Request.Headers["X-Auth-Mode"] = "bearer";
         return controller;
@@ -207,7 +208,7 @@ public static class TestKit
         As(new AppointmentsController(db, null,
             new PaymentService(db, TestGateways(), TimeProvider.System)), userId, roles);
     public static PublicController Public(AppDbContext db) => WithHttp(new PublicController(db));
-    public static AuthController Auth(AppDbContext db) => WithHttp(new AuthController(db, Config()));
+    public static AuthController Auth(AppDbContext db) => WithHttp(new AuthController(db, Config(), new TestHostEnvironment()));
     public static AdminController Admin(AppDbContext db) => As(new AdminController(db), AdminUserId, "PlatformAdmin");
     public static AdminExtrasController AdminExtras(AppDbContext db) =>
         As(new AdminExtrasController(db), AdminUserId, "PlatformAdmin");

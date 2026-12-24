@@ -40,9 +40,6 @@ public sealed class ProductionStage1Tests
             ["Jwt:Audience"] = "EhGezly",
             ["Payments:Provider"] = "Simulated",
             ["Payments:OnlineEnabled"] = "false",
-            ["Email:Enabled"] = "false",
-            ["Email:Provider"] = "Disabled",
-            ["Email:PublicBaseUrl"] = "https://app.example.test",
             ["Cors:AllowedOrigins:0"] = "https://app.example.test",
             ["ForwardedHeaders:KnownProxies:0"] = "127.0.0.1",
             ["ForwardedHeaders:ForwardLimit"] = "1",
@@ -87,33 +84,6 @@ public sealed class ProductionStage1Tests
             await ExpectFailure(new() { ["Jwt:Key"] = new string('a', 48) }, "Jwt:Key");
             await ExpectFailure(new() { ["Payments:OnlineEnabled"] = "true" }, "simulated provider");
             await ExpectFailure(new() { ["DemoMode"] = "true" }, "DemoMode=true is not allowed");
-            await ExpectFailure(new() { ["Email:PublicBaseUrl"] = "http://app.example.test" }, "Email:PublicBaseUrl");
-            await ExpectFailure(new() { ["Email:PublicBaseUrl"] = "https://localhost" }, "Email:PublicBaseUrl");
-            await ExpectFailure(new() { ["Email:Provider"] = "Capture" }, "Email:Provider=Capture");
-            await ExpectFailure(new()
-            {
-                ["Email:Enabled"] = "true", ["Email:Provider"] = "Smtp",
-                ["Email:ActivationUtc"] = "2020-01-01T00:00:00Z", ["Email:SmtpHost"] = "",
-                ["Email:SmtpPort"] = "587", ["Email:UseTls"] = "true",
-                ["Email:FromAddress"] = "no-reply@example.test"
-            }, "Enabled SMTP delivery requires");
-            await ExpectFailure(new()
-            {
-                ["Email:Enabled"] = "true", ["Email:Provider"] = "Smtp",
-                ["Email:ActivationUtc"] = "2020-01-01T00:00:00Z", ["Email:SmtpHost"] = "smtp.example.test",
-                ["Email:SmtpUsername"] = "REPLACE_ME", ["Email:SmtpPassword"] = "REPLACE_ME_LONG_PASSWORD_1234",
-                ["Email:SmtpPort"] = "587", ["Email:UseTls"] = "true",
-                ["Email:FromAddress"] = "no-reply@example.test"
-            }, "Enabled SMTP delivery requires");
-            await ExpectFailure(new()
-            {
-                ["Email:Enabled"] = "true", ["Email:Provider"] = "Smtp",
-                ["Email:ActivationUtc"] = "2020-01-01T00:00:00Z", ["Email:SmtpHost"] = "smtp.example.test",
-                ["Email:SmtpUsername"] = "smtp-user", ["Email:SmtpPassword"] = "smtp-secret-value-12345",
-                ["Email:SmtpPort"] = "587", ["Email:UseTls"] = "false",
-                ["Email:FromAddress"] = "no-reply@example.test"
-            }, "Enabled SMTP delivery requires");
-
             // Pending migrations on an existing empty SQLite file must fail fast.
             var emptyDb = Path.Combine(Path.GetTempPath(), $"ehgezly-prod-pending-{Guid.NewGuid():N}.db");
             try
@@ -197,7 +167,7 @@ public sealed class ProductionStage1Tests
                 var auth = TestKit.WithHttp(new EhGezly.Api.Controllers.AuthController(context,
                     new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
                     {
-                        ["Jwt:Key"] = StrongProdJwt
+                        ["Jwt:Key"] = StrongProdJwt, ["Captcha:Enabled"] = "false" // direct-controller test gate
                     }).Build()));
                 var result = await auth.Login(new EhGezly.Api.Dtos.LoginDto { Email = "admin@example.test", Password = strongPassword });
                 var (status, body) = await TestKit.Result(result);
@@ -248,7 +218,7 @@ public sealed class ProductionStage1Tests
     {
         using var file = new FileTestDb();
         var capture = new CapturingLoggerProvider();
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false,
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false,
             configureServices: services => services.AddSingleton<ILoggerProvider>(capture));
         var log = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Stage1Probe");
         log.LogWarning("stage1-log-probe-visible");

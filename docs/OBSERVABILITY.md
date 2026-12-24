@@ -31,8 +31,10 @@ Rules:
 - Levels: `Information` default, ASP.NET Core/EF Core `Warning` (see
   `deploy/appsettings.Production.example.json`). Raise verbosity only briefly
   during an incident and revert — verbose logs increase PII/secret exposure risk.
-- Never log: JWTs/cookies, `access_token`/reset/pairing tokens, passwords, SMTP
-  credentials, clinical note/case/follow-up text, or email bodies. Proxy
+- Never log: JWTs/cookies, `access_token`/reset/pairing tokens, passwords,
+  clinical note/case/follow-up text, or notification bodies. (No email/SMTP
+  exists in the product; notifications are in-app only and password-reset
+  links are issued manually by reception/admin.) Proxy
   templates log `$uri` without query strings (nginx) or filter token query
   values and `Authorization`/`Cookie` headers (Caddy) — keep that redaction.
 - Correlation: sanitized Production errors carry a `correlationId`; quote it in

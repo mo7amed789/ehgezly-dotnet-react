@@ -57,6 +57,12 @@ public sealed class PaymentAttempt
     public DateTime ExpiresAtUtc { get; set; }
     public DateTime? CompletedAtUtc { get; set; }
     public string? FailureCode { get; set; }
+    /// Acting user who created the checkout (idempotency keys stay scoped by
+    /// the stored u{userId}: prefix; this column makes ownership explicit).
+    public int? ActorUserId { get; set; }
+    /// Admin reason recorded when a RequiresReconciliation attempt is resolved.
+    public string? ResolveReason { get; set; }
+    public int? ResolvedByUserId { get; set; }
 }
 
 /// <summary>Normalized trusted event metadata only; never unrestricted provider payloads.</summary>
@@ -95,4 +101,6 @@ public sealed class PaymentRefundRequest
     /// "reserved, never sent" from "sent, outcome unknown".</summary>
     public DateTime? GatewayRequestSentAtUtc { get; set; }
     public DateTime? CompletedAtUtc { get; set; }
+    /// Acting admin who requested the refund (see PaymentAttempt.ActorUserId).
+    public int? ActorUserId { get; set; }
 }

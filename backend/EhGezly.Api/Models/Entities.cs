@@ -69,8 +69,8 @@ public class User
     public int? GenderID { get; set; }
     public Gender? Gender { get; set; }
     public bool IsActive { get; set; } = true;
-    public bool EmailConfirmed { get; set; }
-    public DateTime? EmailVerificationIssuedAtUtc { get; set; }
+    // Email is only an account identifier: there is no email sending or
+    // email confirmation in this product (manual reset links instead).
     // Auth hardening (fix round): security stamp embedded in JWTs (sst claim) so password/role/
     // deactivation changes revoke outstanding tokens; lockout counters; normalized unique keys.
     public string SecurityStamp { get; set; } = Guid.NewGuid().ToString("N");
@@ -80,7 +80,9 @@ public class User
     public string NormalizedEmail { get; set; } = "";
     public string NormalizedPhone { get; set; } = "";
     public bool PhoneConfirmed { get; set; }
-    public DateTime? PasswordResetIssuedAtUtc { get; set; }
+    // Last public "forgot password" request that notified the admins;
+    // only an anti-flood cooldown marker, never a token.
+    public DateTime? PasswordResetRequestedAtUtc { get; set; }
     public DateTime? LastLoginAt { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime? UpdatedAt { get; set; }
@@ -108,9 +110,45 @@ public class Doctor
     public DateOnly? PracticeStartDate { get; set; }
     public string? PhotoUrl { get; set; }
     public bool IsActive { get; set; } = true;
+    // Self-signup approval flow: existing/admin-created doctors are Approved;
+    // public applicants start PendingApproval with user+doctor inactive.
+    public string ApprovalStatus { get; set; } = DoctorApprovalStatuses.Approved;
+    public string? LicenseNumber { get; set; }
+    public string? Bio { get; set; }
+    public int? ExperienceYears { get; set; }
+    public int? RequestedClinicID { get; set; }
+    public string? RequestedClinicName { get; set; }
+    public string? RequestedClinicAddress { get; set; }
+    public string? RejectionReason { get; set; }
+    public DateTime? ReviewedAtUtc { get; set; }
+    public int? ReviewedByUserID { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime? UpdatedAt { get; set; }
     public List<DoctorClinic> DoctorClinics { get; set; } = new();
+}
+
+/// Secret one-time invite link for a doctor to create their own account.
+/// Only the SHA-256 hash of the token is stored; the raw token is shown to
+/// the admin exactly once at generation time.
+public class DoctorInvite
+{
+    public int DoctorInviteID { get; set; }
+    public string TokenHash { get; set; } = "";
+    public string? InvitedEmail { get; set; }
+    public string? InvitedName { get; set; }
+    public DateTime ExpiresAtUtc { get; set; }
+    public DateTime? UsedAtUtc { get; set; }
+    public int? UsedByDoctorID { get; set; }
+    public DateTime? RevokedAtUtc { get; set; }
+    public int CreatedByUserID { get; set; }
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public static class DoctorApprovalStatuses
+{
+    public const string Approved = "Approved";
+    public const string PendingApproval = "PendingApproval";
+    public const string Rejected = "Rejected";
 }
 
 public class Patient
@@ -122,7 +160,7 @@ public class Patient
     public DateOnly? DateOfBirth { get; set; }
     public int? GenderID { get; set; }
     public Gender? Gender { get; set; }
-    public string? RelationshipType { get; set; } // Self/Son/Daughter/Father/Mother/Spouse/Other
+    public string? RelationshipType { get; set; } // Self/Son/Daughter/Father/Mother/Spouse/Brother/Sister/Other
     public string? Phone { get; set; }
     public bool IsActive { get; set; } = true;
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
@@ -145,8 +183,13 @@ public class Clinic
     public int ClinicID { get; set; }
     public string Name { get; set; } = "";
     public string Address { get; set; } = "";
+    public string? City { get; set; }
     public string? Phone { get; set; }
     public string? Email { get; set; }
+    // Doctor who added this clinic from their own portal (null = admin/seed created).
+    // Only the creator (or the sole linked doctor) may edit the clinic's public details.
+    public int? CreatedByDoctorID { get; set; }
+    public Doctor? CreatedByDoctor { get; set; }
     public bool IsActive { get; set; } = true;
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime? UpdatedAt { get; set; }
@@ -216,6 +259,10 @@ public class DoctorSession
     public DoctorClinic DoctorClinic { get; set; } = null!;
     public int? ScheduleID { get; set; }
     public DoctorSchedule? Schedule { get; set; }
+    // Set when generated from an extra-shift exception, so deleting that
+    // exception removes/closes this session instead of orphaning it.
+    public int? SourceExceptionID { get; set; }
+    public DoctorScheduleException? SourceException { get; set; }
     public DateOnly SessionDate { get; set; }
     public TimeOnly StartTime { get; set; }
     public TimeOnly EndTime { get; set; }
@@ -224,6 +271,8 @@ public class DoctorSession
     /// <summary>False when the generating schedule/exception no longer offers this session
     /// (kept for existing bookings/history, closed to new bookings).</summary>
     public bool IsBookable { get; set; } = true;
+    /// <summary>Set when admin closes the session; schedule sync must never reopen it.</summary>
+    public DateTime? ClosedByAdminAtUtc { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime? UpdatedAt { get; set; }
     public SessionQueue? Queue { get; set; }
@@ -533,11 +582,53 @@ public class Appointment
     public long Version { get; set; } = 1;
     public string? VisitReason { get; set; }
     public string? Notes { get; set; }
+    // No-show protection (attendance confirmation): deadline is a booking-time snapshot
+    // (appointment start UTC - DeadlineHoursBefore). Null deadline = exempt / implicitly
+    // confirmed (booked inside the deadline window, walk-in without an owner account, or
+    // protection disabled at booking time). No new booking status is introduced.
+    public DateTime? AttendanceConfirmedAtUtc { get; set; }
+    public int? AttendanceConfirmedByUserID { get; set; }
+    public DateTime? AttendanceConfirmationDeadlineUtc { get; set; }
+    public DateTime? AttendanceConfirmationPromptedAtUtc { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime? UpdatedAt { get; set; }
     public List<Payment> Payments { get; set; } = new();
     public AppointmentFinancialTerms? FinancialTerms { get; set; }
     public Review? Review { get; set; }
+}
+
+public static class NoShowStrikeKinds
+{
+    public const string LateCancel = "LateCancel";
+    public const string AutoCancelUnconfirmed = "AutoCancelUnconfirmed";
+    public const string NoShow = "NoShow";
+    public const string QueueNoShow = "QueueNoShow";
+    public const string AutoNoShow = "AutoNoShow";
+    public static readonly string[] All = { LateCancel, AutoCancelUnconfirmed, NoShow, QueueNoShow, AutoNoShow };
+}
+
+/// <summary>
+/// Append-only no-show strike ledger. One row per appointment (unique AppointmentID is the
+/// anti-double-count guard); points land on the patient OWNER account, never on BookedBy.
+/// Rows are never edited except the revocation triple (RevokedAtUtc/By/Reason) written once
+/// by a PlatformAdmin; expiry is evaluated from ExpiresAtUtc, rows are not deleted.
+/// </summary>
+public sealed class NoShowStrike
+{
+    public int Id { get; set; }
+    public int UserID { get; set; }       // patient owner account carrying the points
+    public User User { get; set; } = null!;
+    public int PatientID { get; set; }
+    public Patient Patient { get; set; } = null!;
+    public int AppointmentID { get; set; }
+    public Appointment Appointment { get; set; } = null!;
+    public string Kind { get; set; } = "";
+    public int Points { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public DateTime ExpiresAtUtc { get; set; }
+    public DateTime? RevokedAtUtc { get; set; }
+    public int? RevokedByUserID { get; set; }
+    public string? RevokeReason { get; set; }
 }
 
 public class Payment
@@ -597,35 +688,31 @@ public class Notification
     public DateTime? ReadAt { get; set; }
     public int? RelatedAppointmentID { get; set; }
     public Appointment? RelatedAppointment { get; set; }
+    /// Stable event occurrence key (e.g. session-change:{sessionId}:{state});
+    /// with the filtered unique index it makes shrink/close notifications
+    /// exactly-once per user+appointment+event. Null for ordinary notices.
+    public string? EventKey { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 }
 
 /// <summary>
-/// Durable intent to deliver a notification outside the business transaction. The payload is
-/// deliberately small and sanitized; password reset rows contain only a user id and expiry, never
-/// a plaintext reset token.
+/// Secret one-time password-reset link generated manually by a PlatformAdmin
+/// (for any non-admin account) or a Receptionist (for a patient of their
+/// clinics) and handed to the user personally. Only the SHA-256 hash of the
+/// 32-byte random token is stored; the raw link is returned exactly once at
+/// generation time. Generating a new link revokes older live ones.
 /// </summary>
-public class NotificationOutbox
+public class PasswordResetLink
 {
-    public long Id { get; set; }
-    public string EventType { get; set; } = "";
-    public string Channel { get; set; } = "Email";
-    public int? RecipientUserID { get; set; }
-    public User? RecipientUser { get; set; }
-    public string TemplateKey { get; set; } = "";
-    public string Language { get; set; } = "ar";
-    public string PayloadJson { get; set; } = "{}";
-    public string? DeduplicationKey { get; set; }
-    public string Status { get; set; } = "Pending";
+    public int PasswordResetLinkID { get; set; }
+    public int UserID { get; set; }
+    public User User { get; set; } = null!;
+    public string TokenHash { get; set; } = "";
+    public DateTime ExpiresAtUtc { get; set; }
+    public DateTime? UsedAtUtc { get; set; }
+    public DateTime? RevokedAtUtc { get; set; }
+    public int CreatedByUserID { get; set; }
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
-    public DateTime AvailableAtUtc { get; set; } = DateTime.UtcNow;
-    public int AttemptCount { get; set; }
-    public DateTime? LastAttemptAtUtc { get; set; }
-    public DateTime? LeaseExpiresAtUtc { get; set; }
-    public string? LeaseId { get; set; }
-    public DateTime? SentAtUtc { get; set; }
-    public string? LastErrorCode { get; set; }
-    public string? CorrelationId { get; set; }
 }
 
 /// <summary>Per-user optional notification settings. Missing rows use the documented defaults.</summary>
@@ -634,8 +721,6 @@ public class NotificationPreference
     public int UserID { get; set; }
     public User User { get; set; } = null!;
     public string PreferredLanguage { get; set; } = "ar";
-    public bool EmailRemindersEnabled { get; set; } = true;
-    public bool EmailUpdatesEnabled { get; set; } = true;
 }
 
 public class AppointmentStatusHistory

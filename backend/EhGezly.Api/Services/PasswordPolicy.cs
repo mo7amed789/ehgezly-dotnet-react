@@ -45,6 +45,8 @@ public static partial class PasswordPolicy
         // Denylist roots with trivial suffixes (digits / !@#) are still common.
         var root = TrailingJunk().Replace(lower, "");
         if (root.Length >= 6 && Denied.Contains(root)) return "password_too_common";
+        // Denied root embedded anywhere (Password123!abcd) is still common.
+        if (Denied.Any(d => d.Length >= 8 && lower.Contains(d))) return "password_too_common";
         if (password.Distinct().Count() < 5) return "password_too_simple";
         if (IsSequence(lower)) return "password_too_simple";
         if (!string.IsNullOrWhiteSpace(email))

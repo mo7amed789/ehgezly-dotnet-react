@@ -454,7 +454,7 @@ public sealed class Round6AQueueTests
     }
 
     [Fact]
-    public async Task WaitEstimate_StaffSnapshotAddsEstimateWithoutPatientPiiOrFinancialFields()
+    public async Task WaitEstimate_StaffSnapshotAddsEstimateAndPatientNameWithoutPhoneOrFinancialFields()
     {
         using var file = new FileTestDb();
         await using var db = file.NewContext();
@@ -479,9 +479,11 @@ public sealed class Round6AQueueTests
         Assert.Equal(2, entries.Count);
         foreach (var entry in entries)
         {
+            // Staff snapshot contract: patientName is shown to clinic staff; phone and
+            // financial fields stay out (the TV display snapshot remains nameless).
             Assert.Equal(new[]
             {
-                "appointmentId", "id", "joinedAtUtc", "status", "ticketNumber", "waitEstimate"
+                "appointmentId", "id", "joinedAtUtc", "patientName", "status", "ticketNumber", "waitEstimate"
             }, PropertyNames(entry));
         }
         Assert.Equal(1, entries[0].GetProperty("ticketNumber").GetInt32());

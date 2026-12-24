@@ -616,7 +616,7 @@ public sealed class DoctorWorkspaceTests
             const string round6E = "20261222111050_Round6EDisplayAuth";
             await db.GetService<IMigrator>().MigrateAsync(round6E);
             var pending = await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true);
-            Assert.Equal(new[] { "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement", "20261223092546_Round8FixAllHardening" }, pending);
+            Assert.Equal(new[] { "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement", "20261223092546_Round8FixAllHardening", "20261223194822_NoShowProtectionAndFlowCompletion", "20261223201321_DoctorSelfSignupApproval", "20261224050649_DoctorOwnClinic", "20261224053140_DoctorInvitesAndSessionSource", "20261224070000_SecurityReviewSessionClose", "20261224080000_RemoveEmailManualPasswordReset", "20261224090000_MergeFkOwnershipEventKey" }, pending);
             Assert.Empty(await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true));
             var applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
             Assert.Contains("20261222155125_Round7ADoctorWorkspace", applied);
@@ -658,7 +658,7 @@ public sealed class DoctorWorkspaceTests
             appointmentId = appointment.AppointmentID;
         }
 
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false,
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false,
             configureServices: services => services.AddLogging(b => b.AddProvider(capture)));
         var patientToken = await host.LoginAsync("patient@ehgezly.local");
         var receptionToken = await host.LoginAsync("reception@ehgezly.local");

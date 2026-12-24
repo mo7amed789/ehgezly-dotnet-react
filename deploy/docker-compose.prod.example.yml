@@ -52,7 +52,7 @@ services:
         max-file: "5"
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
-    # Secrets (Jwt__Key, SMTP, bootstrap) live ONLY in this env_file — never in
+    # Secrets (Jwt__Key, bootstrap) live ONLY in this env_file — never in
     # this compose file or shell history. NOTE: env_file values DO appear in
     # `docker compose config` output and `docker inspect` (that is how env vars
     # work), so restrict who can run Docker/compose on this host, never paste
@@ -71,9 +71,7 @@ services:
       Payments__Provider: None
       Payments__OnlineEnabled: "false"
       Payments__AllowSimulatedOutsideDevelopment: "false"
-      Email__Enabled: "false"
-      Email__Provider: Disabled
-      Email__PublicBaseUrl: https://app.example.invalid
+      Captcha__Enabled: "true"
       Jwt__Issuer: EhGezly
       Jwt__Audience: EhGezly
       Jwt__LifetimeMinutes: "120"

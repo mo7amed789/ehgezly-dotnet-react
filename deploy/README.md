@@ -46,7 +46,7 @@ docker compose -f docker-compose.prod.yml build
 
 # 2) Migrate the (possibly empty) volume — one-shot profile service.
 #    Starts the API with MigrateOnStartup=true, waits for /api/health/ready,
-#    stops it, exits 0 only when all 9 migrations are current.
+#    stops it, exits 0 only when all 16 migrations are current.
 #    On an EXISTING database: take + verify an encrypted off-host backup
 #    first (section C) and stop the api service before migrating.
 docker compose -f docker-compose.prod.yml --profile migrate run --rm migrate
@@ -224,9 +224,9 @@ powershell -ExecutionPolicy Bypass -File scripts\restore-drill.ps1 `
 
 The artifact is `.db.enc` (encrypted) and the passphrase must be in the
 environment — the drill decrypts to a temp copy only. A backup with only
-the 8 migrations through Round 7B can pass the drill's probes, but the
-current app will refuse it as pending Round 8 until migrated; a production
-restore target should carry all 9 migrations. Real restore: stop the
+older migrations (through Round 7B) can pass the drill's probes, but the
+current app will refuse them as pending later migrations until migrated; a
+production restore target should carry all 16 migrations. Real restore: stop the
 service, preserve the failed DB, verify hash, restore DB **and** keys to a
 new path, drill, then switch paths and start (runbook §7). Never restore
 over a running database or overwrite the only backup.

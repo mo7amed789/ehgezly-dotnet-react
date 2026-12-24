@@ -86,12 +86,14 @@ public static class FollowUpBooking
     /// </summary>
     public static async Task<Appointment> BookInTransactionAsync(AppDbContext db, TimeProvider clock,
         AuditService audit, CareFollowUp followUp, int sessionId, int startMinutes, int actorUserId,
-        string method = "Cash")
+        string method = "Cash", NoShowProtectionOptions? noShowOptions = null,
+        bool enforceNoShowGate = false)
     {
         var now = clock.GetUtcNow().UtcDateTime;
         var session = await BookingEngine.RequireFollowUpSessionAsync(db, followUp, sessionId, startMinutes);
         var appointment = await BookingEngine.BookCoreAsync(db, clock, sessionId, startMinutes,
-            followUp.PatientId, actorUserId);
+            followUp.PatientId, actorUserId, noShowOptions: noShowOptions,
+            enforceNoShowGate: enforceNoShowGate);
         var previous = followUp.Status;
         // B-35: the clinician's recommended due instant is immutable; DueAtUtc tracks
         // the booked instant. Backfill RecommendedDueAtUtc once from the original due.

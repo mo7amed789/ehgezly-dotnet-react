@@ -137,7 +137,7 @@ public sealed class Round6BQueueRealtimeTests
     public async Task ActualKestrel_StaffAndPatientUpdatesAreAuthorizedVersionedAndPrivate()
     {
         using var file = new FileTestDb();
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false);
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false);
         var (sessionId, appointment1) = await SeedConfirmedTodayAsync(host, PatientSelfId, 0);
         var (_, appointment2) = await SeedConfirmedTodayAsync(host, PatientSonId, 60);
         var patientToken = await host.LoginAsync("patient@ehgezly.local");
@@ -259,7 +259,7 @@ public sealed class Round6BQueueRealtimeTests
     public async Task ActualKestrel_SubscriptionsEnforceRoleClinicOwnershipAndActiveAccount()
     {
         using var file = new FileTestDb();
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false);
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false);
         var (sessionId, appointmentId) = await SeedConfirmedTodayAsync(host);
         await AddClinic2ReceptionistAsync(host, "clinic2-hub@example.test", "Synthetic!12345");
         var patientToken = await host.LoginAsync("patient@ehgezly.local");
@@ -484,7 +484,7 @@ public sealed class Round6BQueueRealtimeTests
     public async Task ActualKestrel_FailedOperationsDoNotBroadcast_AndPublisherFailureNeverBreaksHttp()
     {
         using var file = new FileTestDb();
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false,
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false,
             configureServices: services =>
                 services.AddSingleton<IQueueUpdatePublisher>(new ThrowingPublisher()));
         var (sessionId, appointmentId) = await SeedConfirmedTodayAsync(host);
@@ -514,7 +514,7 @@ public sealed class Round6BQueueRealtimeTests
     public async Task ActualKestrel_ReconnectReconcilesAuthoritativeSnapshot_AndInvalidOperationsStaySilent()
     {
         using var file = new FileTestDb();
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false);
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false);
         var (sessionId, appointmentId) = await SeedConfirmedTodayAsync(host);
         var patientToken = await host.LoginAsync("patient@ehgezly.local");
         var receptionToken = await host.LoginAsync("reception@ehgezly.local");

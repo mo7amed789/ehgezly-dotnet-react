@@ -101,7 +101,7 @@ public static class Pagination
     public static (int Skip, int Take) From(HttpContext http, int defaultTake = 100)
     {
         var q = http.Request.Query;
-        var skip = int.TryParse(q["skip"], out var s) ? Math.Max(0, s) : 0;
+        var skip = int.TryParse(q["skip"], out var s) ? Math.Clamp(s, 0, 100000) : 0;
         var take = int.TryParse(q["take"], out var t) ? t : defaultTake;
         take = Math.Clamp(take, 1, 500);
         return (skip, take);
@@ -136,7 +136,17 @@ public static class DbErrors
     public static bool IsUniqueViolation(Exception ex)
     {
         var (code, ext) = SqliteCodes(ex);
-        return code == 19 && ext is 2067 or 1555; // CONSTRAINT_UNIQUE / PRIMARYKEY
+        if (code != 19) return false;
+        if (ext is 2067 or 1555) return true; // unique index / primary key
+        // 1811 is RAISE(ABORT) from ANY trigger (overlap guards, append-only
+        // guards, injected audit failures...). Only the overlap guards are a
+        // booking conflict; other aborts must surface as real failures, never
+        // be swallowed as a 409 (that hid audit-insert failures).
+        if (ext != 1811) return false;
+        for (Exception? e = ex; e is not null; e = e.InnerException)
+            if (e.Message.Contains("appointment_overlap", StringComparison.Ordinal))
+                return true;
+        return false;
     }
 
     public static bool IsConstraintViolation(Exception ex) => SqliteCodes(ex).Code == 19;

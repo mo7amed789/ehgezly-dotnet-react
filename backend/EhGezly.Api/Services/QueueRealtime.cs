@@ -314,6 +314,7 @@ public static class QueueRealtimePayloads
             .SingleOrDefaultAsync(x => x.DoctorSessionId == sessionId, ct);
         if (queue is null) return null;
         var entries = await db.QueueEntries.AsNoTracking().Include(x => x.Appointment)
+            .ThenInclude(x => x.Patient)
             .Where(x => x.SessionQueueId == queue.Id).ToListAsync(ct);
         var ordered = entries.OrderBy(x => x.TicketNumber).ToList();
         var current = entries.FirstOrDefault(x => x.Status == ClinicQueueStates.InConsultation)
@@ -332,7 +333,8 @@ public static class QueueRealtimePayloads
             entries = ordered.Select(x => new
             {
                 id = x.Id, ticketNumber = x.TicketNumber, status = x.Status,
-                appointmentId = x.AppointmentId, joinedAtUtc = x.JoinedAtUtc
+                appointmentId = x.AppointmentId, patientName = x.Appointment.Patient.FullName,
+                joinedAtUtc = x.JoinedAtUtc
             }).ToArray()
         };
 

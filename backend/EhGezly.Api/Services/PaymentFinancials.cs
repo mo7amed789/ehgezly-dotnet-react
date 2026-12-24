@@ -128,6 +128,12 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
             !System.Text.RegularExpressions.Regex.IsMatch(key, "^[A-Za-z0-9_.:-]+$"))
             throw new ApiException(400, "invalid_idempotency_key");
         if (reason is { Length: > 300 }) throw new ApiException(400, "invalid_refund_reason");
+        // Idempotency keys are scoped to the acting admin (stored "u{userId}:"
+        // prefix; columns are 200 chars, client key <= 100): one admin cannot
+        // burn/replay another admin's key. Legacy unscoped rows still replay,
+        // but only for the same payment (and, for completed refunds, the same
+        // creating admin when recorded).
+        var scopedKey = $"u{actorUserId}:{key}";
         var amountMinor = Money.Minor(amount);
         if (amountMinor <= 0) throw new ApiException(400, "invalid_refund_amount");
 
@@ -142,7 +148,10 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
                 .ExecuteUpdateAsync(x => x.SetProperty(p => p.UpdatedAt, clock.GetUtcNow().UtcDateTime), ct);
             {
                 var completed = await db.PaymentRefunds.AsNoTracking()
-                    .SingleOrDefaultAsync(x => x.IdempotencyKey == key, ct);
+                    .SingleOrDefaultAsync(x => x.IdempotencyKey == scopedKey, ct)
+                    ?? await db.PaymentRefunds.AsNoTracking().SingleOrDefaultAsync(
+                        x => x.IdempotencyKey == key && x.PaymentID == paymentId &&
+                             (x.CreatedByUserID == null || x.CreatedByUserID == actorUserId), ct);
                 if (completed is not null)
                 {
                     if (completed.PaymentID != paymentId || Money.Minor(completed.Amount) != amountMinor ||
@@ -153,7 +162,9 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
                     return new(replayPayment, true);
                 }
 
-                request = await db.PaymentRefundRequests.SingleOrDefaultAsync(x => x.IdempotencyKey == key, ct)
+                request = await db.PaymentRefundRequests.SingleOrDefaultAsync(x => x.IdempotencyKey == scopedKey, ct)
+                    ?? await db.PaymentRefundRequests.SingleOrDefaultAsync(
+                        x => x.IdempotencyKey == key && x.PaymentID == paymentId, ct)
                     ?? new PaymentRefundRequest();
                 if (request.Id != 0 && (request.PaymentID != paymentId || request.AmountMinor != amountMinor))
                     throw new ApiException(409, "refund_idempotency_conflict");
@@ -182,7 +193,8 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
                     .OrderByDescending(x => x.Id).Select(x => x.Provider).FirstOrDefaultAsync(ct);
                 request.Provider = payment.PaymentMethodID == Lookup.MethodCash
                     ? "InternalCash" : captureProvider ?? gateways.Resolve().Provider;
-                request.IdempotencyKey = key;
+                request.IdempotencyKey = scopedKey;
+                request.ActorUserId = actorUserId;
                 request.AmountMinor = amountMinor;
                 request.Currency = "EGP";
                 request.Status = "RefundPending";
@@ -244,7 +256,7 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
             }
         }
 
-        // Preserve a confirmed provider outcome independently of local ledger/audit/outbox
+        // Preserve a confirmed provider outcome independently of local ledger/audit/notification
         // finalization. A retry uses this exact evidence, never a new external refund request.
         if (result.Status == "Refunded" && !string.IsNullOrWhiteSpace(result.RefundReference) &&
             result.RefundReference.Length <= 160 &&
@@ -304,13 +316,13 @@ public sealed class PaymentRefundService(AppDbContext db, PaymentGatewayResolver
         {
             PaymentID = finalPayment.PaymentID,
             Amount = Money.Major(request.AmountMinor),
-            IdempotencyKey = key,
+            IdempotencyKey = scopedKey,
             CreatedByUserID = actorUserId,
             Reason = reason?.Trim(),
             CreatedAt = clock.GetUtcNow().UtcDateTime
         };
         db.PaymentRefunds.Add(refund);
-        // N-04: keyed by the refund request, so each partial refund emails once
+        // N-04: keyed by the refund request, so each partial refund notifies once
         // (even for a repeated amount) and a finalize retry dedupes.
         Mapping.Notify(db, finalPayment.Appointment.Patient.OwnerUserID, "تم استرداد مبلغ",
             $"تم استرداد {refund.Amount:0.##} ج.م من دفعة حجزك رقم {finalPayment.AppointmentID}.", finalPayment.AppointmentID,

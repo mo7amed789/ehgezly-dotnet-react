@@ -3,7 +3,9 @@
 > **Recorded run — historical.** Results below are from one past disposable run and may
 > predate later fixes (including the `tempRemoved: false` cleanup artifact, since fixed).
 > Rerun `node scripts/production-dry-run.mjs --write-doc` to refresh; without the flag the
-> script prints results and does not overwrite this file.
+> script prints results and does not overwrite this file. The SMTP/email sections
+> below are historical: email/SMTP was removed by product decision on 2026-12-24
+> (manual one-time reset links instead); the current script checks that flow.
 
 Recorded at 2026-12-23T06:33:34.839Z. Isolated disposable SQLite database and loopback-only SMTP; published Release output on 127.0.0.1:5090. No external service, live DB, or real message was used.
 

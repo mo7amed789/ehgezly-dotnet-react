@@ -45,6 +45,7 @@ app.example.invalid {
 					delete access_token
 					delete token
 					delete code
+					delete doctorInvite
 				}
 			}
 		}

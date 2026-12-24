@@ -56,7 +56,7 @@ and contain no live secrets:
 | `docs/INDEX.md` / `docs/OBSERVABILITY.md` | Current-vs-historical doc index; health/log/alert guide |
 | `Dockerfile` | Multi-stage frontend + .NET 10 Release image, non-root runtime |
 
-Never commit a filled environment file, `Jwt:Key`, SMTP credentials, bootstrap password, or
+Never commit a filled environment file, `Jwt:Key`, bootstrap password, or
 database file. `.gitignore`/`.dockerignore` exclude DB/WAL/SHM, `data-protection-keys/`,
 `node_modules`, `bin/obj`, built `wwwroot`, `work/`, and `preview-ehgezly.html`; before
 zipping or sharing any tree run
@@ -98,10 +98,12 @@ Production startup refuses to run when any of these is unsafe:
   demo password exists anywhere in the repo. `/api/auth/demo` returns 404 otherwise.
 - `Payments:OnlineEnabled=true` with `Payments:Provider=Simulated` (or a provider that is not a
   real configured integration).
-- `Email:Provider=Capture` outside Development, `Email:PublicBaseUrl` is not an absolute HTTPS
-  URL with a non-local host, or enabled SMTP has missing/invalid host, port, FromAddress,
-  credentials, placeholder secrets, missing activation boundary, or TLS disabled for a
-  non-loopback host.
+- (No email/SMTP configuration exists any more — removed by product decision.
+  There is no email verification, no emailed password reset and no email
+  reminders; notifications are in-app only, and password recovery uses a
+  secret one-time link issued by reception/admin, see below. Any legacy
+  `Email:*` settings in an old environment file are dead config and should
+  be deleted.)
 - Pending EF Core migrations when `Database:MigrateOnStartup=false` (the Production default).
 - Legacy database with tables but no migration history is never baselined blindly.
 
@@ -128,7 +130,7 @@ Production startup refuses to run when any of these is unsafe:
 - **Error responses:** unhandled Production errors return sanitized JSON
   `{"error":"internal_error","correlationId":"..."}` with no stack traces, SQL, file paths or
   secrets.
-- **Rate limits:** `auth` policy on login, registration, forgot-password, reset-password and
+- **Rate limits:** `auth` policy on login, registration, captcha, password-reset request/reset and
   display pairing/session endpoints; `public-contact` on contact submissions. Rejections return
   429 `{"error":"rate_limited"}` and create one sanitized audit row per IP/endpoint/minute.
 - **Body size:** Kestrel `MaxRequestBodySize` is 2 MB; proxy templates also cap at 2 MB.
@@ -147,28 +149,32 @@ Production startup refuses to run when any of these is unsafe:
   password (min 12) and must change it at first login; until then only `/api/me`,
   `/api/auth/change-password`, and `/api/auth/logout` are reachable
   (`403 {"error":"password_change_required"}` otherwise).
-- **Password policy / lockout:** min 12 / max 256, offline common-password denylist;
-  5 consecutive login failures lock the account for 15 minutes (429). Password-reset
-  links carry the token in the URL fragment (`#token=`), never the query string;
-  `PasswordReset:Key` may be set separately, otherwise it is derived from `Jwt:Key`
-  via HMAC (rotating `Jwt:Key` then invalidates pending reset tokens).
-- **Email verification:** `POST /api/auth/verify-email` + resend exist; booking is
-  gated only when `Email:RequireVerification=true` (default false).
+- **Password policy / lockout / CAPTCHA:** min 12 / max 256, offline common-password denylist;
+  5 consecutive login failures lock the account for 15 minutes (429). Login and
+  registration require the arithmetic CAPTCHA (`GET /api/auth/captcha`, answer sent as
+  `captchaId`/`captchaAnswer`).
+- **Password recovery (no email):** `POST /api/auth/password-reset/request {email}` always
+  returns the same generic acknowledgement (no account enumeration, nothing is emailed).
+  Reception/admin issue the actual link: `POST /api/admin/users/{id}/password-reset-link`
+  returns `{resetPath, expiresAtUtc}` with the token in the URL fragment
+  (`/#resetPassword=<token>`, never the query string), shown once in the admin UI and
+  handed to the user through a trusted channel; `POST /api/auth/reset-password
+  {token,newPassword}` consumes it. `PasswordReset:Key` may be set separately, otherwise
+  it is derived from `Jwt:Key` via HMAC (rotating `Jwt:Key` then invalidates pending
+  reset tokens). Train reception/admin staff never to read a reset link aloud to an
+  unverified caller or send it to an address the caller supplies.
 - **Log hygiene:** do not enable request-line/URL logging. Proxies log `$uri` (no query string)
   or filter `access_token`, `token`, `code`, `Authorization` and `Cookie`. Application logs never
   include JWTs, `access_token` query strings, display pairing codes/tokens, reset tokens,
-  passwords, SMTP credentials, clinical note/addendum/case/follow-up text, or email bodies.
-  SMTP failures log only a sanitized status code; outbox errors use an allowlisted error code.
+  passwords, clinical note/addendum/case/follow-up text, or notification bodies.
 
 ## 4. Secrets management and rotation
 
-- Store `Jwt__Key`, SMTP credentials, and bootstrap variables in a host secret manager or a
+- Store `Jwt__Key` and bootstrap variables in a host secret manager or a
   root-only environment file; never in appsettings committed to source, command arguments,
   process listings, or logs.
 - Use a unique random `Jwt:Key` of at least 64 characters/bytes of entropy per environment. Rotating it invalidates
   all active JWTs and pending password-reset tokens; schedule rotation with operator notice.
-- Rotate SMTP credentials by updating the secret store and restarting the service; SMTP
-  passwords are never echoed by the bootstrap or email code.
 - Data Protection keys in `DataProtection:KeysDirectory` must be persistent and restricted to the
   service account. Losing them invalidates protected payloads/cookies. Back them up encrypted
   with the database; do not place them in the web root.
@@ -177,7 +183,7 @@ Production startup refuses to run when any of these is unsafe:
 
 ## 5. Database migrations and startup
 
-Production never applies migrations automatically. Apply all nine migrations explicitly before
+Production never applies migrations automatically. Apply all sixteen migrations explicitly before
 starting the API:
 
 > **Pre-migration backup warning:** the migrator takes an automatic SQLite online backup
@@ -321,7 +327,7 @@ powershell -ExecutionPolicy Bypass -File scripts\restore-drill.ps1 -Backup '\\ba
 to a temp directory and cleans it up. Drill minimum: an 8-migration backup
 (through Round 7B) can pass the drill probes, but the current app refuses it
 as pending Round 8 until migrated — a production restore target should carry
-all 9 migrations, and the keys archive from the same run must be restored
+all 16 migrations, and the keys archive from the same run must be restored
 with it. The scheduled units above run the encrypted off-host backup daily
 and emit SHA-256 lines (journal / `.sha256` sidecars); record the emitted
 SHA-256, UTC timestamp, destination and drill result in the operator backup
@@ -343,13 +349,11 @@ or restore over a running database. Test restores at least quarterly and after s
   `GET /api/health` is the combined manual/smoke check. Alert on
   non-200, degraded DB status, restart loops, disk/WAL growth, backup failures or a
   missing daily backup. Full guide: `docs/OBSERVABILITY.md`.
-- Admin-only notification-delivery status exposes outbox counters and allowlisted error codes;
-  do not expose it publicly.
-- Watch sanitized error codes (for example `smtp_rejected`, `smtp_provider_failure`,
-  `provider_timeout`) and 429 rate-limit audit events.
+- Notifications are in-app only (no email/SMTP delivery to monitor); watch the
+  unread-notification flow and 429 rate-limit audit events instead.
 - Preserve proxy access logs with query strings removed; never log Authorization headers,
-  cookies, bodies, SignalR `access_token`, pairing codes/tokens, reset tokens, passwords, SMTP
-  credentials, clinical text or patient details.
+  cookies, bodies, SignalR `access_token`, pairing codes/tokens, reset tokens, passwords,
+  clinical text or patient details.
 - Suspected credential exposure: disable/rotate the affected secret, restart, invalidate sessions
   (rotate JWT key if needed), review audit logs, and follow the clinic's privacy incident process.
 - SQLite lock/corruption: stop writes and all API instances, preserve a forensic copy, check disk
@@ -381,9 +385,10 @@ or restore over a running database. Test restores at least quarterly and after s
   appointments; receptionists see bookings/queue data but not clinical note bodies; patients see
   only their own data; administrators have configured operational views. Audit records contain
   identifiers and status codes only, never note text, follow-up details, tokens or passwords.
-- Do not place clinical notes or follow-up content in public notifications, emails, display
-  snapshots, queue payloads or logs. The notification templates only carry generic titles/bodies
-  or password-reset links; synthetic marker scans are part of the release verification.
+- Do not place clinical notes or follow-up content in in-app notifications, display
+  snapshots, queue payloads or logs. Notification templates only carry generic titles/bodies;
+  password-reset links are never placed in notifications — they are shown once to the
+  issuing admin. Synthetic marker scans are part of the release verification.
 - Backups contain clinical/PII data; they are AES-256-GCM encrypted before leaving the host — restrict the passphrase, log access and
   follow retention/disposal policy. Clinical, privacy and legal review (including applicable
   health-data regulations, consent, retention and breach notification) is a human prerequisite
@@ -398,9 +403,9 @@ Before any real clinic/pilot use, a human owner must supply and verify:
 
 1. Production host(s), OS hardening, firewall, DNS, domain and TLS certificates via a maintained
    reverse proxy.
-2. Real external SMTP provider/domain configuration (SPF/DKIM/DMARC), bounce/suppression and
-   consent checks, credentials injected by secret manager. Local loopback SMTP tests do not
-   verify external delivery.
+2. A staffed password-recovery procedure: reception/admin verify the caller's identity
+   before issuing a secret one-time reset link from the admin users page and hand it over
+   through a trusted channel (there is no email/SMTP to configure).
 3. Encrypted, access-controlled off-host backup storage in a separate failure domain
    (destination + `EHGEZLY_BACKUP_PASSPHRASE` supplied by the operator), retention
    policy, the scheduled timer/task enabled, and a named restore operator.
@@ -424,11 +429,12 @@ Production.
 ## 12. Stage 1 local verification record
 
 - Production fail-fast checks, cash-only API/UI gate, admin bootstrap, Data Protection persistence
-  across restart, log-redaction tests and loopback SMTP wire tests are covered by
-  `backend/EhGezly.Tests/ProductionStage1Tests.cs` and
-  `backend/EhGezly.Tests/SmtpLoopbackTests.cs`.
+  across restart and log-redaction tests are covered by
+  `backend/EhGezly.Tests/ProductionStage1Tests.cs`. (Historical record: this stage also
+  covered loopback SMTP wire tests in `SmtpLoopbackTests.cs`; email/SMTP has since been
+  removed by product decision.)
 - Backend test harness: 204 cases — 182 passing and 22 blocked in the build
-  VM by TCP-loopback restrictions (Kestrel/SMTP loopback cases), so those 22
+  VM by TCP-loopback restrictions (Kestrel loopback cases), so those 22
   are neither passes nor code failures until re-run where loopback TCP is
   allowed. Frontend vitest: 20 tests. A disposable Production-mode dry run against the
   published Release output, WAL-safe backup, off-host copy and restore drill is executed
@@ -436,5 +442,5 @@ Production.
   with `--write-doc`; PowerShell/Playwright sections skip with a clear message where
   unavailable). See `docs/STAGE1_PRODUCTION_DRYRUN.md` for the recorded run results; any
   item not executed there or in the final report is **NOT VERIFIED**.
-- No real external SMTP, payment, cloud, domain, Docker daemon, or production deployment is used
+- No real payment, cloud, domain, Docker daemon, or production deployment is used
   or verified by these checks.

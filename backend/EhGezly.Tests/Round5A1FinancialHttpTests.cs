@@ -20,7 +20,7 @@ public sealed partial class Round5A1PaymentReliabilityTests
     public async Task ActualHttp_PolicyPermissionsAndFinancialScope()
     {
         using var file = new FileTestDb();
-        await using var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false);
+        await using var host = await NotificationTestHost.StartAsync(file, jobs: false);
         const string policy = "/api/admin/clinics/1/payment-policy";
         var input = new PaymentPolicyInput(PaymentModels.Deposit, "FixedAmount", 5_000, "EGP", true, true);
         using (var denied = await host.Client.PostAsJsonAsync(policy, input))
@@ -88,7 +88,7 @@ public sealed partial class Round5A1PaymentReliabilityTests
     {
         using var file = new FileTestDb();
         long eventId = 0;
-        await using (var host = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false))
+        await using (var host = await NotificationTestHost.StartAsync(file, jobs: false))
         {
             await host.DbAsync(async db =>
             {
@@ -103,7 +103,7 @@ public sealed partial class Round5A1PaymentReliabilityTests
                 eventId = row.Id;
             });
         }
-        await using var restarted = await NotificationTestHost.StartAsync(file, enabled: false, jobs: false);
+        await using var restarted = await NotificationTestHost.StartAsync(file, jobs: false);
         await restarted.DbAsync(async db =>
         {
             Assert.Equal("RequiresReconciliation", (await db.PaymentProviderEvents.SingleAsync(x => x.Id == eventId)).ProcessingStatus);
@@ -118,7 +118,7 @@ public sealed partial class Round5A1PaymentReliabilityTests
     {
         using var file = new FileTestDb();
         await using var db = file.NewContext();
-        var expected = new[] { "20261219110358_Round3Baseline", "20261219112536_Round3AuditLogs", "20261219143408_Round4Notifications", "20261219205607_Round5APaymentArchitecture", "20261221200522_Round6AClinicQueues", "20261222111050_Round6EDisplayAuth", "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement", "20261223092546_Round8FixAllHardening" };
+        var expected = new[] { "20261219110358_Round3Baseline", "20261219112536_Round3AuditLogs", "20261219143408_Round4Notifications", "20261219205607_Round5APaymentArchitecture", "20261221200522_Round6AClinicQueues", "20261222111050_Round6EDisplayAuth", "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement", "20261223092546_Round8FixAllHardening", "20261223194822_NoShowProtectionAndFlowCompletion", "20261223201321_DoctorSelfSignupApproval", "20261224050649_DoctorOwnClinic", "20261224053140_DoctorInvitesAndSessionSource", "20261224070000_SecurityReviewSessionClose", "20261224080000_RemoveEmailManualPasswordReset", "20261224090000_MergeFkOwnershipEventKey" };
         Assert.Equal(expected, await db.Database.GetAppliedMigrationsAsync());
         var id = await BookCash(db, CairoTime.Today.AddDays(4), 600);
         await Appointments(db, ReceptionUserId, "Receptionist").PayCash(id);

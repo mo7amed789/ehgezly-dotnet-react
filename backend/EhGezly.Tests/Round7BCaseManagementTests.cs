@@ -1486,7 +1486,7 @@ public sealed class Round7BCaseManagementTests
             todayAppointmentId = appointment.AppointmentID;
         }
 
-        await using var host = await NotificationTestHost.StartAsync(file, clock: clock, enabled: false, jobs: false,
+        await using var host = await NotificationTestHost.StartAsync(file, clock: clock, jobs: false,
             configureServices: services => services.AddLogging(b => b.AddProvider(capture)));
         var patientToken = await host.LoginAsync("patient@ehgezly.local");
         var receptionToken = await host.LoginAsync("reception@ehgezly.local");
@@ -1625,11 +1625,9 @@ public sealed class Round7BCaseManagementTests
                 Assert.Equal(0, await db.Payments.CountAsync(p => p.AppointmentID == id));
             }
             Assert.Equal(0, await db.Payments.CountAsync());
-            // Outbox/notification rows never carry clinical markers.
+            // In-app notification rows never carry clinical markers.
             foreach (var n in await db.Notifications.AsNoTracking().ToListAsync())
                 AssertMarkersAbsent(string.Join("|", n.Title, n.Body));
-            foreach (var o in await db.NotificationOutbox.AsNoTracking().ToListAsync())
-                AssertMarkersAbsent(string.Join("|", o.EventType, o.TemplateKey, o.PayloadJson, o.DeduplicationKey));
             Assert.Contains(await db.AuditLogs.AsNoTracking().Where(a => a.Action == AuditActions.FollowUpBooked).ToListAsync(),
                 a => a.DetailsJson!.Contains("\"method\":\"Cash\"", StringComparison.Ordinal));
         });

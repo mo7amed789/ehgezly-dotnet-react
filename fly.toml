@@ -16,8 +16,8 @@ primary_region = "fra"
   Database__Provider = "Sqlite"
   ConnectionStrings__Default = "Data Source=/var/lib/ehgezly/ehgezly.db"
   DataProtection__KeysDirectory = "/var/lib/ehgezly/data-protection-keys"
-  # Secrets via `fly secrets set`: Jwt__Key, PasswordReset__Key, AllowedHosts,
-  # Cors__AllowedOrigins__0, Database__MigrateOnStartup, Email__PublicBaseUrl
+  # Secrets via `fly secrets set`: Jwt__Key, AllowedHosts,
+  # Cors__AllowedOrigins__0, Database__MigrateOnStartup
 
 [mounts]
   source = "ehgezly_data"

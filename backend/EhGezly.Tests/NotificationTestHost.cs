@@ -14,7 +14,9 @@ using Microsoft.Extensions.Logging;
 
 namespace EhGezly.Tests;
 
-/// <summary>Actual Kestrel application, real migrations, private capture, disposable SQLite only.</summary>
+/// <summary>Actual Kestrel application, real migrations, disposable SQLite only.
+/// Captcha is disabled here (Captcha:Enabled=false test gate); captcha itself
+/// is covered by ManualPasswordResetCaptchaTests.</summary>
 internal sealed class NotificationTestHost : IAsyncDisposable
 {
     private readonly WebApplication _application;
@@ -27,8 +29,8 @@ internal sealed class NotificationTestHost : IAsyncDisposable
         Client = client;
     }
 
-    public static async Task<NotificationTestHost> StartAsync(FileTestDb file, IEmailSender? sender = null,
-        TimeProvider? clock = null, bool enabled = true, bool jobs = true,
+    public static async Task<NotificationTestHost> StartAsync(FileTestDb file,
+        TimeProvider? clock = null, bool jobs = true,
         IDictionary<string, string?>? extra = null, Action<IServiceCollection>? configureServices = null)
     {
         var settings = new Dictionary<string, string?>
@@ -36,9 +38,7 @@ internal sealed class NotificationTestHost : IAsyncDisposable
             ["ConnectionStrings:Default"] = $"Data Source={file.Path}",
             ["Database:MigrateOnStartup"] = "true", ["Database:Provider"] = "Sqlite",
             ["DemoMode"] = "false", ["Demo:Password"] = TestKit.DemoPassword, ["BackgroundJobs"] = jobs.ToString(),
-            ["Email:Enabled"] = enabled.ToString(), ["Email:Provider"] = enabled ? "Capture" : "Disabled",
-            ["Email:PublicBaseUrl"] = "https://app.example.test", ["Email:PollIntervalSeconds"] = "1",
-            ["Email:TimeoutSeconds"] = "30", ["Email:LeaseSeconds"] = "10",
+            ["Captcha:Enabled"] = "false",
             ["Jwt:Key"] = TestKit.Config()["Jwt:Key"],
             ["RateLimit:Auth:PermitLimit"] = "1000"
         };
@@ -56,9 +56,8 @@ internal sealed class NotificationTestHost : IAsyncDisposable
                 foreach (var descriptor in services.Where(x => x.ServiceType == typeof(IHostedService) &&
                     x.ImplementationType is { } type &&
                     (type == typeof(HoldExpiryService) || type == typeof(SessionSyncHostedService) ||
-                     type == typeof(AppointmentReminderService))).ToList()) services.Remove(descriptor);
+                     type == typeof(AppointmentReminderService) || type == typeof(NoShowProtectionService))).ToList()) services.Remove(descriptor);
                 if (clock is not null) services.AddSingleton(clock);
-                if (sender is not null) services.AddSingleton(sender);
                 configureServices?.Invoke(services);
             });
         await application.StartAsync();
@@ -110,18 +109,4 @@ internal sealed class TestUtcClock(DateTimeOffset initial) : TimeProvider
     private long _ticks = initial.UtcTicks;
     public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
     public void Advance(TimeSpan time) => Interlocked.Add(ref _ticks, time.Ticks);
-}
-
-internal sealed class GateCaptureSender : IEmailSender
-{
-    public CaptureEmailStore Store { get; } = new();
-    public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    public async Task<EmailSendResult> SendAsync(EmailMessage message, CancellationToken cancellationToken)
-    {
-        Entered.TrySetResult();
-        await Release.Task.WaitAsync(cancellationToken);
-        Store.Add(message);
-        return new EmailSendResult(true);
-    }
 }

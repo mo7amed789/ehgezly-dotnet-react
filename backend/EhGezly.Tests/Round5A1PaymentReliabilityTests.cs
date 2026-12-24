@@ -91,7 +91,6 @@ public sealed partial class Round5A1PaymentReliabilityTests
         Assert.Single(paid.Payments, x => x.PaymentStatusID == Lookup.PayPaid);
         Assert.Equal(1, await setup.AuditLogs.CountAsync(x => x.Action == AuditActions.PaymentOnlineSucceeded));
         var notificationCount = await setup.Notifications.CountAsync(x => x.RelatedAppointmentID == id);
-        var outboxCount = await setup.NotificationOutbox.CountAsync(x => x.RecipientUserID == PatientUserId);
 
         // Replaying the same normalized event has no second ledger, audit or notification.
         var eventRow = await setup.PaymentProviderEvents.SingleAsync();
@@ -102,7 +101,6 @@ public sealed partial class Round5A1PaymentReliabilityTests
             .ApplyAsync(replay, new AuditService(setup, null));
         Assert.Equal(1, await setup.Payments.CountAsync(x => x.AppointmentID == id && x.PaymentStatusID == Lookup.PayPaid));
         Assert.Equal(notificationCount, await setup.Notifications.CountAsync(x => x.RelatedAppointmentID == id));
-        Assert.Equal(outboxCount, await setup.NotificationOutbox.CountAsync(x => x.RecipientUserID == PatientUserId));
 
         var (cashStatus, cashBody) = await Result(await Appointments(setup, ReceptionUserId, "Receptionist").PayCash(id));
         Assert.Equal(200, cashStatus);
@@ -332,7 +330,7 @@ public sealed partial class Round5A1PaymentReliabilityTests
         var service = new PaymentRefundService(db, Gateway(gateway), TimeProvider.System);
         await Assert.ThrowsAsync<ApiException>(() => service.RefundAsync(payment.PaymentID, 100m, "unknown-refund",
             "test", AdminUserId, new AuditService(db, null)));
-        var unknown = await db.PaymentRefundRequests.SingleAsync(x => x.IdempotencyKey == "unknown-refund");
+        var unknown = await db.PaymentRefundRequests.SingleAsync(x => x.IdempotencyKey == "u1:unknown-refund");
         Assert.Equal("Unknown", unknown.Status);
         Assert.Equal(0, await db.PaymentRefunds.CountAsync(x => x.PaymentID == payment.PaymentID));
         await Assert.ThrowsAsync<ApiException>(() => service.RefundAsync(payment.PaymentID, 401m, "other-refund",
@@ -342,7 +340,7 @@ public sealed partial class Round5A1PaymentReliabilityTests
             "test", AdminUserId, new AuditService(db, null));
         Assert.False(recovered.Replayed);
         Assert.Equal(1, await db.PaymentRefunds.CountAsync(x => x.PaymentID == payment.PaymentID));
-        Assert.Equal("Refunded", await db.PaymentRefundRequests.Where(x => x.IdempotencyKey == "unknown-refund")
+        Assert.Equal("Refunded", await db.PaymentRefundRequests.Where(x => x.IdempotencyKey == "u1:unknown-refund")
             .Select(x => x.Status).SingleAsync());
     }
 
@@ -360,7 +358,7 @@ public sealed partial class Round5A1PaymentReliabilityTests
         var failed = await Assert.ThrowsAsync<ApiException>(() => new PaymentRefundService(db, Gateway(gateway), TimeProvider.System)
             .RefundAsync(payment.PaymentID, 100m, "failed-refund", "test", AdminUserId, new AuditService(db, null)));
         Assert.Equal(502, failed.Status);
-        Assert.Equal("Failed", await db.PaymentRefundRequests.Where(x => x.IdempotencyKey == "failed-refund")
+        Assert.Equal("Failed", await db.PaymentRefundRequests.Where(x => x.IdempotencyKey == "u1:failed-refund")
             .Select(x => x.Status).SingleAsync());
         Assert.Equal(0, await db.PaymentRefunds.CountAsync(x => x.PaymentID == payment.PaymentID));
 

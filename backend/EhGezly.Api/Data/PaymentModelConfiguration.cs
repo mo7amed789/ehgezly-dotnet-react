@@ -67,6 +67,15 @@ public partial class PaymentModelConfiguration
         b.Entity<PaymentAttempt>().Property(x => x.MerchantReference).HasMaxLength(200).IsRequired();
         b.Entity<PaymentAttempt>().Property(x => x.IdempotencyKey).HasMaxLength(200).IsRequired();
         b.Entity<PaymentAttempt>().Property(x => x.Status).HasMaxLength(32).IsRequired();
+        b.Entity<PaymentAttempt>().Property(x => x.ResolveReason).HasMaxLength(300);
+        b.Entity<PaymentAttempt>().HasOne<User>().WithMany().HasForeignKey(x => x.ActorUserId)
+            .OnDelete(DeleteBehavior.SetNull);
+        b.Entity<PaymentAttempt>().HasOne<User>().WithMany().HasForeignKey(x => x.ResolvedByUserId)
+            .OnDelete(DeleteBehavior.SetNull);
+        b.Entity<PaymentAttempt>().HasIndex(x => x.ActorUserId);
+        b.Entity<PaymentRefundRequest>().HasOne<User>().WithMany().HasForeignKey(x => x.ActorUserId)
+            .OnDelete(DeleteBehavior.SetNull);
+        b.Entity<PaymentRefundRequest>().HasIndex(x => x.ActorUserId);
         b.Entity<PaymentRefundRequest>().Property(x => x.IdempotencyKey).HasMaxLength(200).IsRequired();
         b.Entity<PaymentRefundRequest>().Property(x => x.Status).HasMaxLength(32).IsRequired();
         b.Entity<PaymentProviderEvent>().ToTable(t =>

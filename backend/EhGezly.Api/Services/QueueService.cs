@@ -5,8 +5,10 @@ using Microsoft.EntityFrameworkCore;
 
 namespace EhGezly.Api.Services;
 
-public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpdatePublisher? realtime = null)
+public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpdatePublisher? realtime = null,
+    NoShowProtectionOptions? noShowOptions = null)
 {
+    private NoShowProtectionOptions Protection => noShowOptions ?? NoShowProtectionOptions.Default;
     private DateTime Now => clock.GetUtcNow().UtcDateTime;
 
     // Realtime broadcast is strictly post-commit and best-effort: the transport can be
@@ -217,6 +219,8 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
                         throw new ApiException(409, "appointment_state_conflict");
                     entry.Status = ClinicQueueStates.NoShow; appointment.BookingStatusID = Lookup.NoShow; appointment.UpdatedAt = now;
                     Mapping.History(db, appointment.AppointmentID, Lookup.NoShow, audit.ActorId, null);
+                    await NoShowProtection.RecordStrikeAsync(db, Protection, appointment,
+                        NoShowStrikeKinds.QueueNoShow, NoShowProtection.NoShowPoints, now, audit);
                     await FollowUpReconciler.ReconcileAppointmentAsync(db, appointment.AppointmentID,
                         FollowUpReconciler.NoShowKind, now, audit);
                     Mapping.Notify(db, appointment.Patient.OwnerUserID, "تحديث الحجز",
@@ -285,7 +289,7 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
         var queue = await db.SessionQueues.Include(x => x.DoctorSession)
             .SingleOrDefaultAsync(x => x.DoctorSessionId == sessionId, ct)
             ?? throw new ApiException(404, "queue_not_found");
-        var entries = await db.QueueEntries.Include(x => x.Appointment)
+        var entries = await db.QueueEntries.Include(x => x.Appointment).ThenInclude(x => x.Patient)
             .Where(x => x.SessionQueueId == queue.Id).ToListAsync(ct);
         var current = entries.FirstOrDefault(x => x.Status == ClinicQueueStates.InConsultation)
             ?? entries.FirstOrDefault(x => x.Status == ClinicQueueStates.Called);
@@ -297,7 +301,7 @@ public sealed class QueueService(AppDbContext db, TimeProvider clock, IQueueUpda
             queueVersion = queue.Version, queue.NextTicketNumber,
             currentTicketNumber = current?.TicketNumber,
             entries = entries.OrderBy(x => x.TicketNumber).Select(x => new { x.Id, x.TicketNumber, x.Status,
-                appointmentId = x.AppointmentId, x.JoinedAtUtc }),
+                appointmentId = x.AppointmentId, patientName = x.Appointment.Patient.FullName, x.JoinedAtUtc }),
             own = own is null ? null : new { own.TicketNumber, own.Status,
                 patientsAhead = ownIndex < 0 ? 0 : ownIndex,
                 currentTicketNumber = current?.TicketNumber } };

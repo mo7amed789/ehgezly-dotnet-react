@@ -49,7 +49,8 @@ public class MigrationTests
         await db.Database.ExecuteSqlRawAsync("INSERT INTO Clinics (Name,Address,IsActive,CreatedAt) VALUES ('legacy','address',1,'2026-01-01'); DROP TABLE __EFMigrationsHistory;");
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => DatabaseMigrator.ApplyPendingMigrationsAsync(db, true));
         Assert.Contains("Refusing", ex.Message);
-        Assert.Equal("legacy", (await db.Clinics.SingleAsync()).Name);
+        Assert.Equal("legacy", await db.Database
+            .SqlQueryRaw<string>("SELECT Name AS Value FROM Clinics").SingleAsync());
         Assert.Empty(await db.Database.GetAppliedMigrationsAsync());
     }
 

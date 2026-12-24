@@ -77,6 +77,7 @@ if [ -z "$REGION" ]; then
   echo "[entrypoint] ERROR: cannot derive B2 region from LITESTREAM_ENDPOINT; set LITESTREAM_REGION." >&2
   exit 1
 fi
+case "$LITESTREAM_ENDPOINT" in https://*) ;; *) echo "[entrypoint] ERROR: LITESTREAM_ENDPOINT must use https." >&2; exit 1;; esac
 ENDPOINT="${LITESTREAM_ENDPOINT%/}"
 ENDPOINT_HOST="${ENDPOINT#*://}"
 ENDPOINT_HOST="${ENDPOINT_HOST%%/*}"

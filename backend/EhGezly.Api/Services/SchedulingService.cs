@@ -4,7 +4,8 @@ using Microsoft.EntityFrameworkCore;
 
 namespace EhGezly.Api.Services;
 
-public record SessionSyncResult(int Added, int Updated, int Adopted, int Removed, int Kept);
+public record SessionSyncResult(int Added, int Updated, int Adopted, int Removed, int Kept,
+    int Notified = 0);
 
 /// <summary>
 /// Schedule-driven session generation and pending-payment hold expiry (V2.1 rules).
@@ -122,7 +123,7 @@ public static class SchedulingService
                 var capacity = (int)((end - start).TotalMinutes / duration);
                 if (capacity <= 0) continue;
                 desired.TryAdd((ex.DoctorID, ex.ClinicID, ex.ExceptionDate, start),
-                    new DesiredSession(ex.DoctorID, ex.ClinicID, ex.ExceptionDate, start, end, capacity, null));
+                    new DesiredSession(ex.DoctorID, ex.ClinicID, ex.ExceptionDate, start, end, capacity, null, ex.ExceptionID));
             }
         }
 
@@ -130,15 +131,20 @@ public static class SchedulingService
             .Where(s => s.SessionDate >= today && s.SessionDate <= last)
             .OrderBy(s => s.SessionID)
             .ToListAsync();
-        var bookedSessionIds = (await db.Appointments
-                .Where(a => a.AppointmentDate >= today)
-                .Select(a => a.SessionID)
-                .Distinct()
-                .ToListAsync())
-            .ToHashSet();
+        // Only occupying bookings keep a session alive; cancelled/no-show
+        // history must not pin a dead session open.
+        var bookedCounts = await db.Appointments
+            .Where(a => a.AppointmentDate >= today && Lookup.Occupying.Contains(a.BookingStatusID))
+            .GroupBy(a => a.SessionID)
+            .Select(g => new { SessionID = g.Key, Count = g.Count() })
+            .ToDictionaryAsync(x => x.SessionID, x => x.Count);
+        var bookedSessionIds = bookedCounts.Keys.ToHashSet();
 
         int added = 0, updated = 0, adopted = 0, removed = 0, kept = 0;
         var now = DateTime.UtcNow;
+        // Sessions whose shrink/closure lands on existing bookings: their owners
+        // get one in-app notification per affected booking (see NotifySessionChangeAsync).
+        var notifyCandidates = new List<(int SessionId, string Kind, TimeOnly? NewEnd, int? CapacityLimit)>();
 
         foreach (var session in existing)
         {
@@ -156,18 +162,30 @@ public static class SchedulingService
                     adopted++;
                     dirty = true;
                 }
-                if (!hasBookings)
+                // Shrinking the schedule stops new sales at the new limit
+                // even when bookings exist: existing bookings are honoured
+                // (capacity never drops below the occupying count), but the
+                // old longer end / larger capacity no longer sells.
+                var occupying = bookedCounts.GetValueOrDefault(session.SessionID);
+                var targetCapacity = Math.Max(want.Capacity, occupying);
+                if (hasBookings && want.End < session.EndTime)
+                    notifyCandidates.Add((session.SessionID, "end", want.End, null));
+                else if (hasBookings && want.Capacity < occupying)
+                    notifyCandidates.Add((session.SessionID, "capacity", null, want.Capacity));
+                if (session.EndTime != want.End)
                 {
-                    if (session.EndTime != want.End)
-                    {
-                        session.EndTime = want.End;
-                        dirty = true;
-                    }
-                    if (session.MaxPatients != want.Capacity)
-                    {
-                        session.MaxPatients = want.Capacity;
-                        dirty = true;
-                    }
+                    session.EndTime = want.End;
+                    dirty = true;
+                }
+                if (session.MaxPatients != targetCapacity)
+                {
+                    session.MaxPatients = targetCapacity;
+                    dirty = true;
+                }
+                if (session.SourceExceptionID != want.SourceExceptionID)
+                {
+                    session.SourceExceptionID = want.SourceExceptionID;
+                    dirty = true;
                 }
                 if (session.ScheduleID is not null && want.ScheduleID is null)
                 {
@@ -175,7 +193,7 @@ public static class SchedulingService
                 }
                 // B-32: a manually deactivated session is not silently reactivated;
                 // B-05: desired sessions are bookable again.
-                if (session.IsActive && !session.IsBookable)
+                if (session.IsActive && !session.IsBookable && session.ClosedByAdminAtUtc is null)
                 {
                     session.IsBookable = true;
                     dirty = true;
@@ -191,16 +209,37 @@ public static class SchedulingService
 
             // No longer generated. Schedule-managed with no bookings: remove.
             // With bookings: keep the row/history but stop selling seats (B-05).
-            // Manual sessions (ScheduleID null) are explicit and stay bookable.
-            if (session.ScheduleID is not null && session.IsActive && !bookedSessionIds.Contains(session.SessionID))
+            // Manual sessions (ScheduleID null, legacy rows — the create endpoint
+            // is gone) stay bookable UNLESS a later day-off/block exception covers
+            // them: then they close like managed ones instead of selling seats
+            // inside the doctor's leave.
+            var managed = session.ScheduleID is not null || session.SourceExceptionID is not null;
+            if (managed && session.IsActive && !bookedSessionIds.Contains(session.SessionID))
             {
                 db.DoctorSessions.Remove(session);
                 removed++;
                 continue;
             }
-            if (session.ScheduleID is not null && session.IsBookable)
+            var blockedNow = !managed && session.IsActive &&
+                exceptionsByDay.TryGetValue((session.DoctorID, session.ClinicID, session.SessionDate),
+                    out var dayBlocks) &&
+                dayBlocks.Any(e => !e.IsAvailable &&
+                    (e.StartTime is null ||
+                     (e.StartTime < session.EndTime && session.StartTime < e.EndTime)));
+            if ((managed || blockedNow) && session.IsBookable)
             {
                 session.IsBookable = false;
+                session.UpdatedAt = now;
+                updated++;
+                if (bookedSessionIds.Contains(session.SessionID))
+                    notifyCandidates.Add((session.SessionID, "closed", null, null));
+            }
+            else if (!managed && session.IsActive && !session.IsBookable && !blockedNow &&
+                     session.ClosedByAdminAtUtc is null)
+            {
+                // The leave that closed this legacy manual session was removed:
+                // reopen it (an admin closure, ClosedByAdminAtUtc, never reopens).
+                session.IsBookable = true;
                 session.UpdatedAt = now;
                 updated++;
             }
@@ -218,6 +257,7 @@ public static class SchedulingService
                 EndTime = want.End,
                 MaxPatients = want.Capacity,
                 ScheduleID = want.ScheduleID,
+                SourceExceptionID = want.SourceExceptionID,
                 IsActive = true,
                 IsBookable = true,
                 CreatedAt = now
@@ -225,7 +265,12 @@ public static class SchedulingService
             added++;
         }
 
-        if (added + updated + adopted + removed > 0)
+        var notified = 0;
+        foreach (var candidate in notifyCandidates)
+            notified += await NotifySessionChangeAsync(db, candidate.SessionId, candidate.Kind,
+                candidate.NewEnd, candidate.CapacityLimit);
+
+        if (added + updated + adopted + removed + notified > 0)
         {
             // Optional atomic summary (used by the scheduled background sync); quiet ticks write nothing.
             if (audit is not null && trigger is not null)
@@ -238,11 +283,99 @@ public static class SchedulingService
                         ["adopted"] = adopted,
                         ["removed"] = removed,
                         ["kept"] = kept,
+                        ["count"] = notified,
                     });
             await db.SaveChangesAsync();
         }
         Interlocked.Exchange(ref _lastSyncTicks, DateTime.UtcNow.Ticks);
-        return new SessionSyncResult(added, updated, adopted, removed, kept);
+        return new SessionSyncResult(added, updated, adopted, removed, kept, notified);
+    }
+
+    public const string SessionChangeTitle = "تنبيه: تغيّر في جلسة موعدك";
+
+    /// <summary>
+    /// Notify the owner of every FUTURE occupying booking affected by a session
+    /// shrink/closure, exactly once per booking per distinct change state.
+    /// Kinds: "closed" (session no longer sells / day off over it), "end"
+    /// (session now ends at NewEnd; bookings finishing after it are affected),
+    /// "capacity" (only CapacityLimit patients now fit; bookings beyond that,
+    /// in time order, are affected). Existing bookings are never cancelled by
+    /// this — the patient is told to confirm/reschedule with the clinic.
+    /// Dedupe is by (appointment, title, deterministic body): repeated syncs
+    /// with the same state add nothing, a further shrink (different body)
+    /// notifies again. Walk-ins without an owner account cannot be notified
+    /// in-app (reception must call them). Rows are added to the caller's
+    /// context/transaction, not saved here. Returns notifications added.
+    /// </summary>
+    public static async Task<int> NotifySessionChangeAsync(AppDbContext db, int sessionId,
+        string kind, TimeOnly? newEnd = null, int? capacityLimit = null)
+    {
+        var today = CairoTime.Today;
+        var nowMinutes = CairoTime.NowMinutes;
+        var bookings = await db.Appointments.AsNoTracking()
+            .Where(a => a.SessionID == sessionId && Lookup.Occupying.Contains(a.BookingStatusID))
+            .Include(a => a.Patient)
+            .Include(a => a.DoctorClinic).ThenInclude(dc => dc.Doctor).ThenInclude(d => d.User)
+            .Include(a => a.DoctorClinic).ThenInclude(dc => dc.Clinic)
+            .OrderBy(a => a.AppointmentTime).ThenBy(a => a.QueueNumber)
+            .ToListAsync();
+        bool IsFuture(Appointment a) => a.AppointmentDate > today ||
+            (a.AppointmentDate == today &&
+             a.AppointmentTime.Hour * 60 + a.AppointmentTime.Minute > nowMinutes);
+        var affected = kind switch
+        {
+            "end" when newEnd is { } end => bookings.Where(a => IsFuture(a) &&
+                a.AppointmentTime.Hour * 60 + a.AppointmentTime.Minute + a.DurationMinutes >
+                end.Hour * 60 + end.Minute).ToList(),
+            "capacity" when capacityLimit is { } limit =>
+                bookings.Skip(Math.Max(0, limit)).Where(IsFuture).ToList(),
+            _ => bookings.Where(IsFuture).ToList(),
+        };
+        if (affected.Count == 0) return 0;
+
+        var detail = kind switch
+        {
+            "end" => $"أصبحت الجلسة تنتهي الساعة {newEnd:HH:mm} وقد يقع موعدك خارجها.",
+            "capacity" => "قُلّص عدد مرضى الجلسة وقد يتأثر موعدك.",
+            _ => "أُغلقت الجلسة وقد يتأثر موعدك.",
+        };
+        string BodyFor(Appointment a) =>
+            $"تغيّر جدول جلسة حجزك رقم {a.AppointmentID} بتاريخ {a.AppointmentDate:yyyy-MM-dd} " +
+            $"لدى د. {a.DoctorClinic.Doctor.User.FullName} في {a.DoctorClinic.Clinic.Name}. {detail} " +
+            "تواصل مع العيادة لتأكيد موعدك أو إعادة جدولته.";
+
+        var state = kind switch
+        {
+            "end" => $"end-{newEnd:HHmm}",
+            "capacity" => $"capacity-{capacityLimit}",
+            _ => "closed",
+        };
+        var eventKey = $"session-change:{sessionId}:{state}";
+        var ids = affected.Select(a => a.AppointmentID).ToList();
+        // Dedupe by EventKey; legacy rows written before EventKey existed are
+        // matched by their deterministic body so an upgrade never re-notifies.
+        var already = (await db.Notifications.AsNoTracking()
+                .Where(n => n.Title == SessionChangeTitle && n.RelatedAppointmentID != null &&
+                            ids.Contains(n.RelatedAppointmentID.Value) &&
+                            (n.EventKey == eventKey || n.EventKey == null))
+                .Select(n => new { n.RelatedAppointmentID, n.Body, n.EventKey }).ToListAsync())
+            .Select(n => (n.RelatedAppointmentID!.Value, n.EventKey ?? n.Body)).ToHashSet();
+        foreach (var local in db.Notifications.Local.Where(n =>
+                     n.Title == SessionChangeTitle && n.RelatedAppointmentID is not null))
+            already.Add((local.RelatedAppointmentID!.Value, local.EventKey ?? local.Body));
+        var added = 0;
+        foreach (var a in affected)
+        {
+            if (a.Patient.OwnerUserID is null) continue; // walk-in: no in-app channel
+            var body = BodyFor(a);
+            if (already.Contains((a.AppointmentID, eventKey)) ||
+                already.Contains((a.AppointmentID, body))) continue; // once per booking+state
+            already.Add((a.AppointmentID, eventKey));
+            Mapping.Notify(db, a.Patient.OwnerUserID, SessionChangeTitle, body,
+                a.AppointmentID, eventKey: eventKey);
+            added++;
+        }
+        return added;
     }
 
     /// <summary>Create the default 9:00–21:00 daily schedule for a doctor-clinic link when none exists.</summary>
@@ -375,5 +508,6 @@ public static class SchedulingService
     }
 
     private sealed record DesiredSession(
-        int DoctorID, int ClinicID, DateOnly Date, TimeOnly Start, TimeOnly End, int Capacity, int? ScheduleID);
+        int DoctorID, int ClinicID, DateOnly Date, TimeOnly Start, TimeOnly End, int Capacity, int? ScheduleID,
+        int? SourceExceptionID = null);
 }

@@ -19,20 +19,18 @@ public sealed partial class Round5A1PaymentReliabilityTests
     [Theory]
     [InlineData("AuditLogs", "NEW.Action = 'payment.online_succeeded'")]
     [InlineData("Notifications", "1=1")]
-    [InlineData("NotificationOutbox", "1=1")]
     public async Task PaymentFinalizationFailure_RollsBackSettlementKeepsInboxAndRetries(string table, string condition)
     {
         using var t = new FileTestDb();
         int id;
         PaymentAttempt attempt;
-        int notifications, outbox;
+        int notifications;
         await using (var setup = t.NewContext())
         {
             await ConfigureDeposit(setup);
             id = await BookPending(setup, CairoTime.Today.AddDays(4), 600);
             attempt = await new PaymentService(setup, Gateway(), TimeProvider.System).CreateCheckoutAsync(id, PatientUserId, "atomic-payment");
             notifications = await setup.Notifications.CountAsync();
-            outbox = await setup.NotificationOutbox.CountAsync();
             await setup.Database.ExecuteSqlRawAsync($"CREATE TRIGGER inject_failure BEFORE INSERT ON {table} WHEN {condition} BEGIN SELECT RAISE(ABORT, 'injected_failure'); END;");
         }
         var incoming = Success(attempt);
@@ -46,7 +44,6 @@ public sealed partial class Round5A1PaymentReliabilityTests
             Assert.Equal(0, await check.Payments.CountAsync(p => p.PaidAt != null));
             Assert.Equal(Lookup.Pending, (await check.Appointments.SingleAsync()).BookingStatusID);
             Assert.Equal(notifications, await check.Notifications.CountAsync());
-            Assert.Equal(outbox, await check.NotificationOutbox.CountAsync());
             Assert.Equal(0, await check.AuditLogs.CountAsync(a => a.Action == AuditActions.PaymentOnlineSucceeded));
             await check.Database.ExecuteSqlRawAsync("DROP TRIGGER inject_failure;");
         }
@@ -57,13 +54,12 @@ public sealed partial class Round5A1PaymentReliabilityTests
             Assert.Equal(1, await retry.Payments.CountAsync(p => p.PaidAt != null));
             Assert.Equal(1, await retry.AuditLogs.CountAsync(a => a.Action == AuditActions.PaymentOnlineSucceeded));
             Assert.Equal(notifications + 1, await retry.Notifications.CountAsync());
-            Assert.Equal(outbox + 1, await retry.NotificationOutbox.CountAsync());
         }
     }
 
     [Theory]
     [InlineData("AuditLogs", "NEW.Action = 'payment.refund_partial'")]
-    [InlineData("NotificationOutbox", "1=1")]
+    [InlineData("Notifications", "1=1")]
     public async Task RefundFinalizationFailure_PreservesConfirmedProviderEvidenceAndRecovers(string table, string condition)
     {
         using var t = new FileTestDb();

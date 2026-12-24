@@ -15,6 +15,7 @@ public static class AuditActions
     public const string RateLimited = "auth.rate_limited";
     public const string PasswordResetRequested = "auth.password_reset_requested";
     public const string PasswordReset = "auth.password_reset";
+    public const string PasswordResetLinkCreated = "auth.password_reset_link_created";
 
     public const string UserActivated = "user.activated";
     public const string UserDeactivated = "user.deactivated";
@@ -22,6 +23,12 @@ public static class AuditActions
     public const string ReceptionistActivated = "receptionist.activated";
     public const string ReceptionistDeactivated = "receptionist.deactivated";
     public const string DoctorCreated = "doctor.created";
+    public const string DoctorApplicationSubmitted = "doctor.application_submitted";
+    public const string DoctorApplicationApproved = "doctor.application_approved";
+    public const string DoctorApplicationRejected = "doctor.application_rejected";
+    public const string DoctorInviteCreated = "doctor.invite_created";
+    public const string DoctorInviteUsed = "doctor.invite_used";
+    public const string DoctorInviteRevoked = "doctor.invite_revoked";
     public const string DoctorActivated = "doctor.activated";
     public const string DoctorDeactivated = "doctor.deactivated";
     public const string AssignmentCreated = "assignment.created";
@@ -29,8 +36,25 @@ public static class AuditActions
     public const string AssignmentDeactivated = "assignment.deactivated";
     public const string ReviewVisibilityChanged = "review.visibility_changed";
     public const string ClinicCreated = "clinic.created";
+    public const string ClinicUpdated = "clinic.updated";
+    public const string ClinicActivated = "clinic.activated";
+    public const string ClinicDeactivated = "clinic.deactivated";
+    public const string DoctorUpdated = "doctor.updated";
+    public const string ReceptionistUpdated = "receptionist.updated";
+    public const string AssignmentUpdated = "assignment.updated";
+    public const string UserProfileUpdated = "user.profile_updated";
+    public const string FamilyMemberUpdated = "patient.family_updated";
+    public const string FamilyMemberDeleted = "patient.family_deleted";
+    public const string FamilyMemberDeactivated = "patient.family_deactivated";
+    public const string AppointmentAttendanceConfirmed = "appointment.attendance_confirmed";
+    public const string AttendanceConfirmationPrompted = "appointment.attendance_prompted";
+    public const string AppointmentAutoCancelled = "appointment.auto_cancelled";
+    public const string AppointmentAutoNoShow = "appointment.auto_no_show";
+    public const string NoShowStrikeRecorded = "no_show_strike.recorded";
+    public const string NoShowStrikeRevoked = "no_show_strike.revoked";
     public const string SpecializationCreated = "specialization.created";
     public const string SessionCreated = "session.created";
+    public const string SessionClosed = "session.closed";
 
     public const string AppointmentCreated = "appointment.created";
     public const string WalkInCreated = "appointment.walkin_created";
@@ -89,6 +113,7 @@ public static class AuditActions
     public const string ContactMessageRead = "contact_message.read";
     public const string PiiListViewed = "pii_list.viewed";
     public const string PaymentListViewed = "payment_list.viewed";
+    public const string ReportExported = "report.exported";
     public const string AuditLogViewed = "audit_log.viewed";
     public const string PaymentCheckoutCreated = "payment.checkout_created";
     public const string PaymentRefundFailed = "payment.refund_failed";
@@ -96,6 +121,7 @@ public static class AuditActions
     public const string PaymentReconciliationResolved = "payment.reconciliation_resolved";
     public const string QueueDisplayPairingFailed = "queue.display_pairing_failed";
     public const string HoldExpiryFailed = "background.hold_expiry_failed";
+    public const string NoShowProtectionFailed = "background.no_show_protection_failed";
     public const string SessionSyncFailed = "background.session_sync_failed";
 }
 
@@ -138,6 +164,9 @@ public sealed class AuditService
         "slotDurationMinutes", "startTime", "targetRole", "targetUserId", "trigger", "updated", "ticketNumber",
         "careCaseId", "clinicalNoteId", "followUpId", "version", "count", "patientId",
         "milestoneId", "reopenCount", "previousPriority", "newPriority", "changedFields",
+        "strikeId", "points", "specializationId", "requestedClinicId",
+        "requestsNewClinic", "approvalStatus", "price", "durationMinutes",
+        "inviteId", "boundToEmail", "expiresInDays", "regenerated",
     };
 
     private static readonly Regex CodePattern = new("^[A-Za-z0-9_.:-]+$", RegexOptions.Compiled);
@@ -147,18 +176,19 @@ public sealed class AuditService
         "Active", "Inactive", "Visible", "Hidden", "Pending", "Confirmed", "PartiallyRefunded",
         "Paid", "Refunded", "Cancelled", "Failed", "CheckedIn", "InConsultation", "Completed",
         "NoShow", "Rescheduled", "Draft", "Finalized", "NeedsScheduling", "Scheduled", "Open", "Closed",
-        "Monitoring", "NeedsFollowUp", "NeedsRescheduling", "MissedAppointment",
+        "LateCancel", "AutoCancelUnconfirmed", "QueueNoShow", "AutoNoShow",
+        "Monitoring", "NeedsFollowUp", "NeedsRescheduling", "MissedAppointment", "PendingApproval", "Approved", "Rejected",
     };
 
     // Keys whose values are fixed code vocabularies receive an exact-match allowlist on top of
     // the syntax check. Anything outside the set is rejected as free text.
     private static readonly Dictionary<string, HashSet<string>> AllowedCodeValues = new(StringComparer.Ordinal)
     {
-        ["method"] = new(StringComparer.Ordinal) { "password", "demo", "Cash", "Online", "reset_token", "change_password" },
+        ["method"] = new(StringComparer.Ordinal) { "password", "demo", "Cash", "Online", "reset_token", "change_password", "admin_link", "reception_link" },
         ["trigger"] = new(StringComparer.Ordinal)
-            { "payment_attempt", "manual", "manual_sync", "scheduled", "background_sweep", "hold_expiry", "pay_cash_expired" },
-        ["job"] = new(StringComparer.Ordinal) { "hold_expiry_sweep", "session_sync" },
-        ["endpoint"] = new(StringComparer.Ordinal) { "login", "forgot_password", "reset_password", "auth", "register", "demo", "change_password" },
+            { "payment_attempt", "manual", "manual_sync", "scheduled", "background_sweep", "hold_expiry", "pay_cash_expired", "no_show_protection" },
+        ["job"] = new(StringComparer.Ordinal) { "hold_expiry_sweep", "session_sync", "no_show_protection_sweep" },
+        ["endpoint"] = new(StringComparer.Ordinal) { "login", "password_reset_request", "reset_password", "auth", "register", "demo", "change_password", "captcha" },
         ["targetRole"] = new(StringComparer.Ordinal)
             { "PlatformAdmin", "Receptionist", "Doctor", "Patient", "None" },
         ["refundType"] = new(StringComparer.Ordinal) { "Full", "Partial" },
@@ -168,6 +198,7 @@ public sealed class AuditService
         ["newStatus"] = StatusCodes,
         ["previousPriority"] = new(StringComparer.Ordinal) { "Routine", "Watch", "PriorityFollowUp" },
         ["newPriority"] = new(StringComparer.Ordinal) { "Routine", "Watch", "PriorityFollowUp" },
+        ["approvalStatus"] = new(StringComparer.Ordinal) { "PendingApproval", "Approved", "Rejected" },
     };
 
     private static readonly HashSet<string> AllowedErrorCodes = new(StringComparer.Ordinal)
@@ -353,6 +384,9 @@ public sealed class AuditService
     {
         "none", "title", "label", "summary", "ongoingPlan", "priority", "status",
         "dueAtUtc", "instructions", "milestoneTitle", "targetAtUtc", "description", "targetDate", "linkedAppointmentId",
+        "fullName", "phone", "name", "address", "email", "subtitle", "specializationId",
+        "price", "durationMinutes", "maxPatientsPerDay", "relationshipType", "achievement",
+        "practiceStartDate", "photoUrl", "clinicId",
     };
 
     private static object NormalizeValue(string key, object value)
