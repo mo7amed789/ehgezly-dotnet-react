@@ -64,6 +64,24 @@ public class ApiException(int status, string message, string? code = null) : Exc
     public string? Code { get; } = code;
 }
 
+/// <summary>Clinic map-pin validation shared by every clinic create/edit path
+/// (admin, doctor «عياداتي», admin approval creating a clinic).</summary>
+public static class ClinicCoordinates
+{
+    public const string ErrorCode = "invalid_coordinates";
+    public const string ErrorMessage =
+        "إحداثيات الموقع غير صالحة: أرسل خط العرض (-90 إلى 90) وخط الطول (-180 إلى 180) معًا أو اتركهما فارغين";
+
+    /// <summary>True when both are null (no pin / clear pin) or both are finite
+    /// and in range. NaN/Infinity (not valid JSON numbers, but reachable via
+    /// direct calls) are rejected.</summary>
+    public static bool IsValid(double? latitude, double? longitude) =>
+        (latitude is null && longitude is null) ||
+        (latitude is { } lat && longitude is { } lng &&
+         double.IsFinite(lat) && double.IsFinite(lng) &&
+         lat is >= -90 and <= 90 && lng is >= -180 and <= 180);
+}
+
 public static class Mapping
 {
     public static object AppointmentDto(Appointment a)
@@ -89,6 +107,8 @@ public static class Mapping
             doctorName = a.DoctorClinic.Doctor.User.FullName,
             specialty = a.DoctorClinic.Doctor.Specialization.Name,
             clinicName = a.DoctorClinic.Clinic.Name,
+            latitude = a.DoctorClinic.Clinic.Latitude,
+            longitude = a.DoctorClinic.Clinic.Longitude,
             date = a.AppointmentDate.ToString("yyyy-MM-dd"),
             startMinutes = a.AppointmentTime.Hour * 60 + a.AppointmentTime.Minute,
             durationMinutes = a.DurationMinutes,

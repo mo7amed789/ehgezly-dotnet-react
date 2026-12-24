@@ -167,7 +167,7 @@ public sealed class ProductionStage1Tests
                 var auth = TestKit.WithHttp(new EhGezly.Api.Controllers.AuthController(context,
                     new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
                     {
-                        ["Jwt:Key"] = StrongProdJwt, ["Captcha:Enabled"] = "false" // direct-controller test gate
+                        ["Jwt:Key"] = StrongProdJwt
                     }).Build()));
                 var result = await auth.Login(new EhGezly.Api.Dtos.LoginDto { Email = "admin@example.test", Password = strongPassword });
                 var (status, body) = await TestKit.Result(result);

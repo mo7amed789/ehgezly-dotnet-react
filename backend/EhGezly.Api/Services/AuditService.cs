@@ -39,6 +39,9 @@ public static class AuditActions
     public const string ClinicUpdated = "clinic.updated";
     public const string ClinicActivated = "clinic.activated";
     public const string ClinicDeactivated = "clinic.deactivated";
+    public const string ClinicPhotoAdded = "clinic.photo_added";
+    public const string ClinicPhotoDeleted = "clinic.photo_deleted";
+    public const string ClinicPhotosReordered = "clinic.photos_reordered";
     public const string DoctorUpdated = "doctor.updated";
     public const string ReceptionistUpdated = "receptionist.updated";
     public const string AssignmentUpdated = "assignment.updated";
@@ -167,6 +170,7 @@ public sealed class AuditService
         "strikeId", "points", "specializationId", "requestedClinicId",
         "requestsNewClinic", "approvalStatus", "price", "durationMinutes",
         "inviteId", "boundToEmail", "expiresInDays", "regenerated",
+        "photoId", "photoCount", "photoKind",
     };
 
     private static readonly Regex CodePattern = new("^[A-Za-z0-9_.:-]+$", RegexOptions.Compiled);
@@ -188,7 +192,7 @@ public sealed class AuditService
         ["trigger"] = new(StringComparer.Ordinal)
             { "payment_attempt", "manual", "manual_sync", "scheduled", "background_sweep", "hold_expiry", "pay_cash_expired", "no_show_protection" },
         ["job"] = new(StringComparer.Ordinal) { "hold_expiry_sweep", "session_sync", "no_show_protection_sweep" },
-        ["endpoint"] = new(StringComparer.Ordinal) { "login", "password_reset_request", "reset_password", "auth", "register", "demo", "change_password", "captcha" },
+        ["endpoint"] = new(StringComparer.Ordinal) { "login", "password_reset_request", "reset_password", "auth", "register", "demo", "change_password" },
         ["targetRole"] = new(StringComparer.Ordinal)
             { "PlatformAdmin", "Receptionist", "Doctor", "Patient", "None" },
         ["refundType"] = new(StringComparer.Ordinal) { "Full", "Partial" },
@@ -199,6 +203,7 @@ public sealed class AuditService
         ["previousPriority"] = new(StringComparer.Ordinal) { "Routine", "Watch", "PriorityFollowUp" },
         ["newPriority"] = new(StringComparer.Ordinal) { "Routine", "Watch", "PriorityFollowUp" },
         ["approvalStatus"] = new(StringComparer.Ordinal) { "PendingApproval", "Approved", "Rejected" },
+        ["photoKind"] = new(StringComparer.Ordinal) { "Facade", "Entrance", "Landmark", "Street", "Other" },
     };
 
     private static readonly HashSet<string> AllowedErrorCodes = new(StringComparer.Ordinal)
@@ -386,7 +391,7 @@ public sealed class AuditService
         "dueAtUtc", "instructions", "milestoneTitle", "targetAtUtc", "description", "targetDate", "linkedAppointmentId",
         "fullName", "phone", "name", "address", "email", "subtitle", "specializationId",
         "price", "durationMinutes", "maxPatientsPerDay", "relationshipType", "achievement",
-        "practiceStartDate", "photoUrl", "clinicId",
+        "practiceStartDate", "photoUrl", "clinicId", "coordinates", "photos",
     };
 
     private static object NormalizeValue(string key, object value)

@@ -131,7 +131,15 @@ public static class Seed
         {
             new Clinic { Name = "مركز كير الطبي", Address = "مدينة نصر، القاهرة", Phone = "0226700001" },
             new Clinic { Name = "عيادات إيليت الصحية", Address = "القاهرة الجديدة، القاهرة", Phone = "0226700002" },
-            new Clinic { Name = "مركز هورايزون الطبي", Address = "المعادي، القاهرة", Phone = "0226700003" }
+            new Clinic { Name = "مركز هورايزون الطبي", Address = "المعادي، القاهرة", Phone = "0226700003" },
+            // Demo map pin: documented coordinates of Dr. Adel El-Far's clinics
+            // in El-Manzala (from the map project). The other demo clinics
+            // deliberately have no pin. Demo data only.
+            new Clinic
+            {
+                Name = "عيادات الدكتور عادل الفار", Address = "المنزلة، الدقهلية", City = "المنزلة",
+                Latitude = 31.1679992, Longitude = 31.7977545
+            }
         };
         db.Clinics.AddRange(clinics);
         await db.SaveChangesAsync();
@@ -153,6 +161,7 @@ public static class Seed
                 "استشاري طب وجراحة العيون", 0, 350m)
         };
 
+        var seededDoctors = new List<Doctor>();
         foreach (var (name, email, phone, spec, subtitle, clinicIdx, price) in doctorSeed)
         {
             var user = MakeUser(name, email, phone, Lookup.RoleDoctor);
@@ -166,8 +175,18 @@ public static class Seed
                 ConsultationPrice = price,
                 ConsultationDurationMinutes = 30
             });
+            seededDoctors.Add(doctor);
             db.Doctors.Add(doctor);
         }
+        // The El-Manzala demo clinic is a second clinic for an existing demo
+        // doctor (د. يوسف عادل, index 3) so the map has a real bookable pin in
+        // demo data without inventing a new account. Demo data only.
+        seededDoctors[3].DoctorClinics.Add(new DoctorClinic
+        {
+            Clinic = clinics[3],
+            ConsultationPrice = 400m,
+            ConsultationDurationMinutes = 30
+        });
 
         var receptionist = new Receptionist { User = reception };
         receptionist.ClinicReceptionists.Add(new ClinicReceptionist { Clinic = clinics[0] });

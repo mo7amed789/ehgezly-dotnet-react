@@ -15,8 +15,6 @@ using Microsoft.Extensions.Logging;
 namespace EhGezly.Tests;
 
 /// <summary>Actual Kestrel application, real migrations, disposable SQLite only.
-/// Captcha is disabled here (Captcha:Enabled=false test gate); captcha itself
-/// is covered by ManualPasswordResetCaptchaTests.</summary>
 internal sealed class NotificationTestHost : IAsyncDisposable
 {
     private readonly WebApplication _application;
@@ -38,7 +36,6 @@ internal sealed class NotificationTestHost : IAsyncDisposable
             ["ConnectionStrings:Default"] = $"Data Source={file.Path}",
             ["Database:MigrateOnStartup"] = "true", ["Database:Provider"] = "Sqlite",
             ["DemoMode"] = "false", ["Demo:Password"] = TestKit.DemoPassword, ["BackgroundJobs"] = jobs.ToString(),
-            ["Captcha:Enabled"] = "false",
             ["Jwt:Key"] = TestKit.Config()["Jwt:Key"],
             ["RateLimit:Auth:PermitLimit"] = "1000"
         };

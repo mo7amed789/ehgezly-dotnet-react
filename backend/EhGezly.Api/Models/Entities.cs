@@ -186,6 +186,10 @@ public class Clinic
     public string? City { get; set; }
     public string? Phone { get; set; }
     public string? Email { get; set; }
+    // Optional map pin (WGS84). Both set or both null; range-checked in the
+    // API (invalid_coordinates) and by CK_Clinics_Coordinates in the DB.
+    public double? Latitude { get; set; }
+    public double? Longitude { get; set; }
     // Doctor who added this clinic from their own portal (null = admin/seed created).
     // Only the creator (or the sole linked doctor) may edit the clinic's public details.
     public int? CreatedByDoctorID { get; set; }
@@ -193,6 +197,40 @@ public class Clinic
     public bool IsActive { get; set; } = true;
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime? UpdatedAt { get; set; }
+    public List<ClinicPhoto> Photos { get; set; } = new();
+}
+
+/// <summary>Real location photo of a clinic (facade/entrance/landmark/street)
+/// to help patients arrive. Hosted externally by URL only — the server never
+/// fetches it. SourceName + Attribution are required so every photo carries
+/// its rights/credit line; no photo is seeded without a documented source.</summary>
+public class ClinicPhoto
+{
+    public int ClinicPhotoID { get; set; }
+    public int ClinicID { get; set; }
+    public Clinic Clinic { get; set; } = null!;
+    public string Url { get; set; } = "";
+    public string SourceName { get; set; } = "";
+    public string Attribution { get; set; } = "";
+    public string? CaptionAr { get; set; }
+    public string? CaptionEn { get; set; }
+    public string Kind { get; set; } = ClinicPhotoKinds.Other; // Facade/Entrance/Landmark/Street/Other
+    public int SortOrder { get; set; }
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+}
+
+public static class ClinicPhotoKinds
+{
+    public const string Facade = "Facade";
+    public const string Entrance = "Entrance";
+    public const string Landmark = "Landmark";
+    public const string Street = "Street";
+    public const string Other = "Other";
+    public static readonly string[] All = { Facade, Entrance, Landmark, Street, Other };
+
+    /// <summary>Canonical casing for a kind, or null when not a known kind.</summary>
+    public static string? Normalize(string? kind) =>
+        All.FirstOrDefault(k => string.Equals(k, kind?.Trim(), StringComparison.OrdinalIgnoreCase));
 }
 
 public class DoctorClinic

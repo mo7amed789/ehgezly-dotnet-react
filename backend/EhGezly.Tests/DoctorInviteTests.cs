@@ -51,7 +51,7 @@ public class DoctorInviteTests
         Assert.NotEqual(token, stored.TokenHash);
         Assert.Equal(64, stored.TokenHash.Length);
 
-        var (vStatus, vBody) = await Result(await Auth(db).ValidateDoctorInvite(new DoctorInviteValidateDto(token)));
+        var (vStatus, vBody) = await Result(await Auth(db).ValidateDoctorInvite(new DoctorInviteValidateDto { Token = token }));
         Assert.Equal(200, vStatus);
         Assert.True(vBody!.Value.GetProperty("valid").GetBoolean());
         Assert.Equal("invited.doctor@example.com",
@@ -94,7 +94,7 @@ public class DoctorInviteTests
         }
         Assert.False(await db.Users.AnyAsync(u => u.Email == "invited.doctor@example.com"));
 
-        var (vStatus, _) = await Result(await Auth(db).ValidateDoctorInvite(new DoctorInviteValidateDto("bogus")));
+        var (vStatus, _) = await Result(await Auth(db).ValidateDoctorInvite(new DoctorInviteValidateDto { Token = "bogus" }));
         Assert.Equal(400, vStatus);
     }
 

@@ -723,6 +723,12 @@ namespace EhGezly.Api.Data.Migrations
                     b.Property<bool>("IsActive")
                         .HasColumnType("INTEGER");
 
+                    b.Property<double?>("Latitude")
+                        .HasColumnType("REAL");
+
+                    b.Property<double?>("Longitude")
+                        .HasColumnType("REAL");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(200)
@@ -738,7 +744,10 @@ namespace EhGezly.Api.Data.Migrations
 
                     b.HasIndex("CreatedByDoctorID");
 
-                    b.ToTable("Clinics");
+                    b.ToTable("Clinics", t =>
+                        {
+                            t.HasCheckConstraint("CK_Clinics_Coordinates", "(\"Latitude\" IS NULL AND \"Longitude\" IS NULL) OR (\"Latitude\" BETWEEN -90 AND 90 AND \"Longitude\" BETWEEN -180 AND 180)");
+                        });
                 });
 
             modelBuilder.Entity("EhGezly.Api.Models.ClinicPaymentPolicy", b =>
@@ -800,6 +809,61 @@ namespace EhGezly.Api.Data.Migrations
                             t.HasCheckConstraint("CK_ClinicPaymentPolicies_Amounts", "\"FixedDepositMinor\" >= 0 AND \"Version\" > 0 AND \"Currency\" = 'EGP'");
 
                             t.HasCheckConstraint("CK_ClinicPaymentPolicies_Model", "\"CollectionModel\" IN ('PlatformFullAmount','ClinicDirect','BookingDeposit') AND \"DepositCalculationType\" IN ('FixedAmount','Percentage','None')");
+                        });
+                });
+
+            modelBuilder.Entity("EhGezly.Api.Models.ClinicPhoto", b =>
+                {
+                    b.Property<int>("ClinicPhotoID")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Attribution")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CaptionAr")
+                        .HasMaxLength(300)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CaptionEn")
+                        .HasMaxLength(300)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("ClinicID")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("SortOrder")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("SourceName")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Url")
+                        .IsRequired()
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("ClinicPhotoID");
+
+                    b.HasIndex("ClinicID", "SortOrder");
+
+                    b.ToTable("ClinicPhotos", t =>
+                        {
+                            t.HasCheckConstraint("CK_ClinicPhotos_Kind", "\"Kind\" IN ('Facade','Entrance','Landmark','Street','Other')");
+
+                            t.HasCheckConstraint("CK_ClinicPhotos_SortOrder", "\"SortOrder\" >= 0");
                         });
                 });
 
@@ -2681,6 +2745,17 @@ namespace EhGezly.Api.Data.Migrations
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("EhGezly.Api.Models.ClinicPhoto", b =>
+                {
+                    b.HasOne("EhGezly.Api.Models.Clinic", "Clinic")
+                        .WithMany("Photos")
+                        .HasForeignKey("ClinicID")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Clinic");
+                });
+
             modelBuilder.Entity("EhGezly.Api.Models.ClinicReceptionist", b =>
                 {
                     b.HasOne("EhGezly.Api.Models.Clinic", "Clinic")
@@ -3191,6 +3266,11 @@ namespace EhGezly.Api.Data.Migrations
             modelBuilder.Entity("EhGezly.Api.Models.CareFollowUp", b =>
                 {
                     b.Navigation("Events");
+                });
+
+            modelBuilder.Entity("EhGezly.Api.Models.Clinic", b =>
+                {
+                    b.Navigation("Photos");
                 });
 
             modelBuilder.Entity("EhGezly.Api.Models.ClinicalNote", b =>

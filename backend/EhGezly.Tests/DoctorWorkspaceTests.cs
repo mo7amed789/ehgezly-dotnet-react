@@ -616,7 +616,7 @@ public sealed class DoctorWorkspaceTests
             const string round6E = "20261222111050_Round6EDisplayAuth";
             await db.GetService<IMigrator>().MigrateAsync(round6E);
             var pending = await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true);
-            Assert.Equal(new[] { "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement", "20261223092546_Round8FixAllHardening", "20261223194822_NoShowProtectionAndFlowCompletion", "20261223201321_DoctorSelfSignupApproval", "20261224050649_DoctorOwnClinic", "20261224053140_DoctorInvitesAndSessionSource", "20261224070000_SecurityReviewSessionClose", "20261224080000_RemoveEmailManualPasswordReset", "20261224090000_MergeFkOwnershipEventKey" }, pending);
+            Assert.Equal(new[] { "20261222155125_Round7ADoctorWorkspace", "20261223035544_Round7BCaseManagement", "20261223092546_Round8FixAllHardening", "20261223194822_NoShowProtectionAndFlowCompletion", "20261223201321_DoctorSelfSignupApproval", "20261224050649_DoctorOwnClinic", "20261224053140_DoctorInvitesAndSessionSource", "20261224070000_SecurityReviewSessionClose", "20261224080000_RemoveEmailManualPasswordReset", "20261224090000_MergeFkOwnershipEventKey", "20261224175108_ClinicMapCoordinates", "20261224175832_ClinicPhotos" }, pending);
             Assert.Empty(await DatabaseMigrator.ApplyPendingMigrationsAsync(db, true));
             var applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
             Assert.Contains("20261222155125_Round7ADoctorWorkspace", applied);

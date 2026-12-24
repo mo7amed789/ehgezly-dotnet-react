@@ -66,7 +66,6 @@ builder.Logging.AddFilter("Microsoft.AspNetCore.SignalR", LogLevel.None);
 builder.Logging.AddFilter("Microsoft.EntityFrameworkCore.Database.Command", LogLevel.None);
 
 builder.Services.AddSingleton(TimeProvider.System);
-builder.Services.AddSingleton<CaptchaService>();
 var paymentOptions = builder.Configuration.GetSection("Payments").Get<PaymentGatewayOptions>() ?? new PaymentGatewayOptions();
 paymentOptions.OnlineEnabled = builder.Configuration.GetValue<bool?>("Payments:OnlineEnabled")
     ?? isDevelopment;
@@ -251,18 +250,6 @@ builder.Services.AddRateLimiter(options =>
             QueueLimit = 0,
             AutoReplenishment = true
         }));
-    // Captcha issuance is cheap and needed before every login/register
-    // attempt (challenges are single-use), so it gets its own looser budget.
-    options.AddPolicy("captcha", context => RateLimitPartition.GetSlidingWindowLimiter(
-        partitionKey: PartitionKey(context),
-        factory: _ => new SlidingWindowRateLimiterOptions
-        {
-            PermitLimit = ClampLimit(builder.Configuration.GetValue("RateLimit:Captcha:PermitLimit", 60), 60),
-            Window = TimeSpan.FromSeconds(ClampWindow(builder.Configuration.GetValue("RateLimit:Captcha:WindowSeconds", 300), 300)),
-            SegmentsPerWindow = 5,
-            QueueLimit = 0,
-            AutoReplenishment = true
-        }));
     options.AddPolicy("public-contact", context => RateLimitPartition.GetSlidingWindowLimiter(
         PartitionKey(context),
         _ => new SlidingWindowRateLimiterOptions
@@ -305,7 +292,6 @@ builder.Services.AddRateLimiter(options =>
                 {
                     "/api/auth/login" => "login",
                     "/api/auth/password-reset/request" => "password_reset_request",
-                    "/api/auth/captcha" => "captcha",
                     "/api/auth/reset-password" => "reset_password",
                     "/api/auth/register" => "register",
                     _ => "auth"
@@ -477,6 +463,19 @@ using (var scope = app.Services.CreateScope())
     }
 }
 
+// Optional Google Maps JS (clinic map): the frontend only loads it when built
+// with VITE_GOOGLE_MAPS_API_KEY. The backend cannot see that build-time key, so
+// CSP widening is an explicit opt-in (Maps:GoogleMapsJsEnabled / env
+// Maps__GoogleMapsJsEnabled=true) set together with the frontend key. Default
+// off keeps script-src/connect-src at 'self' only.
+var googleMapsJsEnabled = builder.Configuration.GetValue("Maps:GoogleMapsJsEnabled", false);
+var contentSecurityPolicy = googleMapsJsEnabled
+    // Narrowest Maps allowance: script + connect to maps.googleapis.com only.
+    // Map tiles/photos are already covered by img-src https:; style-src keeps
+    // its existing 'unsafe-inline'. No other directive is weakened.
+    ? "default-src 'self'; script-src 'self' https://maps.googleapis.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https://maps.googleapis.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+    : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+
 app.UseForwardedHeaders();
 // B-21: HTTPS enforcement is config-gated (TLS terminates at Kestrel or the proxy).
 // Set Https:RequireHttps=true when Kestrel serves TLS directly or the proxy passes
@@ -493,9 +492,15 @@ app.Use(async (context, next) =>
         // B-26: reset links carry the token in the fragment; never leak a referrer there.
         headers["Referrer-Policy"] = context.Request.Path.StartsWithSegments("/reset-password")
             ? "no-referrer" : "strict-origin-when-cross-origin";
-        headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
-        // Low-7: connect-src 'self' (same-origin ws/wss included); https: images for doctor photos.
-        headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+        // geolocation=(self): the clinic map's "my location" button and the
+        // clinic form's "use my current location" need same-origin geolocation
+        // (still permission-gated by the browser, requested only on click, and
+        // the patient position is never sent to or stored by the server).
+        // Camera/microphone stay fully disabled.
+        headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(self)";
+        // Low-7: connect-src 'self' (same-origin ws/wss included); https: images
+        // for doctor/clinic photos. Maps widening only when opted in above.
+        headers["Content-Security-Policy"] = contentSecurityPolicy;
         if (context.Request.Path.StartsWithSegments("/api") ||
             context.Request.Path.StartsWithSegments("/hubs"))
         {
