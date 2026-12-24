@@ -79,6 +79,13 @@ export const staticPages: Record<Lang, Record<StaticKey, StaticPage>> = {
             'سعر الكشف تحدده العيادة لكل طبيب ويظهر بوضوح قبل تأكيد الحجز، ولا توجد رسوم خفية. الأسعار المعروضة بالجنيه المصري.',
           ],
         },
+        {
+          heading: 'نسيت كلمة المرور، ماذا أفعل؟',
+          body: [
+            'لا نرسل روابط إعادة تعيين كلمة المرور بالبريد الإلكتروني. اطلب من الاستقبال أو إدارة المنصة رابطًا سريًا لمرة واحدة؛ سيُسلَّم لك شخصيًا أو عبر وسيلة تثق بها، ومنه تعيّن كلمة مرور جديدة.',
+            'يمكنك أيضًا إرسال طلب استعادة من صفحة «نسيت كلمة المرور؟» لتصل الإدارة، وستتواصل معك بالرابط السري إن كان الحساب موجودًا.',
+          ],
+        },
       ],
     },
     privacy: {
@@ -96,7 +103,7 @@ export const staticPages: Record<Lang, Record<StaticKey, StaticPage>> = {
         {
           heading: 'كيف نستخدم البيانات؟',
           body: [
-            'لتشغيل خدمة الحجز وإدارة قوائم الانتظار وإرسال إشعارات الحجز والإلغاء والتذكير.',
+            'لتشغيل خدمة الحجز وإدارة قوائم الانتظار وعرض إشعارات الحجز والإلغاء والتذكير داخل المنصة فقط؛ لا نرسل بريدًا إلكترونيًا ولا نؤكد البريد.',
             'لتمكين العيادات وموظفي الاستقبال من تقديم الخدمة، ولإعداد تقارير مجمعة للإدارة.',
             'لا نبيع بياناتك ولا نشاركها مع أطراف خارجية لأغراض تسويقية.',
           ],
@@ -201,6 +208,13 @@ export const staticPages: Record<Lang, Record<StaticKey, StaticPage>> = {
           heading: 'How are fees set?',
           body: ['Each clinic sets the consultation fee for its doctors. The exact fee is shown before you confirm; prices are in EGP.'],
         },
+        {
+          heading: 'I forgot my password. What do I do?',
+          body: [
+            'We do not email password-reset links. Ask reception or the platform administration for a secret one-time link; it is handed to you in person or through a channel you trust, and you set a new password from it.',
+            'You can also send a recovery request from the “Forgot password?” page so administration sees it; they will reach you with the secret link if the account exists.',
+          ],
+        },
       ],
     },
     privacy: {
@@ -218,7 +232,7 @@ export const staticPages: Record<Lang, Record<StaticKey, StaticPage>> = {
         {
           heading: 'How we use data',
           body: [
-            'To operate booking, queues and notifications about bookings, cancellations and reminders.',
+            'To operate booking and queues and to show booking, cancellation and reminder notifications inside the platform only; we do not send email and there is no email verification step.',
             'To let clinics and receptionists deliver the service and to produce aggregated reports for administrators.',
             'We never sell your data or share it with third parties for marketing.',
           ],

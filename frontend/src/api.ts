@@ -7,6 +7,13 @@ export interface UserInfo {
   roles: string[];
   mustChangePassword?: boolean;
   phone?: string;
+  doctorSetup?: {
+    approvalStatus: string;
+    hasActiveAssignment: boolean;
+    hasActiveSchedule: boolean;
+    isVisibleToPatients: boolean;
+    isBookable: boolean;
+  } | null;
 }
 
 /** Login/register/demo response: session lives in the HttpOnly cookie, no token in body. */
@@ -40,6 +47,9 @@ export interface DoctorCard {
   durationMinutes: number;
   rating: number | null;
   reviewCount: number;
+  /** Earliest bookable slot across the doctor's clinics (UTC ISO), null when none. */
+  nextAvailableAt: string | null;
+  nextAvailableClinicId: number | null;
 }
 
 export interface Clinic {
@@ -47,6 +57,9 @@ export interface Clinic {
   name: string;
   address: string;
   phone: string | null;
+  /** Present on admin payloads; public list only returns active clinics. */
+  isActive?: boolean;
+  email?: string | null;
 }
 
 export interface Specialization {
@@ -61,6 +74,8 @@ export interface AvailabilitySession {
   endMinutes: number;
   capacity: number | null;
   bookedCount: number;
+  isBookable?: boolean;
+  source?: string;
   busy: { startMinutes: number; durationMinutes: number }[];
 }
 
@@ -122,6 +137,17 @@ export interface Appointment {
   holdExpiresAt: string | null;
   rating: number | null;
   rescheduledFromId: number | null;
+  /** No-show policy: patient must confirm attendance before the deadline. */
+  attendanceConfirmedAtUtc: string | null;
+  attendanceConfirmationDeadlineUtc: string | null;
+  attendanceConfirmationRequired: boolean;
+}
+
+/** GET /api/appointments/no-show-standing */
+export interface NoShowStanding {
+  activePoints: number;
+  restrictedUntilUtc: string | null;
+  maxActiveBookings: number | null;
 }
 
 export interface DoctorQueuePatient {
@@ -185,6 +211,8 @@ export interface QueueEntrySnapshot {
   ticketNumber: number;
   status: QueueEntryStatus;
   appointmentId: number;
+  /** Staff snapshots only; absent/null on patient-facing payloads. */
+  patientName?: string | null;
   joinedAtUtc: string;
   waitEstimate: QueueWaitEstimate;
 }
@@ -233,6 +261,9 @@ export interface DisplayPairingCreated {
   expiresAtUtc: string;
 }
 
+export type FamilyRelationship =
+  | 'Son' | 'Daughter' | 'Father' | 'Mother' | 'Spouse' | 'Brother' | 'Sister';
+
 export interface PatientProfile {
   id: number;
   fullName: string;
@@ -277,6 +308,8 @@ export interface SessionRow {
   endMinutes: number;
   capacity: number | null;
   bookedCount: number;
+  isBookable?: boolean;
+  source?: string;
 }
 
 export interface Reports {
@@ -468,6 +501,8 @@ export interface PublicDoctorProfile {
   photoUrl: string | null;
   rating: number | null;
   reviewCount: number;
+  nextAvailableAt?: string | null;
+  nextAvailableClinicId?: number | null;
   ratingBreakdown: { stars: number; count: number }[];
   clinics: {
     clinicId: number;
@@ -476,6 +511,7 @@ export interface PublicDoctorProfile {
     clinicPhone: string | null;
     price: number;
     durationMinutes: number;
+    nextAvailableAt?: string | null;
   }[];
   reviews: {
     rating: number;
@@ -504,6 +540,8 @@ export interface PublicClinicProfile {
     durationMinutes: number;
     rating: number | null;
     reviewCount: number;
+    nextAvailableAt?: string | null;
+    nextAvailableClinicId?: number | null;
   }[];
   schedules: {
     doctorId: number;
@@ -514,10 +552,70 @@ export interface PublicClinicProfile {
   }[];
 }
 
-export interface ForgotPasswordResponse {
-  ok: boolean;
-  message: string;
-  demo: { token: string; expiresInMinutes: number; note: string } | null;
+/**
+ * GET /api/auth/captcha — arithmetic challenge for login/register.
+ * The answer is sent back as `captchaAnswer` with `captchaId`; a wrong or
+ * expired answer is rejected by the server and the client fetches a fresh
+ * question. When the backend has CAPTCHA disabled it answers 404 (or a
+ * payload without id/question) and the field stays hidden.
+ */
+export interface CaptchaChallenge {
+  id: string | number;
+  question: string;
+}
+
+/**
+ * POST /api/auth/password-reset/request { email } — always returns the same
+ * generic acknowledgement whether or not the email is registered. No email
+ * is sent (SMTP was removed by product decision): reception/admin issue a
+ * secret one-time reset link instead, see AdminPasswordResetLink.
+ */
+export interface PasswordResetRequestResponse {
+  ok?: boolean;
+  message?: string;
+}
+
+/**
+ * POST /api/admin/users/{id}/password-reset-link — one-time secret link the
+ * admin copies and hands to the user through a trusted channel. `resetPath`
+ * is app-relative (e.g. `/#resetPassword=<token>`); it is shown once only.
+ */
+export interface AdminPasswordResetLink {
+  resetPath: string;
+  expiresAtUtc: string;
+}
+
+/** POST /api/reception/patients/{patientId}/password-reset-link — same
+ * one-time secret link, scoped to patients of the receptionist's clinics. */
+export type ReceptionPasswordResetLink = AdminPasswordResetLink;
+
+/** GET /api/admin/no-show-strikes — ids only, no patient names (PII). */
+export interface NoShowStrikeRow {
+  id: number;
+  userId: number;
+  patientId: number;
+  appointmentId: number;
+  kind: 'LateCancel' | 'AutoCancelUnconfirmed' | 'NoShow' | 'QueueNoShow' | 'AutoNoShow';
+  points: number;
+  createdAtUtc: string;
+  expiresAtUtc: string;
+  revokedAtUtc: string | null;
+  revokedByUserId: number | null;
+  revokeReason: string | null;
+}
+
+/** GET /api/admin/payments/attempts/reconciliation */
+export interface ReconciliationAttemptRow {
+  attemptId: number;
+  appointmentId: number;
+  purpose: string;
+  provider: string;
+  amountMinor: number;
+  currency: string;
+  status: string;
+  failureCode: string | null;
+  createdAtUtc: string;
+  expiresAtUtc: string;
 }
 
 export interface AuditLogItem {
@@ -674,6 +772,121 @@ export function parseAuthResponse(data: unknown): AuthResponse {
 export async function fetchMe(): Promise<UserInfo> {
   const data = await api<unknown>('/api/me', { suppressUnauthorizedHandler: true });
   return parseUserInfo(data);
+}
+
+/** Normalises a captcha payload; null when CAPTCHA is disabled/absent. */
+export function parseCaptcha(data: unknown): CaptchaChallenge | null {
+  if (!isRecord(data) || data.enabled === false) return null;
+  const { id, question } = data;
+  if ((typeof id !== 'string' && typeof id !== 'number') || id === ''
+    || typeof question !== 'string' || !question.trim()) {
+    return null;
+  }
+  return { id, question };
+}
+
+/**
+ * Fetches a fresh arithmetic CAPTCHA. Resolves null (field hidden, submit
+ * proceeds without captcha fields) when the backend has CAPTCHA disabled
+ * (404/501 or an empty payload); other failures propagate so the caller can
+ * hide the field and retry on the next submit attempt.
+ */
+export async function fetchCaptcha(): Promise<CaptchaChallenge | null> {
+  try {
+    const data = await api<unknown>('/api/auth/captcha',
+      { suppressUnauthorizedHandler: true });
+    return parseCaptcha(data);
+  } catch (e) {
+    if (e instanceof ApiError && (e.status === 404 || e.status === 501)) return null;
+    throw e;
+  }
+}
+
+/** Extracts a safe download filename from Content-Disposition, if present. */
+export function filenameFromContentDisposition(
+  header: string | null, fallback: string,
+): string {
+  if (!header) return fallback;
+  const star = header.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  const plain = header.match(/filename\s*=\s*"?([^";]+)"?/i);
+  const raw = star?.[1] ?? plain?.[1];
+  if (!raw) return fallback;
+  let name = raw.trim();
+  try { name = decodeURIComponent(name); } catch { /* keep raw name */ }
+  // Never let a server-supplied name escape the download folder.
+  name = name.replace(/[\\/]/g, '_').replace(/^\.+/, '').trim();
+  return name || fallback;
+}
+
+export interface DownloadedFile {
+  blob: Blob;
+  filename: string;
+}
+
+/**
+ * Authenticated file download (same-origin cookie + CSRF header, like every
+ * other request). Errors keep the unified ApiError shape so errorText works.
+ */
+export async function downloadFile(
+  path: string, fallbackFilename: string, options: ApiOptions = {},
+): Promise<DownloadedFile> {
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, suppressUnauthorizedHandler, signal, ...init } = options;
+  const headers = new Headers(init.headers);
+  headers.set('X-EhGezly-Client', 'web');
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  const onCallerAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  try {
+    const res = await fetch(path, {
+      ...init,
+      headers,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const data: unknown = await res.json().catch(() => null);
+      const record = isRecord(data) ? data : {};
+      const code = typeof record.code === 'string' && record.code
+        ? record.code
+        : typeof record.error === 'string' && record.error
+          ? record.error
+          : res.status === 401 ? 'unauthorized'
+            : res.status === 403 ? 'forbidden'
+              : res.status === 404 ? 'not_found'
+                : 'request_failed';
+      if (res.status === 401 && !suppressUnauthorizedHandler) unauthorizedHandler?.();
+      throw new ApiError(code, res.status);
+    }
+    return {
+      blob: await res.blob(),
+      filename: filenameFromContentDisposition(
+        res.headers.get('Content-Disposition'), fallbackFilename),
+    };
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
+    if (timedOut) throw new ApiError('timeout', 0);
+    if (e instanceof DOMException && e.name === 'AbortError') throw e;
+    throw new ApiError('network_error', 0);
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onCallerAbort);
+  }
+}
+
+/** GET /api/admin/reports/export.csv?from&to — admin reports CSV export. */
+export function downloadReportsCsv(from: string, to: string): Promise<DownloadedFile> {
+  const q = new URLSearchParams();
+  if (from) q.set('from', from);
+  if (to) q.set('to', to);
+  const qs = q.toString();
+  return downloadFile(
+    `/api/admin/reports/export.csv${qs ? `?${qs}` : ''}`, 'ehgezly-reports.csv');
 }
 
 export function parseQueueSnapshot(data: unknown): QueueSnapshot {
@@ -952,4 +1165,46 @@ export interface WrapUpRequest {
   nextFollowUpDueAtUtc?: string | null;
   nextFollowUpPlan?: string | null;
   nextFollowUpBookNow?: { sessionId: number; startMinutes: number } | null;
+}
+
+
+export interface DoctorApplication {
+  doctorId: number;
+  userId: number;
+  fullName: string;
+  email: string;
+  phone: string;
+  specializationId: number;
+  specialty: string;
+  licenseNumber: string | null;
+  bio: string | null;
+  experienceYears: number | null;
+  approvalStatus: string;
+  rejectionReason: string | null;
+  requestedClinicId: number | null;
+  requestedClinicName: string | null;
+  requestedClinicAddress: string | null;
+  requestsNewClinic: boolean;
+  createdAt: string;
+  reviewedAtUtc: string | null;
+}
+
+/** A clinic linked to the signed-in doctor (GET /api/doctor/clinics). */
+export interface MyClinic {
+  clinicId: number;
+  name: string;
+  address: string;
+  city: string | null;
+  phone: string | null;
+  email: string | null;
+  clinicActive: boolean;
+  isCreator: boolean;
+  canEditClinicDetails: boolean;
+  assignmentActive: boolean;
+  price: number;
+  durationMinutes: number;
+  maxPatientsPerDay: number | null;
+  workingDays: number[];
+  startTime: string | null;
+  endTime: string | null;
 }

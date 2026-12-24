@@ -62,13 +62,22 @@ const AUDIT_INDEXES = [
   'IX_AuditLogs_OccurredAtUtc', 'IX_AuditLogs_ActorUserId', 'IX_AuditLogs_Action',
   'IX_AuditLogs_EntityType_EntityId',
 ];
-const ROUND4_TABLES = ['NotificationOutbox', 'NotificationPreferences'];
-const ROUND4_INDEXES = [
-  'IX_NotificationOutbox_DeduplicationKey',
+// Round 4 added NotificationOutbox + NotificationPreferences; the
+// 2026-12-24 email-removal migration drops NotificationOutbox (no SMTP in
+// this product) and adds PasswordResetLinks. Requirements below are gated
+// on which side of that migration the backup sits.
+const ROUND4_TABLES = ['NotificationPreferences'];
+const PRE_EMAIL_REMOVAL_TABLES = ['NotificationOutbox'];
+const PRE_EMAIL_REMOVAL_INDEXES = [
   'IX_NotificationOutbox_LeaseExpiresAtUtc',
   'IX_NotificationOutbox_RecipientUserID',
   'IX_NotificationOutbox_Status_AvailableAtUtc',
 ];
+const EMAIL_REMOVAL_TABLES = ['PasswordResetLinks'];
+const EMAIL_REMOVAL_INDEXES = [
+  'IX_PasswordResetLinks_TokenHash', 'IX_PasswordResetLinks_UserID_ExpiresAtUtc',
+];
+const LATER_TABLES = ['NoShowStrikes', 'DoctorInvites'];
 const ROUND5_TABLES = [
   'ClinicPaymentPolicies', 'AppointmentFinancialTerms', 'PaymentAttempts',
   'PaymentProviderEvents', 'PaymentRefundRequests',
@@ -126,11 +135,22 @@ const ROUND7B_INDEXES = [
   'IX_CareFollowUpEvents_CareFollowUpId_CreatedAtUtc', 'IX_CareFollowUps_LastMissedAppointmentId',
 ];
 const BUILTIN_MIGRATIONS = [
-  '20261219110358_Round3Baseline', '20261219112536_Round3AuditLogs',
-  '20261219143408_Round4Notifications', '20261219205607_Round5APaymentArchitecture',
-  '20261221200522_Round6AClinicQueues', '20261222111050_Round6EDisplayAuth',
-  '20261222155125_Round7ADoctorWorkspace', '20261223035544_Round7BCaseManagement',
+  '20261219110358_Round3Baseline',
+  '20261219112536_Round3AuditLogs',
+  '20261219143408_Round4Notifications',
+  '20261219205607_Round5APaymentArchitecture',
+  '20261221200522_Round6AClinicQueues',
+  '20261222111050_Round6EDisplayAuth',
+  '20261222155125_Round7ADoctorWorkspace',
+  '20261223035544_Round7BCaseManagement',
   '20261223092546_Round8FixAllHardening',
+  '20261223194822_NoShowProtectionAndFlowCompletion',
+  '20261223201321_DoctorSelfSignupApproval',
+  '20261224050649_DoctorOwnClinic',
+  '20261224053140_DoctorInvitesAndSessionSource',
+  '20261224070000_SecurityReviewSessionClose',
+  '20261224080000_RemoveEmailManualPasswordReset',
+  '20261224090000_MergeFkOwnershipEventKey',
 ];
 // Expected migration list: scripts/schema/migrations.json (array of ids, or {migrations:[...]})
 // overrides the built-in list so a new migration does not require editing this tool.
@@ -150,8 +170,11 @@ const ROUND9_INDEXES = [
   'IX_DoctorSessions_DoctorID_ClinicID_SessionDate_StartTime',
   'IX_DoctorSchedules_DoctorID_ClinicID_DayOfWeek_StartTime',
   'IX_Appointments_SessionID_QueueNumber', 'IX_Appointments_BookedByUserID_IdempotencyKey',
-  'IX_NotificationOutbox_RecipientUserID_DeduplicationKey',
 ];
+// Pre-email-removal only: dropped with NotificationOutbox in 20261224080000.
+const PRE_EMAIL_REMOVAL_ROUND9_INDEXES = ['IX_NotificationOutbox_RecipientUserID_DeduplicationKey'];
+// Merge migration (20261224090000): EventKey exactly-once index.
+const MERGE_INDEXES = ['IX_Notifications_UserID_RelatedAppointmentID_EventKey'];
 // Definition checks (M12): a same-named index with the wrong uniqueness/columns must fail.
 const INDEX_DEFS = {
   IX_Users_NormalizedEmail: { table: 'Users', unique: true, columns: ['NormalizedEmail'] },
@@ -169,6 +192,10 @@ const INDEX_DEFS = {
     { table: 'Payments', unique: true, columns: ['AppointmentID', 'Purpose'], partial: true },
   IX_NotificationOutbox_RecipientUserID_DeduplicationKey:
     { table: 'NotificationOutbox', unique: true, columns: ['RecipientUserID', 'DeduplicationKey'], partial: true },
+  IX_Notifications_UserID_RelatedAppointmentID_EventKey:
+    { table: 'Notifications', unique: true, columns: ['UserID', 'RelatedAppointmentID', 'EventKey'], partial: true },
+  IX_PasswordResetLinks_TokenHash:
+    { table: 'PasswordResetLinks', unique: true, columns: ['TokenHash'] },
 };
 
 function parseArgs(argv) {
@@ -309,6 +336,9 @@ function inspect(file, shaExpected) {
     const round7aMigrated = hasMigrationSuffix('Round7ADoctorWorkspace');
     const round7bMigrated = hasMigrationSuffix('Round7BCaseManagement');
     const round8Migrated = hasMigrationSuffix('Round8FixAllHardening');
+    const emailRemoved = hasMigrationSuffix('RemoveEmailManualPasswordReset');
+    const mergeMigrated = hasMigrationSuffix('MergeFkOwnershipEventKey');
+    res.emailRemoved = emailRemoved;
     res.round7aMigrated = round7aMigrated;
     res.round7bMigrated = round7bMigrated;
     res.round8Migrated = round8Migrated;
@@ -325,6 +355,17 @@ function inspect(file, shaExpected) {
     res.missingTables = CORE_TABLES.filter(t => !tableSet.has(t));
     if (auditMigrated && !tableSet.has('AuditLogs')) res.missingTables.push('AuditLogs');
     if (round4Migrated) res.missingTables.push(...ROUND4_TABLES.filter(t => !tableSet.has(t)));
+    if (round4Migrated && !emailRemoved)
+      res.missingTables.push(...PRE_EMAIL_REMOVAL_TABLES.filter(t => !tableSet.has(t)));
+    if (emailRemoved) {
+      res.missingTables.push(...EMAIL_REMOVAL_TABLES.filter(t => !tableSet.has(t)));
+      // A post-removal DB still carrying the outbox is not the current schema.
+      if (tableSet.has('NotificationOutbox')) res.missingTables.push('NotificationOutbox:should_be_dropped');
+    }
+    if (hasMigrationSuffix('NoShowProtectionAndFlowCompletion') && !tableSet.has('NoShowStrikes'))
+      res.missingTables.push('NoShowStrikes');
+    if (hasMigrationSuffix('DoctorInvitesAndSessionSource') && !tableSet.has('DoctorInvites'))
+      res.missingTables.push('DoctorInvites');
     if (round5Migrated) res.missingTables.push(...ROUND5_TABLES.filter(t => !tableSet.has(t)));
     if (round6Migrated) res.missingTables.push(...ROUND6_TABLES.filter(t => !tableSet.has(t)));
     if (round6eMigrated) res.missingTables.push(...ROUND6E_TABLES.filter(t => !tableSet.has(t)));
@@ -337,13 +378,16 @@ function inspect(file, shaExpected) {
       ...CORE_INDEXES,
       ...(round5Migrated ? ['IX_Payments_AppointmentID_Purpose'] : ['IX_Payments_AppointmentID']),
       ...(tableSet.has('AuditLogs') || auditMigrated ? AUDIT_INDEXES : []),
-      ...(round4Migrated ? ROUND4_INDEXES.filter(i => !(round8Migrated && i === 'IX_NotificationOutbox_DeduplicationKey')) : []),
+      ...(round4Migrated && !emailRemoved ? PRE_EMAIL_REMOVAL_INDEXES : []),
+      ...(emailRemoved ? EMAIL_REMOVAL_INDEXES : []),
+      ...(mergeMigrated ? MERGE_INDEXES : []),
       ...(round5Migrated ? ROUND5_INDEXES : []),
       ...(round6Migrated ? ROUND6_INDEXES : []),
       ...(round6eMigrated ? ROUND6E_INDEXES : []),
       ...(round7aMigrated ? ROUND7A_INDEXES.filter(i => !(round7bMigrated && i === 'IX_CareCases_DoctorId')) : []),
       ...(round7bMigrated ? ROUND7B_INDEXES : []),
-      ...(migrations.length > 8 ? ROUND9_INDEXES : [])
+      ...(round8Migrated ? ROUND9_INDEXES : []),
+      ...(round8Migrated && !emailRemoved ? PRE_EMAIL_REMOVAL_ROUND9_INDEXES : [])
     ];
     res.missingIndexes = requiredIndexes.filter(i => !indexSet.has(i));
     // Definition checks: uniqueness/columns/partial + trigger body must actually guard.
@@ -364,7 +408,8 @@ function inspect(file, shaExpected) {
     if (!res.missingTables.length) {
       for (const t of CORE_TABLES) res.counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get().c;
       if (tableSet.has('AuditLogs')) res.counts.AuditLogs = db.prepare('SELECT COUNT(*) AS c FROM "AuditLogs"').get().c;
-      for (const t of ROUND4_TABLES) if (tableSet.has(t)) res.counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get().c;
+      for (const t of [...ROUND4_TABLES, ...PRE_EMAIL_REMOVAL_TABLES, ...EMAIL_REMOVAL_TABLES, ...LATER_TABLES])
+        if (tableSet.has(t)) res.counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get().c;
       for (const t of ROUND5_TABLES) if (tableSet.has(t)) res.counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get().c;
       for (const t of ROUND6_TABLES) if (tableSet.has(t)) res.counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get().c;
       for (const t of ROUND6E_TABLES) if (tableSet.has(t)) res.counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get().c;

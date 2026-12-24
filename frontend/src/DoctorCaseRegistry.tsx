@@ -10,6 +10,7 @@ import {
   caseStatusBadge, caseStatusLabel, followUpLabel, milestoneStatusLabel,
 } from './caseHelpers';
 import { cairoToday } from './time';
+import { useConfirm } from './components/ConfirmDialog';
 
 export interface DoctorCaseRegistryProps {
   t: Dict;
@@ -22,6 +23,7 @@ export interface DoctorCaseRegistryProps {
 
 export function DoctorCaseRegistry(props: DoctorCaseRegistryProps) {
   const { t, lang, showToast, onOpenPatient, onRefreshWorkspace, initialCaseId } = props;
+  const confirm = useConfirm();
   const [filters, setFilters] = useState({ clinicId: '', status: '', priority: '', q: '' });
   const [query, setQuery] = useState('');
   const [list, setList] = useState<CaseListResponse | null>(null);
@@ -161,7 +163,7 @@ export function DoctorCaseRegistry(props: DoctorCaseRegistryProps) {
   async function closeSelected() {
     if (!detail) return;
     if (!closeOutcome.trim()) { showToast(t.caseOutcomeRequired); return; }
-    if (!window.confirm(t.closeCaseConfirm)) return;
+    if (!await confirm({ title: t.closeCase, message: t.closeCaseConfirm, confirmLabel: t.closeCase, danger: true })) return;
     await runAction(() => post(`/api/doctor-workspace/cases/${detail.header.caseId}/close`, {
       version, outcome: closeOutcome.trim(),
     }), t.caseClosed);

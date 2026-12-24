@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Isolated Production-mode Stage 1 dry run against the published Release output.
-// Uses only a new disposable SQLite DB under the OS temp dir and a loopback-only SMTP sink.
+// Uses only a new disposable SQLite DB under the OS temp dir. No email/SMTP
+// exists in this product: password resets are manual one-time links.
 // Never touches backend/EhGezly.Api/ehgezly.db or any external service.
 //
 // Usage: node scripts/production-dry-run.mjs [--write-doc] [--skip-browser] [--skip-backup]
@@ -69,7 +70,6 @@ const RECEPTION_PASSWORD = drySecret('EHGEZLY_DRYRUN_RECEPTION_PASSWORD', genPas
 const RECEPTION_NEW_PASSWORD = drySecret('EHGEZLY_DRYRUN_RECEPTION_NEW_PASSWORD', genPassword);
 const PATIENT_PASSWORD = drySecret('EHGEZLY_DRYRUN_PATIENT_PASSWORD', genPassword);
 const PATIENT_NEW_PASSWORD = drySecret('EHGEZLY_DRYRUN_PATIENT_NEW_PASSWORD', genPassword);
-const SMTP_PASSWORD = drySecret('EHGEZLY_DRYRUN_SMTP_PASSWORD', genPassword);
 const JWT_KEY = drySecret('EHGEZLY_DRYRUN_JWT_KEY', () => randomBytes(48).toString('hex'));
 const WRONG_PASSWORD = genPassword();
 const RATE_WRONG_PASSWORD = genPassword();
@@ -101,7 +101,7 @@ const results = {
   security: {},
   adminBootstrap: {},
   e2e: {},
-  email: {},
+  manualPasswordReset: {},
   rateLimit: {},
   browser: {},
   backup: {},
@@ -150,46 +150,6 @@ function dbTool(args) {
   return JSON.parse(r.stdout.trim().split(/\r?\n/).filter(Boolean).pop());
 }
 
-const smtp = await startSmtpServer();
-function startSmtpServer() {
-  return new Promise((resolve) => {
-    const messages = [];
-    const server = net.createServer((socket) => {
-      socket.setEncoding('utf8');
-      let buffer = '';
-      let inData = false;
-      let dataLines = [];
-      const send = (line) => socket.write(line + '\r\n');
-      socket.write('220 loopback.test ready\r\n');
-      socket.on('data', (chunk) => {
-        buffer += chunk;
-        let idx;
-        while ((idx = buffer.indexOf('\r\n')) >= 0) {
-          const line = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 2);
-          if (inData) {
-            if (line === '.') { inData = false; messages.push(dataLines.join('\r\n')); dataLines = []; send('250 queued locally'); }
-            else dataLines.push(line.startsWith('..') ? line.slice(1) : line);
-            continue;
-          }
-          if (/^(EHLO|HELO)/i.test(line)) send('250 loopback.test');
-          else if (/^AUTH/i.test(line)) send('235 2.7.0 authenticated');
-          else if (/^MAIL FROM:/i.test(line)) send('250 sender ok');
-          else if (/^RCPT TO:/i.test(line)) send('250 recipient ok');
-          else if (/^DATA$/i.test(line)) { inData = true; send('354 end with dot'); }
-          else if (/^QUIT$/i.test(line)) { send('221 bye'); socket.end(); }
-          else send('250 ok');
-        }
-      });
-      socket.on('error', () => {});
-    });
-    server.listen(0, '127.0.0.1', () => resolve({
-      server, messages, port: server.address().port,
-      close: () => new Promise((r) => server.close(() => r())),
-    }));
-  });
-}
-
 function productionEnv(dbFile, overrides = {}) {
   return {
     ...process.env,
@@ -203,23 +163,6 @@ function productionEnv(dbFile, overrides = {}) {
     Payments__OnlineEnabled: 'false',
     Payments__Currency: 'EGP',
     Payments__AllowSimulatedOutsideDevelopment: 'false',
-    Email__Enabled: 'true',
-    Email__Provider: 'Smtp',
-    Email__ActivationUtc: '2020-01-02T00:00:00Z',
-    Email__PublicBaseUrl: 'https://app.example.test',
-    Email__FromAddress: 'no-reply@example.test',
-    Email__FromName: 'EhGezly',
-    Email__SmtpHost: '127.0.0.1',
-    Email__SmtpPort: String(smtp.port),
-    Email__SmtpUsername: 'loopback-user',
-    Email__SmtpPassword: SMTP_PASSWORD,
-    Email__UseTls: 'false',
-    Email__AllowInsecureLocalSmtp: 'true',
-    Email__TimeoutSeconds: '5',
-    Email__BatchSize: '10',
-    Email__PollIntervalSeconds: '1',
-    Email__MaxAttempts: '3',
-    Email__LeaseSeconds: '10',
     Jwt__Key: JWT_KEY,
     Jwt__Issuer: 'EhGezly',
     Jwt__Audience: 'EhGezly',
@@ -301,48 +244,26 @@ async function api(method, route, { token, body, headers = {}, expected = 200, b
   return { status: response.status, text, json, headers: response.headers };
 }
 
-function decodeMime(raw) {
-  raw = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const output = [raw];
-  const headerEnd = raw.indexOf('\n\n');
-  if (headerEnd < 0) return raw;
-  const boundary = /boundary\s*=\s*"?([^";\r\n]+)"?/i.exec(raw.slice(0, headerEnd))?.[1]?.trim();
-  if (!boundary) return raw;
-  for (const part of raw.slice(headerEnd + 2).split(`--${boundary}`)) {
-    if (part.startsWith('--')) continue;
-    const pe = part.indexOf('\n\n');
-    if (pe < 0) continue;
-    const ph = part.slice(0, pe);
-    const pb = part.slice(pe + 2).replace(/\n+$/, '');
-    let decoded = pb;
-    try {
-      if (/Content-Transfer-Encoding:\s*base64/i.test(ph)) decoded = Buffer.from(pb.replace(/\s+/g, ''), 'base64').toString('utf8');
-      else if (/Content-Transfer-Encoding:\s*quoted-printable/i.test(ph)) {
-        const qp = pb.replace(/=\r?\n/g, '');
-        const bytes = [];
-        for (let i = 0; i < qp.length; i++) {
-          if (qp[i] === '=' && i + 2 < qp.length && /^[0-9A-Fa-f]{2}$/.test(qp.slice(i + 1, i + 3))) {
-            bytes.push(parseInt(qp.slice(i + 1, i + 3), 16)); i += 2;
-          } else bytes.push(qp.charCodeAt(i) & 0xff);
-        }
-        decoded = Buffer.from(bytes).toString('utf8');
-      }
-    } catch { /* keep raw */ }
-    output.push(decoded);
-  }
-  return output.join('\n');
-}
-async function waitEmail(predicate, label, timeout = 15000) {
-  return waitFor(() => smtp.messages.map((m) => ({ raw: m, decoded: decodeMime(m) })).find(predicate), label, timeout, 250);
+
+// Arithmetic captcha is enforced on register/login in Production: fetch a
+// challenge and solve it like a human would (question: "ما ناتج a + b؟").
+async function withCaptcha(body) {
+  const r = await api('GET', '/api/auth/captcha');
+  const m = /(\d+)\s*([+\-×x*])\s*(\d+)/.exec(r.json.question);
+  assert.ok(m, `unparseable captcha question: ${r.json.question}`);
+  const a = Number(m[1]), b = Number(m[3]);
+  const answer = m[2] === '+' ? a + b : m[2] === '-' ? a - b : a * b;
+  return { ...body, captchaId: r.json.id, captchaAnswer: String(answer) };
 }
 
 // ---------------------------------------------------------------------------
 // 1) Explicit migrations + Round 7A/7B verification + admin bootstrap CLI
 // ---------------------------------------------------------------------------
-efUpdate(dbPath); // all nine migrations on a new disposable DB
+efUpdate(dbPath); // all sixteen migrations on a new disposable DB
 const mainInfo = dbTool(['verify', dbPath]);
 assert.equal(mainInfo.ok, true);
-assert.equal(mainInfo.migrations.length, 9);
+assert.equal(mainInfo.migrations.length, 16);
+assert.equal(mainInfo.emailRemoved, true);
 assert.equal(mainInfo.round7aMigrated, true);
 assert.equal(mainInfo.round7bMigrated, true);
 assert.deepEqual(mainInfo.missingTables, []);
@@ -383,7 +304,7 @@ results.adminBootstrap = { weakPasswordRejected: true, firstRunCreated: true, se
 // ---------------------------------------------------------------------------
 // 2) Production fail-fast matrix (spawn actual published Release host)
 // ---------------------------------------------------------------------------
-efUpdate(pendingDb, '20261222155125_Round7ADoctorWorkspace'); // seven migrations only -> Round 7B + Round 8 pending
+efUpdate(pendingDb, '20261222155125_Round7ADoctorWorkspace'); // seven migrations only -> later migrations pending
 const failFastCases = [
   ['missing-database', { ConnectionStrings__Default: `Data Source=${missingDb}` }, /does not exist/i],
   ['pending-migrations', { ConnectionStrings__Default: `Data Source=${pendingDb}` }, /pending EF Core migrations/i],
@@ -394,12 +315,6 @@ const failFastCases = [
   ['jwt-weak-variety', { Jwt__Key: 'a'.repeat(72) }, /Jwt:Key/i],
   ['simulated-online-enabled', { Payments__Provider: 'Simulated', Payments__OnlineEnabled: 'true' }, /simulated provider/i],
   ['demo-mode-true', { DemoMode: 'true' }, /DemoMode=true is not allowed/i],
-  ['email-base-url-http', { Email__PublicBaseUrl: 'http://app.example.test' }, /Email:PublicBaseUrl/i],
-  ['email-base-url-local', { Email__PublicBaseUrl: 'https://localhost' }, /Email:PublicBaseUrl/i],
-  ['email-capture-provider', { Email__Provider: 'Capture' }, /Email:Provider=Capture/i],
-  ['smtp-missing-host', { Email__SmtpHost: '' }, /Enabled SMTP delivery requires/i],
-  ['smtp-placeholder-creds', { Email__SmtpUsername: 'REPLACE_ME', Email__SmtpPassword: 'REPLACE_ME_LONG_PASSWORD_1234' }, /Enabled SMTP delivery requires/i],
-  ['smtp-tls-disabled-remote', { Email__SmtpHost: 'smtp.example.test', Email__UseTls: 'false', Email__AllowInsecureLocalSmtp: 'true' }, /Enabled SMTP delivery requires/i],
 ];
 for (const [name, overrides, pattern] of failFastCases) {
   const env = productionEnv(dbPath, overrides);
@@ -481,7 +396,7 @@ results.security = {
 // Demo disabled in Production
 const demo = await api('POST', '/api/auth/demo', { body: { role: 'PlatformAdmin' }, expected: 404 });
 assert.equal(demo.status, 404);
-const adminLogin = await api('POST', '/api/auth/login', { body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD } });
+const adminLogin = await api('POST', '/api/auth/login', { body: await withCaptcha({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD }) });
 adminToken = adminLogin.json.token; tokens.admin = adminToken;
 assert.equal(adminLogin.json.user.roles[0], 'PlatformAdmin');
 const me = await api('GET', '/api/me', { token: adminToken });
@@ -560,9 +475,9 @@ results.e2e.sessionWindow = { todaySessionId: created.sessionId, bookingSessionI
   bookingStartMinutes, lateNightShift };
 
 // Patient registration + cash booking + online payment rejection
-const reg = await api('POST', '/api/auth/register', { body: {
+const reg = await api('POST', '/api/auth/register', { body: await withCaptcha({
   fullName: 'Patient Stage One', email: PATIENT_EMAIL, phone: PHONE_PATIENT, password: PATIENT_PASSWORD,
-} });
+}) });
 patientToken = reg.json.token; tokens.patientOld = patientToken;
 assert.equal(reg.json.user.roles[0], 'Patient');
 const profiles = await api('GET', '/api/patients/mine', { token: patientToken });
@@ -590,7 +505,7 @@ results.e2e.onlineCheckoutDisabled = { book: onlineBook.status, payOnline: payOn
 // Staff logins. Admin-created staff have MustChangePassword=true: the first
 // login may only call /api/me, change-password, and logout until changed.
 async function staffLogin(email, password, newPassword) {
-  const login = await api('POST', '/api/auth/login', { body: { email, password } });
+  const login = await api('POST', '/api/auth/login', { body: await withCaptcha({ email, password }) });
   let token = login.json.token;
   let cookie = login.headers.get('set-cookie');
   if (login.json.user?.mustChangePassword) {
@@ -607,11 +522,11 @@ doctorToken = doctorAuth.token;
 receptionToken = receptionAuth.token;
 tokens.doctor = doctorToken; tokens.reception = receptionToken;
 
-// Loopback email receipt for the booking
-const bookingEmail = await waitEmail((m) => m.decoded.includes('patient.stage1@clinic.test') && m.decoded.includes('تم تأكيد الحجز'), 'booking email');
-assert.ok(bookingEmail.raw.toLowerCase().includes('multipart/alternative'));
-assert.ok(bookingEmail.decoded.includes('dir="rtl"'));
-results.email.bookingReceipt = { received: true, to: PATIENT_EMAIL, multipart: true, arabicRtl: true };
+// In-app booking notification (no email is sent in this product)
+const patientNotifs = await api('GET', '/api/notifications', { token: patientToken });
+const notifRows = Array.isArray(patientNotifs.json) ? patientNotifs.json : patientNotifs.json.items ?? [];
+assert.ok(notifRows.some((n) => (n.title ?? '').includes('تم تأكيد الحجز')), 'booking in-app notification missing');
+results.manualPasswordReset.bookingNotificationInApp = true;
 
 // Receptionist check-in, queue, SignalR, estimate, /display pairing/live/revocation
 const checkedIn = await api('POST', `/api/appointments/${created.appointmentId}/status`, { token: receptionToken, body: { status: 'CheckedIn' } });
@@ -880,26 +795,34 @@ const apptRow = afterPay.json.find((a) => a.id === created.appointmentId);
 assert.ok(apptRow, 'patient appointment missing after payment');
 results.e2e.cashCollection = { paid: true, appointmentId: created.appointmentId };
 
-// Password reset through loopback SMTP, single-use token
-const forgot = await api('POST', '/api/auth/forgot-password', { body: { email: PATIENT_EMAIL } });
+// Manual password reset: generic public request (no email), admin generates
+// a one-time secret link and hands it over; the token is single-use.
+const forgot = await api('POST', '/api/auth/password-reset/request', { body: { email: PATIENT_EMAIL } });
 assert.equal(forgot.json.ok, true);
-const resetEmail = await waitEmail((m) => m.decoded.includes(PATIENT_EMAIL) && m.decoded.includes('reset-password#token='), 'password reset email');
-const resetToken = /reset-password#token=([A-Za-z0-9_\-.%]+)/.exec(resetEmail.decoded)?.[1];
-assert.ok(resetToken && resetToken.length > 30);
-assert.ok(resetEmail.decoded.includes('https://app.example.test/reset-password#token='), 'reset URL must use trusted HTTPS base');
+const forgotUnknown = await api('POST', '/api/auth/password-reset/request', { body: { email: 'nobody.stage1@clinic.test' } });
+assert.deepEqual(forgotUnknown.json, forgot.json, 'reset request must not enumerate accounts');
+const adminUsers = await api('GET', '/api/admin/users', { token: adminToken });
+const patientUser = (Array.isArray(adminUsers.json) ? adminUsers.json : adminUsers.json.items ?? [])
+  .find((u) => u.email === PATIENT_EMAIL);
+assert.ok(patientUser?.id, 'patient user not found in admin users');
+const linkRes = await api('POST', `/api/admin/users/${patientUser.id}/password-reset-link`, { token: adminToken, body: {} });
+const resetToken = /#resetPassword=([A-Za-z0-9_\-.%]+)/.exec(linkRes.json.resetPath ?? '')?.[1];
+assert.ok(resetToken && resetToken.length > 30, 'manual reset link token missing');
 const reset = await api('POST', '/api/auth/reset-password', { body: { token: resetToken, newPassword: PATIENT_NEW_PASSWORD } });
 assert.equal(reset.json.ok, true);
 const reuse = await api('POST', '/api/auth/reset-password', { body: { token: resetToken, newPassword: REUSE_PASSWORD }, expected: 400 });
 assert.equal(reuse.status, 400);
-const oldLogin = await api('POST', '/api/auth/login', { body: { email: PATIENT_EMAIL, password: PATIENT_PASSWORD }, expected: 401 });
-const newLogin = await api('POST', '/api/auth/login', { body: { email: PATIENT_EMAIL, password: PATIENT_NEW_PASSWORD } });
+const oldLogin = await api('POST', '/api/auth/login', { body: await withCaptcha({ email: PATIENT_EMAIL, password: PATIENT_PASSWORD }), expected: 401 });
+const newLogin = await api('POST', '/api/auth/login', { body: await withCaptcha({ email: PATIENT_EMAIL, password: PATIENT_NEW_PASSWORD }) });
 patientToken = newLogin.json.token; tokens.patientNew = patientToken;
-results.email.passwordReset = { received: true, trustedHttpsUrl: true, singleUse: true, oldPasswordRejected: true, newLoginOk: true };
+results.manualPasswordReset = { ...results.manualPasswordReset, genericRequest: true, noEnumeration: true,
+  adminLinkIssued: true, singleUse: true, oldPasswordRejected: true, newLoginOk: true };
 
-// Cash payment receipt email arrives too
-const paymentEmail = await waitEmail((m) => m.decoded.includes('تم استلام الدفع'), 'cash payment email');
-assert.ok(paymentEmail.decoded.includes('dir="rtl"'));
-results.email.cashReceipt = { received: true, arabicRtl: true };
+// Cash payment in-app notification arrives too
+const payNotifs = await api('GET', '/api/notifications', { token: patientToken });
+const payRows = Array.isArray(payNotifs.json) ? payNotifs.json : payNotifs.json.items ?? [];
+assert.ok(payRows.some((n) => (n.title ?? '').includes('تم استلام الدفع')), 'cash payment in-app notification missing');
+results.manualPasswordReset.cashNotificationInApp = true;
 
 // Audit, reporting, payments
 const auditApi = await api('GET', '/api/admin/audit-logs?pageSize=100', { token: adminToken });
@@ -953,7 +876,7 @@ results.e2e.auditReporting = { auditTotal: auditApi.json.total, actionsVerified:
   round7bRows: dbRound7b };
 
 // Sanitized auth errors
-const badLogin = await api('POST', '/api/auth/login', { body: { email: PATIENT_EMAIL, password: WRONG_PASSWORD }, expected: 401 });
+const badLogin = await api('POST', '/api/auth/login', { body: await withCaptcha({ email: PATIENT_EMAIL, password: WRONG_PASSWORD }), expected: 401 });
 const malformed = await api('POST', '/api/auth/login', { body: '{"email":', expected: 400 });
 for (const r of [badLogin, malformed]) {
   for (const bad of ['Exception', 'StackTrace', '   at ', '.cs', 'SQLite', 'C:\\', '/backend/', 'C:\\Users']) {
@@ -981,7 +904,6 @@ for (const [label, route, token] of [
 }
 for (const marker of MARKERS) {
   assert.ok(!dbAuditText.includes(marker), `audit leaked ${marker}`);
-  assert.ok(!smtp.messages.map(decodeMime).join('\n').includes(marker), `SMTP email leaked ${marker}`);
 }
 // Check stored SignalR events and host logs collected so far.
 const hubEventsText = JSON.stringify([...staffEvents, ...displayEvents]);
@@ -990,7 +912,7 @@ results.e2e.markerLeakScan = { views: Object.keys(leakViews).length + 1, migrati
 
 // Host log redaction scan (main host) before stopping
 let mainLogText = hostLogs.filter((l) => l.label === 'main').map((l) => l.stdout + l.stderr).join('\n');
-const allSecrets = [...new Set([JWT_KEY, SMTP_PASSWORD, ADMIN_PASSWORD, DOCTOR_PASSWORD, DOCTOR_NEW_PASSWORD, RECEPTION_PASSWORD, RECEPTION_NEW_PASSWORD, REUSE_PASSWORD, RATE_PASSWORD, BACKUP_PASSPHRASE,
+const allSecrets = [...new Set([JWT_KEY, ADMIN_PASSWORD, DOCTOR_PASSWORD, DOCTOR_NEW_PASSWORD, RECEPTION_PASSWORD, RECEPTION_NEW_PASSWORD, REUSE_PASSWORD, RATE_PASSWORD, BACKUP_PASSPHRASE,
   PATIENT_PASSWORD, PATIENT_NEW_PASSWORD, WRONG_PASSWORD, RATE_WRONG_PASSWORD,
   tokens.admin, tokens.doctor, tokens.reception, tokens.patientOld, tokens.patientNew,
   created.displayToken, created.pairingCode, resetToken, ...MARKERS])].filter(Boolean);
@@ -1021,14 +943,14 @@ try {
   assert.ok(!spoofed.headers.get('strict-transport-security'), 'untrusted X-Forwarded-Proto must not activate HSTS');
   results.security.untrustedForwardedProtoIgnored = true;
   for (let i = 0; i < 3; i++) {
-    await api('POST', '/api/auth/login', { body: { email: ADMIN_EMAIL, password: RATE_WRONG_PASSWORD }, expected: 401 });
+    await api('POST', '/api/auth/login', { body: await withCaptcha({ email: ADMIN_EMAIL, password: RATE_WRONG_PASSWORD }), expected: 401 });
   }
   const limited = await api('POST', '/api/auth/login', { body: { email: ADMIN_EMAIL, password: RATE_WRONG_PASSWORD }, expected: 429 });
   assert.equal(limited.json.error, 'rate_limited');
   const limitedRoutes = [];
   for (const [method, route, body] of [
     ['POST', '/api/auth/register', { fullName: 'Rate Test', email: 'rate@clinic.test', phone: '01000000099', password: RATE_PASSWORD }],
-    ['POST', '/api/auth/forgot-password', { email: PATIENT_EMAIL }],
+    ['POST', '/api/auth/password-reset/request', { email: PATIENT_EMAIL }],
     ['POST', '/api/auth/reset-password', { token: 'invalid', newPassword: RATE_PASSWORD }],
     ['POST', '/api/display/pair', { code: 'ABCD-EFGH' }],
     ['POST', '/api/display/session', { code: 'ABCD-EFGH' }],
@@ -1106,7 +1028,7 @@ const drill = JSON.parse(restoreRun.stdout.slice(restoreRun.stdout.indexOf('{'))
 assert.equal(drill.ok, true);
 assert.equal(drill.cleanedUp, true);
 assert.equal(drill.migrationsOk, true);
-assert.equal(drill.migrations.length, 9);
+assert.equal(drill.migrations.length, 16);
 assert.equal(drill.integrity, 'ok');
 assert.equal(drill.foreignKeyViolations, 0);
 assert.equal(drill.round7aImmutability?.noteUpdateRejected, true);
@@ -1130,7 +1052,6 @@ results.backup = {
 // 7) Stop, verify no listener on port 5090, clean temp files, write summary doc
 // ---------------------------------------------------------------------------
 for (const child of [...hosts]) await stopHost(child);
-await smtp.close();
 const portClosed = await new Promise((resolve) => {
   const socket = net.connect(port, '127.0.0.1');
   socket.once('connect', () => { socket.destroy(); resolve(false); });
@@ -1473,7 +1394,7 @@ function writeDocReport(r) {
   const lines = [];
   lines.push('# Stage 1 Production-Mode Dry Run — Recorded Results');
   lines.push('');
-  lines.push(`Recorded at ${r.finishedAt}. Isolated disposable SQLite database and loopback-only SMTP; published Release output on 127.0.0.1:5090. No external service, live DB, or real message was used.`);
+  lines.push(`Recorded at ${r.finishedAt}. Isolated disposable SQLite database; published Release output on 127.0.0.1:5090. No external service or live DB was used. No email/SMTP exists in this product.`);
   lines.push('');
   lines.push('## Production fail-fast matrix');
   lines.push('');
@@ -1496,9 +1417,9 @@ function writeDocReport(r) {
   lines.push(JSON.stringify(r.e2e, null, 2));
   lines.push('```');
   lines.push('');
-  lines.push('## Loopback SMTP / email');
+  lines.push('## Manual password reset (no email)');
   lines.push('```json');
-  lines.push(JSON.stringify(r.email, null, 2));
+  lines.push(JSON.stringify(r.manualPasswordReset, null, 2));
   lines.push('```');
   lines.push('');
   lines.push('## Auth rate limits');

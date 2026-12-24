@@ -87,7 +87,8 @@ const ledger = db.prepare('SELECT Amount, RefundedAmount FROM Payments WHERE Pai
 assert.equal(report.grossCapturedFunds, ledger.reduce((s, p) => s + Number(p.Amount), 0));
 assert.equal(report.netCapturedFunds, ledger.reduce((s, p) => s + Number(p.Amount) - Number(p.RefundedAmount), 0));
 assert.equal(db.prepare('SELECT COUNT(*) AS n FROM Notifications WHERE RelatedAppointmentID=?').get(booking.id).n, 5);
-assert.equal(db.prepare("SELECT COUNT(*) AS n FROM NotificationOutbox WHERE json_extract(PayloadJson,'$.appointmentId')=?").get(booking.id).n, 5);
+// Email/SMTP removed (2026-12-24): no NotificationOutbox table exists any more.
+assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='NotificationOutbox'").get().n, 0);
 assert.equal(db.prepare('SELECT COUNT(*) AS n FROM Appointments').get().n - before, 3);
 assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
 assert.equal(db.prepare('PRAGMA foreign_key_check').all().length, 0);

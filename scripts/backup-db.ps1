@@ -14,8 +14,18 @@
 # - Appends one line per run to backups\backup.log.
 # - -Label <name> changes the file prefix (e.g. -Label pre-migration). Only ehgezly-* backups are
 #   retention-managed; other labels are protected pre-upgrade/manual backups.
+# - Encryption is fail-closed: without EHGEZLY_BACKUP_PASSPHRASE in the ENVIRONMENT
+#   (never a parameter/argv, never appsettings) the script refuses to write anything
+#   unless -AllowPlaintext is passed explicitly. The passphrase must be at least
+#   12 characters.
+# - Restore-check (default ON): after publishing, the new backup is proven
+#   restorable via db-tool restore-test (checksum + decrypt with the env
+#   passphrase + integrity/FK/schema + disposable write probe). A failed
+#   restore-check deletes the just-published backup, logs FAILED, throws, and
+#   never prunes older backups. -SkipRestoreCheck opts out explicitly (not
+#   recommended for scheduled runs).
 #
-# Usage:  powershell -ExecutionPolicy Bypass -File scripts\backup-db.ps1 [-Keep 14] [-Label ehgezly] [-Source <db>] [-BackupDir <dir>]
+# Usage:  powershell -ExecutionPolicy Bypass -File scripts\backup-db.ps1 [-Keep 14] [-Label ehgezly] [-Source <db>] [-BackupDir <dir>] [-SkipRestoreCheck]
 
 param(
     [int]$Keep = 0,
@@ -23,6 +33,7 @@ param(
     [string]$Db = '',
     [string]$BackupDir = '',
     [switch]$AllowPlaintext,
+    [switch]$SkipRestoreCheck,
     # File-name label. 'ehgezly' backups are retention-managed; any other label (for example
     # 'pre-migration') is treated as a protected manual/pre-upgrade backup and never pruned.
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9-]*$')]
@@ -139,7 +150,10 @@ if (-not (Test-Path -LiteralPath $tool)) { throw "db-tool.mjs not found: $tool" 
 
 $encrypt = -not $AllowPlaintext -and -not [string]::IsNullOrEmpty($env:EHGEZLY_BACKUP_PASSPHRASE)
 if (-not $encrypt -and -not $AllowPlaintext) {
-    Write-Warning 'EHGEZLY_BACKUP_PASSPHRASE is not set: writing a PLAINTEXT backup (medical/financial data). Set the passphrase env var to encrypt, or pass -AllowPlaintext to acknowledge.'
+    throw 'EHGEZLY_BACKUP_PASSPHRASE is not set: refusing to write a PLAINTEXT backup of medical/financial data. Set the passphrase env var, or pass -AllowPlaintext explicitly to acknowledge.'
+}
+if ($encrypt -and $env:EHGEZLY_BACKUP_PASSPHRASE.Length -lt 12) {
+    throw 'EHGEZLY_BACKUP_PASSPHRASE is too short (minimum 12 characters): refusing to encrypt with a weak passphrase.'
 }
 $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss-fff') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
 $dest = Join-Path $BackupDir ("$Label-$stamp.db" + $(if ($encrypt) { '.enc' } else { '' }))
@@ -170,6 +184,25 @@ $sidecarTmp = $dest + '.sha256.tmp-' + [Guid]::NewGuid().ToString('N').Substring
 Set-Content -LiteralPath $sidecarTmp -Value ("{0}  {1}" -f $sha, $leaf) -Encoding ASCII
 Move-Item -LiteralPath $sidecarTmp -Destination ($dest + '.sha256') -Force
 
+# ---- 2b) Restore-check: prove the published backup actually restores ----
+# Runs BEFORE retention so a bad new backup can never cause pruning of older
+# good ones. db-tool reads the passphrase from the environment only.
+$restoreCheck = 'skipped'
+if (-not $SkipRestoreCheck) {
+    $restoreRaw = & $node $tool 'restore-test' $dest '--sha256' $sha 2>&1 | Out-String
+    $restoreCode = $LASTEXITCODE
+    $restoreResult = $null
+    try { $restoreResult = ($restoreRaw.Trim() -split "`r?`n" | Select-Object -Last 1) | ConvertFrom-Json } catch { }
+    if ($restoreCode -ne 0 -or -not $restoreResult -or -not $restoreResult.ok) {
+        $err = if ($restoreResult -and $restoreResult.error) { $restoreResult.error } else { ($restoreRaw -replace "\s+", ' ').Trim() }
+        Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath ($dest + '.sha256') -Force -ErrorAction SilentlyContinue
+        Add-Content -LiteralPath $log -Value ("{0} FAILED error=restore_check_failed detail={1} file={2} source={3}" -f $logStamp, $err, $leaf, $Source) -Encoding UTF8
+        throw "Restore-check failed for $leaf ($err): backup deleted, older backups untouched."
+    }
+    $restoreCheck = 'ok'
+}
+
 # ---- 3) Retention (only after a verified backup; only managed names inside $BackupDir) ----
 $removed = @()
 $managed = Get-ChildItem -LiteralPath $BackupDir -File |
@@ -187,13 +220,14 @@ if ($managed.Count -gt $Keep) {
 }
 
 # ---- 4) Log line ----
-$line = ("{0} OK {1} bytes={2} sha256={3} source={4} durationMs={5} integrity={6} fkViolations={7} tablesMissing={8} triggersMissing={9} indexesMissing={10} attempts={11} removed={12}" -f `
+$line = ("{0} OK {1} bytes={2} sha256={3} source={4} durationMs={5} integrity={6} fkViolations={7} tablesMissing={8} triggersMissing={9} indexesMissing={10} attempts={11} removed={12} encrypted={13} restoreCheck={14}" -f `
         $logStamp, $leaf, $result.size, $sha, $Source, $result.durationMs, $result.integrity,
         $result.foreignKeyViolations, ($result.missingTables -join ','), ($result.missingTriggers -join ','),
-        ($result.missingIndexes -join ','), $result.attempts, ($removed -join ','))
+        ($result.missingIndexes -join ','), $result.attempts, ($removed -join ','),
+        $encrypt.ToString().ToLowerInvariant(), $restoreCheck)
 Add-Content -LiteralPath $log -Value $line -Encoding UTF8
 
 Write-Output ("backup: {0} ({1} bytes) sha256={2}" -f $dest, $result.size, $sha)
-Write-Output ("verified: integrity={0} fkViolations={1} missingTables={2} missingTriggers={3} durationMs={4}" -f `
-        $result.integrity, $result.foreignKeyViolations, @($result.missingTables).Count, @($result.missingTriggers).Count, $sw.ElapsedMilliseconds)
+Write-Output ("verified: integrity={0} fkViolations={1} missingTables={2} missingTriggers={3} durationMs={4} restoreCheck={5}" -f `
+        $result.integrity, $result.foreignKeyViolations, @($result.missingTables).Count, @($result.missingTriggers).Count, $sw.ElapsedMilliseconds, $restoreCheck)
 if ($removed.Count -gt 0) { Write-Output ("pruned: " + ($removed -join ', ')) }

@@ -16,6 +16,10 @@ export function errorText(t: Dict, e: unknown, fallback?: string): string {
     invalid_response: t.invalidResponse,
     account_locked: t.accountLocked,
     invalid_credentials: t.invalidCredentials,
+    captcha_invalid: t.captchaWrong,
+    captcha_expired: t.captchaWrong,
+    captcha_required: t.captchaWrong,
+    invalid_captcha: t.captchaWrong,
     unauthorized: t.sessionExpired,
     session_expired: t.sessionExpired,
     password_too_weak: t.passwordTooWeak,
@@ -32,6 +36,9 @@ export function errorText(t: Dict, e: unknown, fallback?: string): string {
     forbidden: t.forbiddenError,
     not_found: t.notFoundError,
     validation_failed: t.validationError,
+    doctor_pending_approval: t.doctorPendingApproval,
+    doctor_application_rejected: t.doctorApplicationRejected,
+    identity_conflict: t.emailAlreadyRegistered,
   };
   if (code && map[code]) return map[code];
   if (e instanceof ApiError) {

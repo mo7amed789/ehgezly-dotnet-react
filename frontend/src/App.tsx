@@ -1,29 +1,39 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, post, put, del, ApiError, fetchMe, parseAuthResponse, parseQueueSnapshot,
+  api, post, put, del, ApiError, fetchMe, fetchCaptcha, downloadReportsCsv,
+  parseAuthResponse, parseQueueSnapshot,
   setUnauthorizedHandler,
   type Appointment, type AppNotification, type Availability, type Clinic, type PublicCapabilities,
   type DoctorCard, type PatientProfile, type Reports, type SessionRow,
   type Specialization, type UserInfo, type AuthResponse,
-  type SchedulesResponse, type Schedule, type ScheduleException, type AdminUser, type AdminDoctor,
+  type SchedulesResponse, type Schedule, type ScheduleException, type AdminUser, type AdminDoctor, type DoctorApplication,
   type ReceptionistRow, type AssignmentRow, type ReviewRow, type ContactMessageRow,
   type AdminPaymentsResponse, type PaymentRow, type PublicDoctorProfile,
-  type PublicClinicProfile, type ForgotPasswordResponse, type QueueSnapshot, type QueueWaitEstimate,
+  type PublicClinicProfile, type CaptchaChallenge, type AdminPasswordResetLink,
+  type NoShowStrikeRow, type ReconciliationAttemptRow,
+  type QueueSnapshot, type QueueWaitEstimate,
   type QueueDisplayDeviceRow, type DisplayPairingCreated,
   type DoctorWorkspaceOverview, type DoctorTimeline, type DoctorFollowUp,
   type FollowUpSlot,
-  type PatientHistory,
+  type PatientHistory, type NoShowStanding, type FamilyRelationship, type MyClinic,
 } from './api';
 import {
   dict, specialtyName, statusName, paymentStatusName, payMethodName, roleName,
   type Dict, type Lang,
 } from './i18n';
 import { staticPages, dayNames, type StaticKey } from './content';
+import { parseHashRoute, portalHash, resolvePortalRoute } from './portalRouting';
 import { useQueueRealtime, type QueueConnectionStatus } from './queueRealtime';
 import { cairoDateTime, casePriorityBadge, casePriorityLabel, caseStatusBadge, caseStatusLabel, followUpBadge, followUpLabel } from './caseHelpers';
 import { cairoParts, cairoToday, fmtDate, fmtTime, initials, minorMoney, money, newKey } from './time';
 import { errorText } from './errorText';
-import { Brand, Icon, Modal, Stars, Stat } from './components/ui';
+import {
+  bookingFormSubmitAction, canConfirmBooking, nextBookingStep,
+  previousBookingStep, REVIEW_CONFIRM_DELAY_MS, type BookingStep,
+} from './bookingFlow';
+import { Brand, Icon, Modal, NextAvailableChip, Stars, Stat } from './components/ui';
+import { ConfirmProvider, useConfirm } from './components/ConfirmDialog';
+import { AdminTableControls, matchesSearch, usePagedSearch } from './components/AdminTable';
 
 // Heavy portal-only views are code-split (M6): patients/visitors never download
 // the audit log, case registry, visit-support or follow-up handoff bundles.
@@ -43,13 +53,13 @@ const LandingTop = lazy(() => import('./Landing').then((m) => ({ default: m.Land
 const LandingBottom = lazy(() => import('./Landing').then((m) => ({ default: m.LandingBottom })));
 
 function Lazy({ t, children }: { t: Dict; children: React.ReactNode }) {
-  return <Suspense fallback={<div className="card empty" role="status">{t.loading}</div>}>{children}</Suspense>;
+  return <Suspense fallback={<div className="card empty empty-state" role="status">{t.loading}</div>}>{children}</Suspense>;
 }
 
 type Page = 'dashboard' | 'find' | 'walkin' | 'appointments' | 'family' | 'payments'
   | 'notifications' | 'queue' | 'schedule' | 'doctors' | 'clinics' | 'sessions' | 'reports'
-  | 'schedules' | 'assignments' | 'receptionists' | 'users' | 'reviews' | 'inbox' | 'auditlogs' | 'history'
-  | 'followups';
+  | 'schedules' | 'doctorInvites' | 'assignments' | 'receptionists' | 'users' | 'reviews' | 'inbox' | 'auditlogs' | 'history'
+  | 'followups' | 'doctorApplications' | 'myClinics' | 'strikes';
 
 const menus: Record<string, [Page, string, keyof Dict][]> = {
   Patient: [
@@ -61,6 +71,7 @@ const menus: Record<string, [Page, string, keyof Dict][]> = {
   Doctor: [
     ['dashboard', 'home', 'clinicalWorkspace'], ['appointments', 'calendar', 'appointments'],
     ['queue', 'queue', 'liveQueue'], ['schedule', 'calendar', 'mySchedule'],
+    ['myClinics', 'clinic', 'myClinics'],
     ['notifications', 'bell', 'notifications'],
   ],
   Receptionist: [
@@ -71,15 +82,38 @@ const menus: Record<string, [Page, string, keyof Dict][]> = {
   ],
   PlatformAdmin: [
     ['dashboard', 'home', 'dashboard'], ['doctors', 'doctor', 'doctors'],
+    ['doctorApplications', 'check', 'doctorApplications'],
+    ['doctorInvites', 'bell', 'doctorInvites'],
     ['clinics', 'clinic', 'clinics'], ['assignments', 'family', 'assignments'],
     ['sessions', 'calendar', 'sessions'], ['schedules', 'queue', 'schedules'],
     ['appointments', 'calendar', 'appointments'], ['payments', 'money', 'payments'],
     ['receptionists', 'family', 'receptionists'], ['users', 'family', 'users'],
+    ['strikes', 'bell', 'noShowStrikes'],
     ['reviews', 'check', 'reviewsMod'], ['inbox', 'bell', 'inbox'],
     ['auditlogs', 'queue', 'auditLogs'],
     ['reports', 'chart', 'reports'], ['notifications', 'bell', 'notifications'],
   ],
 };
+
+// Bottom-nav picks are deliberate per role (5 thumb-reachable destinations),
+// not the first five sidebar entries. Icons/labels still come from `menus`.
+const bottomNavPages: Record<string, Page[]> = {
+  Patient: ['dashboard', 'find', 'appointments', 'queue', 'notifications'],
+  Doctor: ['dashboard', 'appointments', 'queue', 'myClinics', 'notifications'],
+  Receptionist: ['dashboard', 'walkin', 'appointments', 'queue', 'payments'],
+  PlatformAdmin: ['dashboard', 'doctors', 'appointments', 'payments', 'reports'],
+};
+
+// Sidebar grouping for the long PlatformAdmin menu (15 entries). `menus`
+// itself is unchanged, so pageTitle lookups keep working as before.
+const adminNavGroups: [keyof Dict, Page[]][] = [
+  ['navGroupOverview', ['dashboard']],
+  ['navGroupDirectory', ['doctors', 'doctorApplications', 'doctorInvites', 'clinics', 'assignments']],
+  ['navGroupScheduling', ['sessions', 'schedules', 'appointments']],
+  ['navGroupFinance', ['payments', 'reports']],
+  ['navGroupPeople', ['receptionists', 'users', 'strikes']],
+  ['navGroupOversight', ['reviews', 'inbox', 'auditlogs', 'notifications']],
+];
 
 const LANG_KEY = 'ehgezly-lang';
 
@@ -89,6 +123,8 @@ function storedLang(): Lang {
 }
 
 export default function App() {
+  const hash = useHashString();
+  const hashRoute = parseHashRoute(hash);
   const [lang, setLangState] = useState<Lang>(storedLang);
   const t = dict[lang];
   const [user, setUser] = useState<UserInfo | null>(null);
@@ -97,14 +133,19 @@ export default function App() {
   const [toast, setToast] = useState('');
   const [modal, setModal] = useState<{ title: string; body: React.ReactNode } | null>(null);
   const [resetTokenFromUrl, setResetTokenFromUrl] = useState('');
+  const [inviteTokenFromUrl, setInviteTokenFromUrl] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [pendingBooking, setPendingBooking] = useState<DoctorCard | null>(null);
+  const [focusedAppointmentId, setFocusedAppointmentId] = useState<number | null>(null);
   const [bootError, setBootError] = useState(false);
   const toastTimer = useRef<number | undefined>(undefined);
   const userRef = useRef<UserInfo | null>(null);
   useEffect(() => { userRef.current = user; }, [user]);
   const langRef = useRef(lang);
   useEffect(() => { langRef.current = lang; }, [lang]);
+  const pageRef = useRef<Page>('dashboard');
+  useEffect(() => { pageRef.current = page; }, [page]);
+  const prevHashRef = useRef(hash);
 
   const [doctors, setDoctors] = useState<DoctorCard[]>([]);
   const [clinics, setClinics] = useState<Clinic[]>([]);
@@ -136,17 +177,27 @@ export default function App() {
       : 'Eh Gezly — احجزلي | Medical booking platform';
   }, [lang]);
 
-  // Reset token arrives in the URL fragment (#token=…) so it never hits server
-  // logs; strip it from the address bar/history immediately after reading (M1).
+  // Secret one-time links arrive in the URL fragment (#resetPassword=<token>
+  // for password reset, #doctorInvite=<token> for doctor invites; legacy
+  // #token=<token> is still read as a reset link) so they never hit server
+  // logs; strip them from the address bar/history immediately after reading
+  // (M1). There is no email verification any more (SMTP removed): reset links
+  // are issued by reception/admin and handed over through a trusted channel.
+  // Runs on hash changes too, so pasting a link into an open tab works.
   useEffect(() => {
-    const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-    const query = new URLSearchParams(window.location.search);
-    const token = fragment.get('token') ?? query.get('token');
-    if (token) {
-      setResetTokenFromUrl(token);
-      window.history.replaceState({}, '', window.location.pathname);
-    }
-  }, []);
+    if (hashRoute.name !== 'token') return;
+    const fragment = new URLSearchParams(hash.replace(/^#/, ''));
+    const invite = fragment.get('doctorInvite');
+    const reset = fragment.get('resetPassword') ?? fragment.get('token');
+    if (!invite && !reset) return;
+    // Syncing the URL fragment (external system) into state, once per link.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (invite) setInviteTokenFromUrl(invite);
+    else if (reset) setResetTokenFromUrl(reset);
+    window.history.replaceState({}, '', window.location.pathname + window.location.search);
+    // The stripped URL fires no hashchange; resync the hash state manually.
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+  }, [hash, hashRoute.name]);
 
   const role = user && user.roles.includes(activeRole) ? activeRole : (user?.roles[0] ?? '');
 
@@ -205,6 +256,11 @@ export default function App() {
     setSessions([]); setReports(null);
     setPage('dashboard');
     setModal(null);
+    setFocusedAppointmentId(null);
+    if (parseHashRoute(window.location.hash).name === 'portal') {
+      window.history.replaceState({}, '', window.location.pathname + window.location.search + '#/');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    }
   }, []);
 
   // Central 401 handling (H2): an expired/revoked session clears all sensitive
@@ -255,8 +311,9 @@ export default function App() {
     const parsed = parseAuthResponse(data);
     setUser(parsed.user);
     setActiveRole(parsed.user.roles[0] ?? '');
-    setPage('dashboard');
     setModal(null);
+    setResetTokenFromUrl('');
+    setInviteTokenFromUrl('');
     setBootError(false);
     if (!parsed.user.mustChangePassword) {
       await loadPortal(parsed.user);
@@ -275,9 +332,17 @@ export default function App() {
   const go = useCallback((p: Page) => {
     setPage(p);
     setSidebarOpen(false);
+    if (window.location.hash !== portalHash(p)) {
+      window.location.hash = portalHash(p);
+    }
     window.scrollTo(0, 0);
     void refresh();
   }, [refresh]);
+
+  const focusAppointment = useCallback((id: number) => {
+    setFocusedAppointmentId(id);
+    go('appointments');
+  }, [go]);
 
   const toggleLang = useCallback(() => {
     const next: Lang = langRef.current === 'ar' ? 'en' : 'ar';
@@ -288,8 +353,8 @@ export default function App() {
         try {
           const prefs = await api<{
             preferredLanguage: 'ar' | 'en';
-            emailRemindersEnabled: boolean;
-            emailUpdatesEnabled: boolean;
+            emailRemindersEnabled?: boolean;
+            emailUpdatesEnabled?: boolean;
           }>('/api/notifications/preferences');
           await put('/api/notifications/preferences', { ...prefs, preferredLanguage: next });
         } catch { /* local persistence already applied */ }
@@ -301,16 +366,73 @@ export default function App() {
     setActiveRole(next);
     setPage('dashboard');
     setSidebarOpen(false);
+    window.history.replaceState({}, '',
+      window.location.pathname + window.location.search + portalHash('dashboard'));
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
     window.scrollTo(0, 0);
+  }, []);
+
+  // Secret-link modals are derived from the token state, not from `modal`,
+  // so setModal(null) alone leaves them on screen (the invalid-invite
+  // cancel button did nothing). Closing must forget the token and leave a
+  // clean home hash with no token fragment.
+  const closeUrlTokenModal = useCallback(() => {
+    setModal(null);
+    setResetTokenFromUrl('');
+    setInviteTokenFromUrl('');
+    if (parseHashRoute(window.location.hash).name === 'token' || window.location.hash === '') {
+      window.history.replaceState({}, '',
+        window.location.pathname + window.location.search + '#/');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    }
   }, []);
 
   const ctx = useMemo<Ctx>(() => ({
     t, lang, user, role, doctors, clinics, specs, appointments, patients,
-    notifications, sessions, reports, onlinePaymentsEnabled, showToast, setModal, setPendingBooking,
+    notifications, sessions, reports, onlinePaymentsEnabled, showToast, setModal, closeUrlTokenModal, setPendingBooking,
     refresh, go, afterAuth, setLang, switchRole,
+    updateUser: setUser, focusedAppointmentId, focusAppointment,
   }), [t, lang, user, role, doctors, clinics, specs, appointments, patients,
-    notifications, sessions, reports, onlinePaymentsEnabled, showToast, refresh, setPendingBooking,
-    go, afterAuth, setLang, switchRole]);
+    notifications, sessions, reports, onlinePaymentsEnabled, showToast, closeUrlTokenModal, refresh, setPendingBooking,
+    go, afterAuth, setLang, switchRole, focusedAppointmentId, focusAppointment]);
+
+  // Portal hash routing (#/portal/{page}): refresh, back and forward restore
+  // the page for the active role; an unknown or cross-role hash lands on the
+  // role's default page with a message and a normalised URL. Public
+  // doctor/clinic hashes overlay the portal and are left alone; a guest's
+  // portal hash is kept so sign-in can honour the deep link.
+  useEffect(() => {
+    const hashChanged = prevHashRef.current !== hash;
+    prevHashRef.current = hash;
+    if (loading || hashRoute.name === 'token') return;
+    if (!user) {
+      if (hashRoute.name === 'unknown') {
+        showToast(dict[langRef.current].unknownRoute);
+        window.history.replaceState({}, '',
+          window.location.pathname + window.location.search + '#/');
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      }
+      return;
+    }
+    if (user.mustChangePassword) return;
+    if (hashRoute.name === 'doctor' || hashRoute.name === 'clinic') return;
+    const allowed = (menus[role] ?? menus.Patient).map(([pg]) => pg);
+    const resolved = resolvePortalRoute(hashRoute, allowed, 'dashboard');
+    if (resolved.unknown) showToast(dict[langRef.current].unknownRoute);
+    if (resolved.normalize && window.location.hash !== portalHash(resolved.page)) {
+      window.history.replaceState({}, '',
+        window.location.pathname + window.location.search + portalHash(resolved.page));
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    }
+    if (pageRef.current !== resolved.page) {
+      // Syncing the URL hash (external system) into page state.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setPage(resolved.page);
+      // Back/forward (hash actually changed) refetches; the initial
+      // bootstrap/afterAuth load already fetched portal data.
+      if (hashChanged) void refresh();
+    }
+  }, [hash, hashRoute, loading, user, role, refresh, showToast]);
 
   // A guest who tapped "book" before signing in lands back on the same
   // doctor's booking form instead of having to search again.
@@ -328,17 +450,18 @@ export default function App() {
     return <div className="empty loading-screen"><h3>{t.loading}</h3></div>;
   }
 
-  const urlResetModal = !user && resetTokenFromUrl && !modal
-    ? { title: t.forgotTitle, body: <ForgotPasswordForm ctx={ctx} initialToken={resetTokenFromUrl} /> }
-    : null;
+  const portalProfile = user && !user.mustChangePassword &&
+    (hashRoute.name === 'doctor' || hashRoute.name === 'clinic') ? hashRoute : null;
+  const urlResetModal = !user && inviteTokenFromUrl && !modal
+    ? { title: t.createDoctorAccount, body: <DoctorSignupForm ctx={ctx} inviteToken={inviteTokenFromUrl} /> }
+    : resetTokenFromUrl && !modal
+      ? { title: t.forgotTitle, body: <ForgotPasswordForm ctx={ctx} initialToken={resetTokenFromUrl} /> }
+      : null;
   const shownModal = modal ?? urlResetModal;
-  const closeShownModal = () => {
-    setModal(null);
-    setResetTokenFromUrl('');
-  };
+  const closeShownModal = closeUrlTokenModal;
 
   return (
-    <>
+    <ConfirmProvider t={t}>
       {bootError && (
         <div className="boot-banner" role="alert">
           <span>{t.bootRetryHint}</span>
@@ -349,6 +472,14 @@ export default function App() {
       )}
       {user?.mustChangePassword ? (
         <ChangePasswordScreen ctx={ctx} signOut={() => void signOut()} />
+      ) : portalProfile ? (
+        <main className="public-main stack">
+          <button type="button" className="btn outline small"
+            onClick={() => { window.location.hash = portalHash(page); }}>← {t.back}</button>
+          {portalProfile.name === 'doctor'
+            ? <PublicDoctorPage ctx={ctx} id={portalProfile.id} />
+            : <PublicClinicPage ctx={ctx} id={portalProfile.id} />}
+        </main>
       ) : user ? (
         <Portal ctx={ctx} page={page} sidebarOpen={sidebarOpen}
           setSidebarOpen={setSidebarOpen} signOut={() => void signOut()}
@@ -362,7 +493,7 @@ export default function App() {
         </Modal>
       )}
       {toast && <div id="toast" role="alert">{toast}</div>}
-    </>
+    </ConfirmProvider>
   );
 }
 
@@ -431,44 +562,31 @@ interface Ctx {
   showToast: (m: string) => void;
   setPendingBooking: (d: DoctorCard | null) => void;
   setModal: (m: { title: string; body: React.ReactNode } | null) => void;
+  /** Close a secret-link (invite/reset) modal and forget its token. */
+  closeUrlTokenModal: () => void;
   refresh: () => Promise<void>;
   go: (p: Page) => void;
   afterAuth: (d: AuthResponse) => Promise<void>;
   setLang: (l: Lang) => void;
   switchRole: (r: string) => void;
+  updateUser: (u: UserInfo) => void;
+  focusedAppointmentId: number | null;
+  focusAppointment: (id: number) => void;
 }
 
-type PublicRoute =
-  | { name: 'home' }
-  | { name: 'doctor'; id: number }
-  | { name: 'clinic'; id: number }
-  | { name: 'contact' }
-  | { name: StaticKey };
-
-function parseHash(hash: string): PublicRoute {
-  const h = hash.replace(/^#\/?/, '').split('?')[0];
-  if (h === 'about' || h === 'faq' || h === 'privacy' || h === 'terms') return { name: h };
-  if (h === 'contact') return { name: 'contact' };
-  const dm = h.match(/^doctor\/(\d+)$/);
-  if (dm) return { name: 'doctor', id: Number(dm[1]) };
-  const cm = h.match(/^clinic\/(\d+)$/);
-  if (cm) return { name: 'clinic', id: Number(cm[1]) };
-  return { name: 'home' };
-}
-
-function useHashRoute(): PublicRoute {
+function useHashString(): string {
   const [hash, setHash] = useState(() => window.location.hash);
   useEffect(() => {
     const onChange = () => { setHash(window.location.hash); window.scrollTo(0, 0); };
     window.addEventListener('hashchange', onChange);
     return () => window.removeEventListener('hashchange', onChange);
   }, []);
-  return parseHash(hash);
+  return hash;
 }
 
 function PublicPage({ ctx, toggleLang }: { ctx: Ctx; toggleLang: () => void }) {
   const { t } = ctx;
-  const route = useHashRoute();
+  const route = parseHashRoute(useHashString());
   const directoryRef = useRef<HTMLDivElement>(null);
   const [dirFilter, setDirFilter] = useState<{ query: string; specId: string; nonce: number }>(
     { query: '', specId: '', nonce: 0 });
@@ -480,7 +598,7 @@ function PublicPage({ ctx, toggleLang }: { ctx: Ctx; toggleLang: () => void }) {
       directoryRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   };
-  const navCls = (r: PublicRoute['name']) => (route.name === r ? 'active' : '');
+  const navCls = (r: string) => (route.name === r ? 'active' : '');
   const searchDirectory = (query: string, specId: string) => {
     setDirFilter((f) => ({ query, specId, nonce: f.nonce + 1 }));
     scrollToDirectory();
@@ -503,17 +621,18 @@ function PublicPage({ ctx, toggleLang }: { ctx: Ctx; toggleLang: () => void }) {
           <button type="button" className="btn outline" onClick={() => openAuth(ctx, false)}>{t.signIn}</button>
           <button type="button" className="btn" onClick={() => openAuth(ctx, true)}>{t.register}</button>
         </div>
+        {/* Header + nav are one visual unit: the nav lives inside the header. */}
+        <nav className="public-nav" aria-label={t.homeLink}>
+          <a href="#/" className={navCls('home')} aria-current={route.name === 'home' ? 'page' : undefined}>{t.homeLink}</a>
+          <a href="#/about" className={navCls('about')} aria-current={route.name === 'about' ? 'page' : undefined}>{t.about}</a>
+          <a href="#/faq" className={navCls('faq')} aria-current={route.name === 'faq' ? 'page' : undefined}>{t.faq}</a>
+          <a href="#/contact" className={navCls('contact')} aria-current={route.name === 'contact' ? 'page' : undefined}>{t.contact}</a>
+          <a href="#/privacy" className={navCls('privacy')} aria-current={route.name === 'privacy' ? 'page' : undefined}>{t.privacy}</a>
+          <a href="#/terms" className={navCls('terms')} aria-current={route.name === 'terms' ? 'page' : undefined}>{t.terms}</a>
+        </nav>
       </header>
-      <nav className="public-nav" aria-label={t.homeLink}>
-        <a href="#/" className={navCls('home')} aria-current={route.name === 'home' ? 'page' : undefined}>{t.homeLink}</a>
-        <a href="#/about" className={navCls('about')} aria-current={route.name === 'about' ? 'page' : undefined}>{t.about}</a>
-        <a href="#/faq" className={navCls('faq')} aria-current={route.name === 'faq' ? 'page' : undefined}>{t.faq}</a>
-        <a href="#/contact" className={navCls('contact')} aria-current={route.name === 'contact' ? 'page' : undefined}>{t.contact}</a>
-        <a href="#/privacy" className={navCls('privacy')} aria-current={route.name === 'privacy' ? 'page' : undefined}>{t.privacy}</a>
-        <a href="#/terms" className={navCls('terms')} aria-current={route.name === 'terms' ? 'page' : undefined}>{t.terms}</a>
-      </nav>
       <main className="public-main stack">
-        {route.name === 'home' && (
+        {(route.name === 'home' || route.name === 'portal' || route.name === 'unknown' || route.name === 'token') && (
           <>
             <Lazy t={t}><LandingTop {...landingProps} /></Lazy>
 
@@ -703,6 +822,9 @@ function PublicDoctorPage({ ctx, id }: { ctx: Ctx; id: number }) {
               <span className="muted">· {t.experienceSince} {Number(doc.practiceStartDate.slice(0, 4))}</span>
             )}
           </div>
+          <div className="row">
+            <NextAvailableChip t={t} lang={lang} iso={doc.nextAvailableAt} />
+          </div>
         </div>
       </section>
 
@@ -716,6 +838,9 @@ function PublicDoctorPage({ ctx, id }: { ctx: Ctx; id: number }) {
               subtitle: doc.subtitle, clinicId: c.clinicId, clinicName: c.clinicName,
               clinicAddress: c.clinicAddress, price: c.price,
               durationMinutes: c.durationMinutes, rating: doc.rating, reviewCount: doc.reviewCount,
+              nextAvailableAt: c.nextAvailableAt
+                ?? (doc.nextAvailableClinicId === c.clinicId ? doc.nextAvailableAt ?? null : null),
+              nextAvailableClinicId: doc.nextAvailableClinicId ?? null,
             };
             return (
               <article key={c.clinicId} className="card doctor">
@@ -723,6 +848,9 @@ function PublicDoctorPage({ ctx, id }: { ctx: Ctx; id: number }) {
                   <h3><Icon name="clinic" size={17} /> {c.clinicName}</h3>
                   <div className="muted">{c.clinicAddress}</div>
                   {c.clinicPhone && <div className="muted align-start" dir="ltr">{c.clinicPhone}</div>}
+                  <div className="row mt-6">
+                    <NextAvailableChip t={t} lang={lang} iso={card.nextAvailableAt} />
+                  </div>
                 </div>
                 <div className="between">
                   <div className="price">{money(c.price, t)}
@@ -847,7 +975,11 @@ function PublicClinicPage({ ctx, id }: { ctx: Ctx; id: number }) {
         ) : (
           <div className="grid">
             {clinic.doctors.map((d) => {
-              const card: DoctorCard = { ...d };
+              const card: DoctorCard = {
+                ...d,
+                nextAvailableAt: d.nextAvailableAt ?? null,
+                nextAvailableClinicId: d.nextAvailableClinicId ?? null,
+              };
               return (
                 <article key={d.doctorId} className="card doctor">
                   <div className="row">
@@ -861,6 +993,9 @@ function PublicClinicPage({ ctx, id }: { ctx: Ctx; id: number }) {
                     </div>
                   </div>
                   {d.subtitle && <div className="info">{d.subtitle}</div>}
+                  <div className="row">
+                    <NextAvailableChip t={t} lang={lang} iso={d.nextAvailableAt} />
+                  </div>
                   <div className="between">
                     <div className="price">{money(d.price, t)}
                       <small>{d.durationMinutes} {t.minutes} · {t.consultation}</small>
@@ -919,12 +1054,57 @@ function openAuth(ctx: Ctx, register: boolean) {
   });
 }
 
+/**
+ * Arithmetic CAPTCHA for login/register (GET /api/auth/captcha). Hidden when
+ * the backend has it disabled (404/empty payload) or unreachable; a failed
+ * submit fetches a fresh question, as the old answer is single-use.
+ */
+function useCaptcha() {
+  const [challenge, setChallenge] = useState<CaptchaChallenge | null>(null);
+  const [answer, setAnswer] = useState('');
+  const refresh = useCallback(async () => {
+    setAnswer('');
+    try {
+      setChallenge(await fetchCaptcha());
+    } catch {
+      setChallenge(null);
+    }
+  }, []);
+  useEffect(() => { void refresh(); }, [refresh]);
+  const payload = useCallback((): { captchaId?: string | number; captchaAnswer?: string } =>
+    challenge ? { captchaId: challenge.id, captchaAnswer: answer.trim() } : {},
+  [challenge, answer]);
+  return { challenge, answer, setAnswer, refresh, payload };
+}
+
+function CaptchaField({ ctx, idPrefix, captcha }: {
+  ctx: Ctx; idPrefix: string; captcha: ReturnType<typeof useCaptcha>;
+}) {
+  const { t } = ctx;
+  if (!captcha.challenge) return null;
+  return (
+    <div>
+      <label htmlFor={`${idPrefix}-captcha`}>{t.captchaLabel}</label>
+      <div className="row captcha-row">
+        <span className="captcha-question" dir="ltr">{captcha.challenge.question}</span>
+        <input id={`${idPrefix}-captcha`} required inputMode="numeric" autoComplete="off"
+          value={captcha.answer} placeholder={t.captchaPlaceholder} dir="ltr"
+          className="align-start captcha-input"
+          onChange={(e) => captcha.setAnswer(e.target.value)} />
+        <button type="button" className="btn outline small"
+          onClick={() => void captcha.refresh()}>{t.captchaRefresh}</button>
+      </div>
+    </div>
+  );
+}
+
 function AuthForm({ ctx, register }: { ctx: Ctx; register: boolean }) {
   const { t } = ctx;
   const [form, setForm] = useState({ fullName: '', email: '', phone: '', password: '' });
   const [busy, setBusy] = useState(false);
   const [showPwd, setShowPwd] = useState(false);
   const [error, setError] = useState('');
+  const captcha = useCaptcha();
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement>) =>
     setForm({ ...form, [k]: e.target.value });
   async function submit(e: React.FormEvent) {
@@ -933,15 +1113,16 @@ function AuthForm({ ctx, register }: { ctx: Ctx; register: boolean }) {
     setBusy(true); setError('');
     try {
       const data = register
-        ? await post<AuthResponse>('/api/auth/register', form,
+        ? await post<AuthResponse>('/api/auth/register', { ...form, ...captcha.payload() },
             { suppressUnauthorizedHandler: true })
         : await post<AuthResponse>('/api/auth/login',
-            { email: form.email, password: form.password },
+            { email: form.email, password: form.password, ...captcha.payload() },
             { suppressUnauthorizedHandler: true });
       await ctx.afterAuth(parseAuthResponse(data));
       ctx.showToast(t.welcomeBack);
     } catch (err) {
       setError(errorText(t, err));
+      void captcha.refresh();
     } finally {
       setBusy(false);
     }
@@ -970,6 +1151,7 @@ function AuthForm({ ctx, register }: { ctx: Ctx; register: boolean }) {
         </div>
         {register && <small id="auth-password-hint" className="field-hint">{t.passwordHint}</small>}
       </div>
+      <CaptchaField ctx={ctx} idPrefix="auth" captcha={captcha} />
       {error && <p className="field-error" role="alert">{error}</p>}
       <button type="submit" className="btn" disabled={busy}>
         {busy ? (register ? t.creatingAccount : t.signingIn) : (register ? t.createAccount : t.signIn)}
@@ -993,23 +1175,30 @@ function openForgot(ctx: Ctx) {
 function ForgotPasswordForm({ ctx, initialToken = '' }: { ctx: Ctx; initialToken?: string }) {
   const { t } = ctx;
   const [email, setEmail] = useState('');
-  const [resp, setResp] = useState<ForgotPasswordResponse | null>(
-    initialToken ? { ok: true, message: '', demo: null } : null);
-  const [token, setToken] = useState(initialToken);
+  const [sent, setSent] = useState(false);
   const [pwd, setPwd] = useState('');
   const [pwd2, setPwd2] = useState('');
+  const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
+  // Generic recovery request: the response (and this message) is identical
+  // whether or not the email is registered, and no email is ever sent —
+  // reception/admin hand over a secret one-time link instead.
   async function request(e: React.FormEvent) {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     try {
-      const r = await post<ForgotPasswordResponse>('/api/auth/forgot-password', { email });
-      setResp(r);
-      if (r.demo?.token) setToken(r.demo.token);
-      ctx.showToast(t.forgotSent);
+      await post('/api/auth/password-reset/request', { email: email.trim() },
+        { suppressUnauthorizedHandler: true });
+      setSent(true);
     } catch (err) {
-      ctx.showToast(errorText(t, err));
+      if (err instanceof ApiError && err.status === 0) {
+        ctx.showToast(errorText(t, err));
+      } else {
+        // Keep the outcome indistinguishable (anti-enumeration).
+        setSent(true);
+      }
     } finally {
       setBusy(false);
     }
@@ -1017,54 +1206,62 @@ function ForgotPasswordForm({ ctx, initialToken = '' }: { ctx: Ctx; initialToken
 
   async function reset(e: React.FormEvent) {
     e.preventDefault();
-    if (pwd !== pwd2) { ctx.showToast(t.passwordMismatch); return; }
-    setBusy(true);
+    if (busy) return;
+    if (pwd !== pwd2) { setError(t.passwordMismatch); return; }
+    setBusy(true); setError('');
     try {
-      await post('/api/auth/reset-password', { token, newPassword: pwd });
-      setBusy(false);
+      await post('/api/auth/reset-password', { token: initialToken, newPassword: pwd },
+        { suppressUnauthorizedHandler: true });
       ctx.showToast(t.resetDone);
-      openAuth(ctx, false);
+      ctx.closeUrlTokenModal();
+      if (!ctx.user) openAuth(ctx, false);
     } catch (err) {
+      setError(errorText(t, err));
+    } finally {
       setBusy(false);
-      ctx.showToast(errorText(t, err));
     }
   }
 
-  if (!resp) {
+  // Opened from a secret one-time link (/#resetPassword=<token>).
+  if (initialToken) {
     return (
-      <form onSubmit={request}>
-        <p className="muted">{t.forgotHint}</p>
-        <div><label htmlFor="forgot-email">{t.email}</label>
-          <input id="forgot-email" required type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)}
-            placeholder="you@example.com" dir="ltr" className="align-start" /></div>
-        <button type="submit" className="btn" disabled={busy}>{t.sendResetLink}</button>
+      <div className="stack">
+        <p className="muted">{t.resetLinkHint}</p>
+        <form onSubmit={reset}>
+          <div><label htmlFor="reset-new">{t.newPassword}</label>
+            <input id="reset-new" required type="password" minLength={12} maxLength={256} autoComplete="new-password" value={pwd}
+              onChange={(e) => setPwd(e.target.value)} placeholder={t.passwordHint} dir="ltr" /></div>
+          <div><label htmlFor="reset-confirm">{t.confirmPassword}</label>
+            <input id="reset-confirm" required type="password" minLength={12} maxLength={256} autoComplete="new-password" value={pwd2}
+              onChange={(e) => setPwd2(e.target.value)} dir="ltr" /></div>
+          {error && <p className="field-error" role="alert">{error}</p>}
+          <button type="submit" className="btn" disabled={busy}>{t.resetSubmit}</button>
+        </form>
+        {!ctx.user && (
+          <button type="button" className="link" onClick={() => { ctx.closeUrlTokenModal(); openAuth(ctx, false); }}>{t.backToSignIn}</button>
+        )}
+      </div>
+    );
+  }
+
+  if (sent) {
+    return (
+      <div className="stack">
+        <p className="notice" role="status">{t.forgotSent}</p>
         <button type="button" className="link" onClick={() => openAuth(ctx, false)}>{t.backToSignIn}</button>
-      </form>
+      </div>
     );
   }
 
   return (
-    <div className="stack">
-      <p className="notice">{resp.demo ? t.demoResetNote : t.forgotSent}</p>
-      {import.meta.env.DEV && resp.demo && (
-        <div className="receipt">
-          <small>{t.resetToken}</small>
-          <div className="token-box" dir="ltr">{token}</div>
-        </div>
-      )}
-      <form onSubmit={reset}>
-        <div><label htmlFor="reset-token">{t.resetToken}</label>
-          <input id="reset-token" required autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} dir="ltr" /></div>
-        <div><label htmlFor="reset-new">{t.newPassword}</label>
-          <input id="reset-new" required type="password" minLength={12} maxLength={256} autoComplete="new-password" value={pwd}
-            onChange={(e) => setPwd(e.target.value)} placeholder={t.passwordHint} dir="ltr" /></div>
-        <div><label htmlFor="reset-confirm">{t.confirmPassword}</label>
-          <input id="reset-confirm" required type="password" minLength={12} maxLength={256} autoComplete="new-password" value={pwd2}
-            onChange={(e) => setPwd2(e.target.value)} dir="ltr" /></div>
-        <button type="submit" className="btn" disabled={busy}>{t.resetSubmit}</button>
-      </form>
+    <form onSubmit={request}>
+      <p className="muted">{t.forgotHint}</p>
+      <div><label htmlFor="forgot-email">{t.email}</label>
+        <input id="forgot-email" required type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)}
+          placeholder="you@example.com" dir="ltr" className="align-start" /></div>
+      <button type="submit" className="btn" disabled={busy}>{t.sendResetLink}</button>
       <button type="button" className="link" onClick={() => openAuth(ctx, false)}>{t.backToSignIn}</button>
-    </div>
+    </form>
   );
 }
 
@@ -1079,14 +1276,38 @@ function Directory({ ctx, initialQuery = '', initialSpecId = '' }: {
   const [search, setSearch] = useState(initialQuery);
   const [specId, setSpecId] = useState(initialSpecId);
   const [clinicId, setClinicId] = useState('');
-  const visible = ctx.doctors.filter((d) => {
+  const [sort, setSort] = useState<'recommended' | 'priceAsc' | 'priceDesc' | 'ratingDesc' | 'reviewsDesc' | 'nextAvailable'>('recommended');
+  const hasFilters = Boolean(search || specId || clinicId);
+  const clearFilters = () => { setSearch(''); setSpecId(''); setClinicId(''); };
+  // Quick chips only for specialties that actually have doctors listed;
+  // they drive the same specId state as the specialty <select> below.
+  const chipSpecs = useMemo(
+    () => ctx.specs.filter((s) => ctx.doctors.some((d) => d.specializationId === s.id)),
+    [ctx.specs, ctx.doctors]);
+  const visible = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const matches = !q || [d.doctorName, d.specialty, specialtyName(d.specialty, 'ar'),
-      d.clinicName, d.clinicAddress].join(' ').toLowerCase().includes(q);
-    return matches
-      && (!specId || d.specializationId === Number(specId))
-      && (!clinicId || d.clinicId === Number(clinicId));
-  });
+    const filtered = ctx.doctors.filter((d) => {
+      const matches = !q || [d.doctorName, d.specialty, specialtyName(d.specialty, 'ar'),
+        d.clinicName, d.clinicAddress].join(' ').toLowerCase().includes(q);
+      return matches
+        && (!specId || d.specializationId === Number(specId))
+        && (!clinicId || d.clinicId === Number(clinicId));
+    });
+    if (sort === 'recommended') return filtered;
+    const byRating = (a: DoctorCard, b: DoctorCard) =>
+      (b.rating ?? -1) - (a.rating ?? -1) || b.reviewCount - a.reviewCount;
+    return [...filtered].sort((a, b) => {
+      if (sort === 'nextAvailable') {
+        const at = a.nextAvailableAt ? Date.parse(a.nextAvailableAt) : Number.POSITIVE_INFINITY;
+        const bt = b.nextAvailableAt ? Date.parse(b.nextAvailableAt) : Number.POSITIVE_INFINITY;
+        return at - bt || byRating(a, b);
+      }
+      if (sort === 'priceAsc') return a.price - b.price || byRating(a, b);
+      if (sort === 'priceDesc') return b.price - a.price || byRating(a, b);
+      if (sort === 'ratingDesc') return byRating(a, b);
+      return b.reviewCount - a.reviewCount || byRating(a, b);
+    });
+  }, [ctx.doctors, search, specId, clinicId, sort]);
   return (
     <>
       <div className="card filters">
@@ -1103,17 +1324,46 @@ function Directory({ ctx, initialQuery = '', initialSpecId = '' }: {
           {ctx.clinics.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
         </select>
       </div>
-      <div className="results-bar">
-        <strong>{visible.length} {t.doctors}</strong>
-        {(search || specId || clinicId) && (
+      {chipSpecs.length > 0 && (
+        <div className="filter-chips" role="group" aria-label={t.specialty}>
+          <button type="button" className={`chip${specId === '' ? ' active' : ''}`}
+            aria-pressed={specId === ''} onClick={() => setSpecId('')}>{t.all}</button>
+          {chipSpecs.map((s) => (
+            <button type="button" key={s.id}
+              className={`chip${specId === String(s.id) ? ' active' : ''}`}
+              aria-pressed={specId === String(s.id)}
+              onClick={() => setSpecId(specId === String(s.id) ? '' : String(s.id))}>
+              {specialtyName(s.name, lang)}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="results-bar sort-bar">
+        <strong aria-live="polite">{visible.length} {t.searchResults}</strong>
+        <label className="row">
+          <span className="muted">{t.sortBy}</span>
+          <select aria-label={t.sortBy} value={sort}
+            onChange={(e) => setSort(e.target.value as typeof sort)}>
+            <option value="recommended">{t.sortRecommended}</option>
+            <option value="nextAvailable">{t.sortNextAvailable}</option>
+            <option value="priceAsc">{t.sortPriceLow}</option>
+            <option value="priceDesc">{t.sortPriceHigh}</option>
+            <option value="ratingDesc">{t.sortTopRated}</option>
+            <option value="reviewsDesc">{t.sortMostReviewed}</option>
+          </select>
+        </label>
+        {hasFilters && (
           <button type="button" className="btn outline small"
-            onClick={() => { setSearch(''); setSpecId(''); setClinicId(''); }}>{t.clearFilters}</button>
+            onClick={clearFilters}>{t.clearFilters}</button>
         )}
       </div>
       {visible.length === 0 ? (
-        <div className="card empty">
+        <div className="card empty empty-state">
           <Icon name="search" size={42} />
           <h3>{t.noDoctors}</h3><p>{t.noDoctorsHint}</p>
+          {hasFilters && (
+            <button type="button" className="btn outline" onClick={clearFilters}>{t.clearFilters}</button>
+          )}
         </div>
       ) : (
         <div className="grid">
@@ -1130,7 +1380,7 @@ function DoctorCardView({ ctx, d }: { ctx: Ctx; d: DoctorCard }) {
   const isPublic = !ctx.user;
   return (
     <article className="card doctor">
-      <div className="row">
+      <div className="doctor-card-top">
         <div className={`avatar big ${colors[d.doctorId % 4]}`}>{initials(d.doctorName)}</div>
         <div>
           <h3>
@@ -1139,12 +1389,12 @@ function DoctorCardView({ ctx, d }: { ctx: Ctx; d: DoctorCard }) {
               : d.doctorName}
           </h3>
           <div className="specialty">{specialtyName(d.specialty, lang)}</div>
-          <div className="rating">
-            {d.rating ? `★ ${d.rating} (${d.reviewCount} ${t.reviews})` : t.newProfile}
-          </div>
+          <span className="rating rating-chip">
+            {d.rating != null ? `★ ${d.rating} (${d.reviewCount} ${t.reviews})` : t.newProfile}
+          </span>
         </div>
       </div>
-      <div className="info">{d.subtitle}</div>
+      {d.subtitle && <div className="info">{d.subtitle}</div>}
       <div className="divider" />
       <div>
         <strong><Icon name="clinic" size={16} />{' '}
@@ -1154,8 +1404,11 @@ function DoctorCardView({ ctx, d }: { ctx: Ctx; d: DoctorCard }) {
         </strong>
         <div className="muted">{d.clinicAddress}</div>
       </div>
+      <div className="row">
+        <NextAvailableChip t={t} lang={lang} iso={d.nextAvailableAt} />
+      </div>
       <div className="between">
-        <div className="price">{money(d.price, t)}
+        <div className="price price-chip">{money(d.price, t)}
           <small>{d.durationMinutes} {t.minutes} · {t.consultation}</small>
         </div>
         <div className="row">
@@ -1190,8 +1443,13 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
   const [walkIn, setWalkIn] = useState({ name: '', phone: '' });
   const [payMethod, setPayMethod] = useState<'Cash' | 'Online'>('Cash');
   const [visitReason, setVisitReason] = useState('');
-  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [step, setStep] = useState<BookingStep>(1);
   const [busy, setBusy] = useState(false);
+  // When the review step appeared; confirm stays disabled briefly so a
+  // tap aimed at "Continue" (same footer spot) cannot hit "Confirm".
+  const [reviewShownAt, setReviewShownAt] = useState<number | null>(null);
+  const [confirmReady, setConfirmReady] = useState(false);
+  const submittingRef = useRef(false);
   const [loadError, setLoadError] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   // One idempotency key per form instance, reused on retry (H6).
@@ -1234,6 +1492,13 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
     if (ctx.patients.length && !patientId) setPatientId(String(ctx.patients[0].id));
   }, [ctx.patients, patientId]);
 
+  useEffect(() => {
+    if (step !== 3 || reviewShownAt === null) return;
+    const wait = Math.max(0, REVIEW_CONFIRM_DELAY_MS - (Date.now() - reviewShownAt));
+    const timer = window.setTimeout(() => setConfirmReady(true), wait);
+    return () => window.clearTimeout(timer);
+  }, [step, reviewShownAt]);
+
   if (!avail) return loadError ? (
     <div className="empty">
       <p className="field-error" role="alert">{t.loadFailed}</p>
@@ -1253,10 +1518,12 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
     }
   }
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    if (busy) return;
+  // Only the explicit confirm button on the review step may book.
+  async function confirmBooking() {
+    if (!canConfirmBooking({ step, reviewShownAt, now: Date.now(), busy })
+      || submittingRef.current) return;
     if (!slot) { ctx.showToast(t.chooseTime); return; }
+    submittingRef.current = true;
     setBusy(true);
     try {
       let created: Appointment | null = null;
@@ -1311,6 +1578,7 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
     } catch (err) {
       ctx.showToast(errorText(t, err));
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
   }
@@ -1321,11 +1589,18 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
     if (step === 1 && !slot) { ctx.showToast(t.chooseTime); return; }
     if (step === 2 && walkInMode && (!walkIn.name.trim() || !walkIn.phone.trim())) { ctx.showToast(t.patientName); return; }
     if (step === 2 && !walkInMode && !rescheduleFrom && !patientId) { ctx.showToast(t.whoFor); return; }
-    setStep((current) => current < 3 ? (current + 1) as 1 | 2 | 3 : current);
+    const target = nextBookingStep(step);
+    if (target === 3) { setConfirmReady(false); setReviewShownAt(Date.now()); }
+    setStep(target);
   }
 
   return (
-    <form className="booking-flow" onSubmit={submit}>
+    <form className="booking-flow" onSubmit={(e) => {
+        // Implicit submission (Enter / mobile keyboard) must never book:
+        // it only advances, and on the review step it does nothing.
+        e.preventDefault();
+        if (bookingFormSubmitAction(step) === 'advance') nextStep();
+      }}>
       <div className="booking-provider">
         <div className="avatar big">{initials(doctor.doctorName)}</div>
         <div className="booking-provider-main">
@@ -1342,7 +1617,7 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
           return <button type="button" disabled={number >= step}
             className={`booking-step ${step === number ? 'active' : ''} ${step > number ? 'done' : ''}`} key={title}
             aria-current={step === number ? 'step' : undefined}
-            onClick={() => { if (number < step) setStep(number as 1 | 2 | 3); }}>
+            onClick={() => { if (number < step) { setConfirmReady(false); setReviewShownAt(null); setStep(number as BookingStep); } }}>
             <span>{step > number ? '✓' : number}</span><small>{title}</small>
           </button>;
         })}
@@ -1432,20 +1707,29 @@ function BookingForm({ ctx, doctor, rescheduleFrom }:
       </div>}
 
       <div className="booking-flow-footer">
-        {step > 1 ? <button type="button" className="btn outline" onClick={() => setStep((current) => (current - 1) as 1 | 2 | 3)}>{t.bookingBack}</button> : <span className="booking-secure-note">{t.bookingSecureHint}</span>}
+        {step > 1 ? <button type="button" className="btn outline" disabled={busy} onClick={() => { setConfirmReady(false); setReviewShownAt(null); setStep(previousBookingStep(step)); }}>{t.bookingBack}</button> : <span className="booking-secure-note">{t.bookingSecureHint}</span>}
         {step < 3 ? <button type="button" className="btn" disabled={step === 1 && !slot} onClick={nextStep}>
             {step === 1 && !slot ? t.chooseTime : t.bookingContinue}</button>
-          : <button type="submit" className="btn" disabled={busy}>{rescheduleFrom ? t.reschedule : onlinePayAllowed && payMethod === 'Online' ? t.payNow : t.confirmBooking}</button>}
+          : <button type="button" className="btn" disabled={busy || !confirmReady}
+            onClick={() => void confirmBooking()}>{rescheduleFrom ? t.reschedule : onlinePayAllowed && payMethod === 'Online' ? t.payNow : t.confirmBooking}</button>}
       </div>
     </form>
   );
 }
+
+const FAMILY_RELATIONSHIPS: FamilyRelationship[] =
+  ['Son', 'Daughter', 'Father', 'Mother', 'Spouse', 'Brother', 'Sister'];
 
 function relationshipLabel(rel: string | null, t: Dict): string {
   switch (rel) {
     case 'Self': return t.self;
     case 'Son': return t.son;
     case 'Daughter': return t.daughter;
+    case 'Father': return t.father;
+    case 'Mother': return t.mother;
+    case 'Spouse': return t.spouse;
+    case 'Brother': return t.brother;
+    case 'Sister': return t.sister;
     default: return t.other;
   }
 }
@@ -1481,13 +1765,31 @@ function Portal({ ctx, page, sidebarOpen, setSidebarOpen, signOut, toggleLang }:
             </select>
           </div>
         )}
-        {menu.map(([p, icon, label]) => (
-          <button type="button" key={p} className={`nav ${page === p ? 'active' : ''}`}
-            aria-current={page === p ? 'page' : undefined}
-            onClick={() => ctx.go(p)}>
-            <Icon name={icon} />{t[label]}
-          </button>
-        ))}
+        {role === 'PlatformAdmin'
+          ? adminNavGroups.map(([groupLabel, pages]) => (
+            <div key={groupLabel}>
+              <div className="nav-group-label">{t[groupLabel]}</div>
+              {pages.map((p) => {
+                const entry = menu.find(([mp]) => mp === p);
+                if (!entry) return null;
+                const [, icon, label] = entry;
+                return (
+                  <button type="button" key={p} className={`nav ${page === p ? 'active' : ''}`}
+                    aria-current={page === p ? 'page' : undefined}
+                    onClick={() => ctx.go(p)}>
+                    <Icon name={icon} />{t[label]}{p === 'notifications' && unread > 0 && <span className="nav-badge">{unread}</span>}
+                  </button>
+                );
+              })}
+            </div>
+          ))
+          : menu.map(([p, icon, label]) => (
+            <button type="button" key={p} className={`nav ${page === p ? 'active' : ''}`}
+              aria-current={page === p ? 'page' : undefined}
+              onClick={() => ctx.go(p)}>
+              <Icon name={icon} />{t[label]}{p === 'notifications' && unread > 0 && <span className="nav-badge">{unread}</span>}
+            </button>
+          ))}
         <div className="spacer" />
         <div className="nav-label">{t.profile}</div>
         <button type="button" className="nav" onClick={() => openProfile(ctx, signOut)}>
@@ -1526,18 +1828,31 @@ function Portal({ ctx, page, sidebarOpen, setSidebarOpen, signOut, toggleLang }:
           </div>
         </header>
         <main className="stack">
+          {role === 'Doctor' && user?.doctorSetup && !user.doctorSetup.isBookable && (
+            <div className="card" role="status">
+              <strong>{t.joinAsDoctor}</strong>
+              <p>{user.doctorSetup.hasActiveAssignment
+                ? t.doctorSetupMissingSchedule : t.doctorSetupMissingAssignment}</p>
+              <button type="button" className="btn small" onClick={() => ctx.go('myClinics')}>
+                {t.goAddMyClinic}
+              </button>
+            </div>
+          )}
           <PageContent ctx={ctx} page={page} />
         </main>
         <footer>{t.footer}</footer>
       </div>
       <nav className="bottom-nav" aria-label={roleLabel}>
-        {menu.slice(0, 5).map(([p, icon, label]) => (
-          <button type="button" key={p} className={page === p ? 'active' : ''}
-            aria-current={page === p ? 'page' : undefined}
-            onClick={() => ctx.go(p)}>
-            <Icon name={icon} />{t[label]}
-          </button>
-        ))}
+        {(bottomNavPages[role] ?? bottomNavPages.Patient)
+          .map((p) => menu.find(([mp]) => mp === p))
+          .filter((entry): entry is [Page, string, keyof Dict] => entry != null)
+          .map(([p, icon, label]) => (
+            <button type="button" key={p} className={page === p ? 'active' : ''}
+              aria-current={page === p ? 'page' : undefined}
+              onClick={() => ctx.go(p)}>
+              <Icon name={icon} />{t[label]}{p === 'notifications' && unread > 0 && <span className="nav-badge">{unread}</span>}
+            </button>
+          ))}
       </nav>
     </div>
   );
@@ -1557,6 +1872,9 @@ function openProfile(ctx: Ctx, signOut: () => void) {
           <p className="muted align-start" dir="ltr">{user!.email}</p>
         </div>
         <div className="receipt">{t.accountRole}: {roleLabel}</div>
+        <button type="button" className="btn" onClick={() => ctx.setModal({
+          title: t.profileEdit, body: <ProfileForm ctx={ctx} />
+        })}>{t.profileEdit}</button>
         <button type="button" className="btn light" onClick={() => ctx.setModal({
           title: t.notificationPreferences, body: <NotificationPreferencesForm ctx={ctx} />
         })}>{t.notificationPreferences}</button>
@@ -1566,18 +1884,90 @@ function openProfile(ctx: Ctx, signOut: () => void) {
   });
 }
 
+function ProfileForm({ ctx }: { ctx: Ctx }) {
+  const { t, user } = ctx;
+  const [fullName, setFullName] = useState(user?.fullName ?? '');
+  const [phone, setPhone] = useState(user?.phone ?? '');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const wantsPasswordChange = Boolean(currentPassword || newPassword || confirmPassword);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    if (wantsPasswordChange && newPassword !== confirmPassword) {
+      ctx.showToast(t.passwordMismatch);
+      return;
+    }
+    setBusy(true);
+    try {
+      await put('/api/me', { fullName: fullName.trim(), phone: phone.trim() });
+      try {
+        ctx.updateUser(await fetchMe());
+      } catch { /* profile saved; header refreshes on next load */ }
+      if (wantsPasswordChange) {
+        await post('/api/auth/change-password', { currentPassword, newPassword });
+        ctx.showToast(t.passwordChanged);
+      } else {
+        ctx.showToast(t.profileSaved);
+      }
+      ctx.setModal(null);
+      await ctx.refresh();
+    } catch (err) {
+      ctx.showToast(errorText(t, err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit}>
+      <div><label htmlFor="profile-name">{t.fullName}</label>
+        <input id="profile-name" required autoComplete="name" value={fullName}
+          onChange={(e) => setFullName(e.target.value)} /></div>
+      <div><label htmlFor="profile-phone">{t.phone}</label>
+        <input id="profile-phone" type="tel" inputMode="tel" autoComplete="tel" value={phone}
+          onChange={(e) => setPhone(e.target.value)} placeholder="01xxxxxxxxx" dir="ltr"
+          className="align-start" /></div>
+      <div><label htmlFor="profile-email">{t.email}</label>
+        <input id="profile-email" type="email" value={user?.email ?? ''} disabled dir="ltr"
+          className="align-start" /></div>
+      <p className="muted">{t.changePasswordTitle} ({t.optional})</p>
+      <p className="muted">{t.changePasswordOptionalHint}</p>
+      <div><label htmlFor="profile-current-password">{t.currentPassword}</label>
+        <input id="profile-current-password" type="password" autoComplete="current-password"
+          required={wantsPasswordChange} value={currentPassword}
+          onChange={(e) => setCurrentPassword(e.target.value)} dir="ltr" /></div>
+      <div><label htmlFor="profile-new-password">{t.newPassword}</label>
+        <input id="profile-new-password" type="password" autoComplete="new-password"
+          required={wantsPasswordChange} minLength={12} maxLength={256}
+          placeholder={t.passwordHint} value={newPassword}
+          onChange={(e) => setNewPassword(e.target.value)} dir="ltr" /></div>
+      <div><label htmlFor="profile-confirm-password">{t.confirmPassword}</label>
+        <input id="profile-confirm-password" type="password" autoComplete="new-password"
+          required={wantsPasswordChange} minLength={12} maxLength={256}
+          value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} dir="ltr" /></div>
+      <button type="submit" className="btn" disabled={busy}>{t.save}</button>
+    </form>
+  );
+}
+
 function NotificationPreferencesForm({ ctx }: { ctx: Ctx }) {
   const { t } = ctx;
   const [language, setLanguage] = useState<'ar' | 'en'>(ctx.lang);
-  const [reminders, setReminders] = useState(true);
-  const [updates, setUpdates] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
+  // Round-trip whatever else the server stores (legacy email flags included)
+  // so saving the language never resets other preferences.
+  const [rest, setRest] = useState<Record<string, unknown>>({});
   useEffect(() => {
     const abort = new AbortController();
-    void api<{ preferredLanguage: 'ar' | 'en'; emailRemindersEnabled: boolean; emailUpdatesEnabled: boolean }>(
+    void api<{ preferredLanguage: 'ar' | 'en' } & Record<string, unknown>>(
       '/api/notifications/preferences', { signal: abort.signal }).then((p) => {
-        setLanguage(p.preferredLanguage); setReminders(p.emailRemindersEnabled); setUpdates(p.emailUpdatesEnabled);
+        const { preferredLanguage, ...others } = p;
+        setLanguage(preferredLanguage); setRest(others);
       }).catch(() => { /* keep defaults */ }).finally(() => {
         if (!abort.signal.aborted) setLoaded(true);
       });
@@ -1586,9 +1976,7 @@ function NotificationPreferencesForm({ ctx }: { ctx: Ctx }) {
   async function save() {
     setSaving(true);
     try {
-      await put('/api/notifications/preferences', {
-        preferredLanguage: language, emailRemindersEnabled: reminders, emailUpdatesEnabled: updates
-      });
+      await put('/api/notifications/preferences', { ...rest, preferredLanguage: language });
       ctx.setLang(language);
       ctx.showToast(t.savePreferences);
     } catch (e) { ctx.showToast(errorText(ctx.t, e)); }
@@ -1596,13 +1984,12 @@ function NotificationPreferencesForm({ ctx }: { ctx: Ctx }) {
   }
   if (!loaded) return <div className="empty"><p>{t.loading}</p></div>;
   return <div className="stack">
+    <p className="muted">{t.inAppNotificationsNote}</p>
     <label>{t.preferredLanguage}
       <select value={language} onChange={(e) => setLanguage(e.target.value as 'ar' | 'en')}>
         <option value="ar">العربية</option><option value="en">English</option>
       </select>
     </label>
-    <label className="row"><input type="checkbox" checked={reminders} onChange={(e) => setReminders(e.target.checked)} />{t.emailReminders}</label>
-    <label className="row"><input type="checkbox" checked={updates} onChange={(e) => setUpdates(e.target.checked)} />{t.emailUpdates}</label>
     <button type="button" className="btn" disabled={saving} onClick={() => void save()}>{t.savePreferences}</button>
   </div>;
 }
@@ -1615,18 +2002,7 @@ function PageContent({ ctx, page }: { ctx: Ctx; page: Page }) {
     case 'walkin':
       return (<><h1>{page === 'walkin' ? t.walkIn : t.findDoctor}</h1><Directory ctx={ctx} /></>);
     case 'appointments':
-      return (
-        <>
-          <div className="between">
-            <h1>{t.appointments}</h1>
-            {ctx.role === 'Patient' && (
-              <button type="button" className="btn" onClick={() => ctx.go('find')}>{t.bookAppointment}</button>
-            )}
-          </div>
-          {ctx.role === 'Patient' && <PatientVisitStatusBanner ctx={ctx} />}
-          <AppointmentList ctx={ctx} list={ctx.appointments} />
-        </>
-      );
+      return <AppointmentsPage ctx={ctx} />;
     case 'family': return <FamilyPage ctx={ctx} />;
     case 'history': return <PatientHistoryPage ctx={ctx} />;
     case 'queue': return <QueuePage ctx={ctx} />;
@@ -1634,17 +2010,21 @@ function PageContent({ ctx, page }: { ctx: Ctx; page: Page }) {
       return ctx.role === 'PlatformAdmin' ? <AdminPaymentsPage ctx={ctx} /> : <PaymentsPage ctx={ctx} />;
     case 'notifications': return <NotificationsPage ctx={ctx} />;
     case 'doctors': return <AdminDoctors ctx={ctx} />;
+    case 'doctorApplications': return <AdminDoctorApplications ctx={ctx} />;
     case 'clinics': return <AdminClinics ctx={ctx} />;
     case 'sessions': return <SessionsPage ctx={ctx} />;
     case 'schedule': return <MySchedulePage ctx={ctx} />;
+    case 'myClinics': return <MyClinicsPage ctx={ctx} />;
     case 'followups':
       return ctx.role === 'Receptionist'
         ? <Lazy t={t}><ReceptionFollowUpQueue t={t} lang={ctx.lang} clinics={ctx.clinics} showToast={ctx.showToast} refresh={ctx.refresh} /></Lazy>
         : <Dashboard ctx={ctx} />;
     case 'schedules': return <AdminSchedulesPage ctx={ctx} />;
+    case 'doctorInvites': return ctx.role === 'PlatformAdmin' ? <AdminDoctorInvites ctx={ctx} /> : <Dashboard ctx={ctx} />;
     case 'assignments': return <AdminAssignmentsPage ctx={ctx} />;
     case 'receptionists': return <AdminReceptionistsPage ctx={ctx} />;
     case 'users': return <AdminUsersPage ctx={ctx} />;
+    case 'strikes': return ctx.role === 'PlatformAdmin' ? <AdminStrikesPage ctx={ctx} /> : <Dashboard ctx={ctx} />;
     case 'reviews': return <AdminReviewsPage ctx={ctx} />;
     case 'inbox': return <AdminInboxPage ctx={ctx} />;
     case 'auditlogs': return ctx.role === 'PlatformAdmin' ? <Lazy t={t}><AuditLogsPage t={t} lang={ctx.lang} /></Lazy> : null;
@@ -1791,6 +2171,7 @@ function Dashboard({ ctx }: { ctx: Ctx }) {
         <div className="hero-art"><Icon name="heart" size={112} /></div>
       </section>
       <div className="stats">{stats}</div>
+      {role === 'Patient' && <NoShowStandingBanner ctx={ctx} />}
       {role === 'Patient' && (
         <>
           <section className="card patient-next-card" aria-label={t.upcomingAppointments}>
@@ -1845,6 +2226,7 @@ type ChartTab = 'visits' | 'cases' | 'followups';
 
 function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
   const { t, lang } = ctx;
+  const confirm = useConfirm();
   const showToast = ctx.showToast;
   const [overview, setOverview] = useState<DoctorWorkspaceOverview | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(true);
@@ -1970,13 +2352,15 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
     return () => window.cancelAnimationFrame(raf);
   }, [patientId]);
 
-  const confirmDiscard = () => !dirty || window.confirm(t.unsavedLeaveConfirm);
+  const confirmDiscard = async () => !dirty || confirm({
+    message: t.unsavedLeaveConfirm, danger: true,
+  });
 
-  const openPatient = (id: number, targetAppointment?: number) => {
+  const openPatient = async (id: number, targetAppointment?: number) => {
     const samePatient = patientId === id;
     const sameEncounter = targetAppointment === undefined || targetAppointment === appointmentId;
     if (samePatient && sameEncounter) { setChartTab('visits'); return; }
-    if (!confirmDiscard()) return;
+    if (!await confirmDiscard()) return;
     if (!samePatient) { setTimeline(null); setChartError(false); }
     setWsView('today');
     setPatientId(id);
@@ -1984,16 +2368,16 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
     void reloadChart(id, targetAppointment ?? null);
   };
 
-  const closeChart = () => {
-    if (!confirmDiscard()) return;
+  const closeChart = async () => {
+    if (!await confirmDiscard()) return;
     setPatientId(null); setTimeline(null); setChartError(false);
     setAppointmentId(null); setBody(''); setVersion(0); setAddendum('');
     setCaseId(null); setFollowCaseId(null); setCaseLabel('');
   };
 
-  const selectEncounter = (id: number) => {
+  const selectEncounter = async (id: number) => {
     if (id === appointmentId) return;
-    if (!confirmDiscard()) return;
+    if (!await confirmDiscard()) return;
     setAppointmentId(id);
     const note = timeline?.notes.find((x) => x.appointmentId === id);
     setBody(note?.body ?? '');
@@ -2059,9 +2443,9 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
     });
   }
 
-  function changeFollowUpStatus(item: DoctorFollowUp, status: 'Cancelled' | 'Completed') {
+  async function changeFollowUpStatus(item: DoctorFollowUp, status: 'Cancelled' | 'Completed') {
     const confirmText = status === 'Cancelled' ? t.cancelFollowUpConfirm : t.completeFollowUpConfirm;
-    if (!window.confirm(confirmText)) return;
+    if (!await confirm({ message: confirmText, danger: status === 'Cancelled' })) return;
     void mutate(() => put(`/api/doctor-workspace/follow-ups/${item.id}/status`, { status }),
       status === 'Cancelled' ? t.followUpCancelled : t.followUpCompleted);
   }
@@ -2093,11 +2477,11 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
           <small>{t.bookedAppointment} #{item.bookedAppointmentId}</small>}
         <div className="row wrap-row">
           <button type="button" className="btn small outline" disabled={busy}
-            onClick={() => openPatient(item.patientId, item.sourceAppointmentId)}>{t.openSourceVisit}</button>
+            onClick={() => void openPatient(item.patientId, item.sourceAppointmentId)}>{t.openSourceVisit}</button>
           {schedulable && <button type="button" className="btn small" disabled={busy}
             onClick={() => void openFollowUpSlots(item)}>{t.followUpPreviewSlots}</button>}
           {schedulable && <button type="button" className="btn small light" disabled={busy}
-            onClick={() => changeFollowUpStatus(item, 'Cancelled')}>{t.cancelFollowUp}</button>}
+            onClick={() => void changeFollowUpStatus(item, 'Cancelled')}>{t.cancelFollowUp}</button>}
           {item.status === 'Scheduled' && isBookedEncounterCompleted(item) &&
             <button type="button" className="btn small" disabled={busy}
               onClick={() => openFulfillFollowUp(item)}>{t.followUpFulfillNext}</button>}
@@ -2117,7 +2501,7 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
 
   async function finalizeNote() {
     if (!appointmentId || !activeNote || noteDirty) return;
-    if (!window.confirm(t.finalizeConfirm)) return;
+    if (!await confirm({ message: t.finalizeConfirm, confirmLabel: t.finalizeNote })) return;
     await mutate(() => post(`/api/doctor-workspace/appointments/${appointmentId}/note/finalize`, { version }),
       t.noteFinal);
   }
@@ -2142,10 +2526,15 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
 
   async function closeCase(id: number) {
     const target = timeline?.cases.find((c) => c.caseId === id);
-    const outcome = window.prompt(t.caseCloseOutcomeHint);
+    const outcome = await confirm({
+      title: t.closeCase,
+      message: t.closeCaseConfirm,
+      confirmLabel: t.closeCase,
+      danger: true,
+      input: { label: t.caseCloseOutcomeHint, required: true },
+    });
     if (outcome === null) return;
     if (!outcome.trim()) { showToast(t.caseOutcomeRequired); return; }
-    if (!window.confirm(t.closeCaseConfirm)) return;
     await mutate(() => post(`/api/doctor-workspace/cases/${id}/close`, {
       version: target?.version, outcome: outcome.trim(),
     }), t.caseClosed);
@@ -2220,7 +2609,7 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
               <small>{queueCurrent.clinicName} · {fmtTime(queueCurrent.startMinutes, lang)}</small>
               <div className="row">
                 <button type="button" className="btn small"
-                  onClick={() => openPatient(queueCurrent.patientId, queueCurrent.appointmentId)}>{t.openChart}</button>
+                  onClick={() => void openPatient(queueCurrent.patientId, queueCurrent.appointmentId)}>{t.openChart}</button>
               </div>
             </div> : <p className="muted">{t.noCurrentConsultation}</p>}
             <h3>{t.nextPatients}</h3>
@@ -2231,7 +2620,7 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
                     <div><strong>#{q.ticketNumber} · {q.patientName}</strong><br />
                       <small>{fmtTime(q.startMinutes, lang)} · {q.clinicName}</small></div>
                     <button type="button" className="btn small outline"
-                      onClick={() => openPatient(q.patientId, q.appointmentId)}>{t.openChart}</button>
+                      onClick={() => void openPatient(q.patientId, q.appointmentId)}>{t.openChart}</button>
                   </div>
                 ))}
               </div>
@@ -2248,7 +2637,7 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
                     {a.queueEntryStatus ? ` · ${queueEntryLabel(a.queueEntryStatus, t)}` : ''}</small>
                 </div>
                 <button type="button" className="btn small outline"
-                  onClick={() => openPatient(a.patientId, a.appointmentId)}>{t.openChart}</button>
+                  onClick={() => void openPatient(a.patientId, a.appointmentId)}>{t.openChart}</button>
               </div>
             ))}
             <button type="button" className="link" onClick={() => ctx.go('appointments')}>{t.viewAll}</button>
@@ -2279,7 +2668,7 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
               <div className="between" key={c.caseId}>
                 <div><strong>{c.patientName}</strong><br />
                   <small className="wrap-text">{c.label} · {timeLabel(c.updatedAtUtc)}</small></div>
-                <button type="button" className="btn small outline" onClick={() => openPatient(c.patientId)}>{t.openChart}</button>
+                <button type="button" className="btn small outline" onClick={() => void openPatient(c.patientId)}>{t.openChart}</button>
               </div>
             ))}
           </section>
@@ -2297,7 +2686,7 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
         <div className="row justify-center">
           <button type="button" className="btn small" onClick={() => void reloadChart(patientId)}>{t.wsRetry}</button>
           <button type="button" className="btn small light"
-            onClick={() => { setPatientId(null); setChartError(false); }}>{t.closeChart}</button>
+            onClick={() => void closeChart()}>{t.closeChart}</button>
         </div>
       </div>
     ) : (
@@ -2310,8 +2699,8 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
           </div>
           <div className="row">
             <button type="button" className="btn small outline" disabled={busy || chartLoading}
-              onClick={() => { if (confirmDiscard()) void reloadChart(patientId, appointmentId); }}>{t.wsRefresh}</button>
-            <button type="button" className="btn small light" onClick={closeChart}>{t.closeChart}</button>
+              onClick={() => void (async () => { if (await confirmDiscard()) void reloadChart(patientId, appointmentId); })()}>{t.wsRefresh}</button>
+            <button type="button" className="btn small light" onClick={() => void closeChart()}>{t.closeChart}</button>
           </div>
         </div>
         {patientId !== null && (
@@ -2340,7 +2729,7 @@ function DoctorWorkspace({ ctx }: { ctx: Ctx }) {
                 <button type="button" key={e.appointmentId}
                   className={`card encounter ${appointmentId === e.appointmentId ? 'active' : ''}`}
                   aria-pressed={appointmentId === e.appointmentId}
-                  onClick={() => selectEncounter(e.appointmentId)}>
+                  onClick={() => void selectEncounter(e.appointmentId)}>
                   <strong>{fmtDate(e.date, lang)} · {fmtTime(e.startMinutes, lang)}</strong><br />
                   <small>{e.clinicName} · {statusName(e.status, lang)}</small>
                   {e.reason && <span className="encounter-reason"><strong>{t.visitReasonLabel}</strong> {e.reason}</span>}
@@ -2537,14 +2926,142 @@ function DoctorFollowUpSlotModal({ t, lang, slots, busy, onPick }: {
   );
 }
 
-function AppointmentList({ ctx, list }: { ctx: Ctx; list: Appointment[] }) {
+
+function isUpcomingAppointment(a: Appointment, today: string): boolean {
+  if (['CheckedIn', 'InConsultation'].includes(a.status)) return true;
+  if (['Pending', 'Confirmed'].includes(a.status)) return a.date >= today;
+  return false;
+}
+
+function AppointmentsPage({ ctx }: { ctx: Ctx }) {
+  const { t, lang } = ctx;
+  const [tab, setTab] = useState<'upcoming' | 'past' | 'all'>('upcoming');
+  const [query, setQuery] = useState('');
+  const [dismissedFocusId, setDismissedFocusId] = useState<number | null>(null);
+  const today = cairoToday();
+  const focusedId = ctx.focusedAppointmentId;
+  // Arriving from a notification: show every booking so the linked one is
+  // visible, until the user picks a tab or searches themselves.
+  const focusActive = focusedId != null && dismissedFocusId !== focusedId;
+  const effectiveTab = focusActive ? 'all' : tab;
+  const effectiveQuery = focusActive ? '' : query;
+
+  const counts = useMemo(() => ({
+    upcoming: ctx.appointments.filter((a) => isUpcomingAppointment(a, today)).length,
+    past: ctx.appointments.filter((a) => !isUpcomingAppointment(a, today)).length,
+    all: ctx.appointments.length,
+  }), [ctx.appointments, today]);
+
+  const visible = useMemo(() => {
+    const byWhen = (x: Appointment, y: Appointment) =>
+      x.date.localeCompare(y.date) || x.startMinutes - y.startMinutes || x.id - y.id;
+    const inTab = ctx.appointments.filter((a) =>
+      effectiveTab === 'all' || (effectiveTab === 'upcoming') === isUpcomingAppointment(a, today));
+    const searched = inTab.filter((a) => matchesSearch(
+      [a.patientName, a.patientPhone ?? '', a.doctorName, a.clinicName, a.specialty,
+        specialtyName(a.specialty, lang), statusName(a.status, lang), `#${a.id}`, String(a.id)]
+        .join(' '), effectiveQuery));
+    return [...searched].sort((x, y) => (effectiveTab === 'upcoming' ? byWhen(x, y) : byWhen(y, x)));
+  }, [ctx.appointments, effectiveTab, effectiveQuery, today, lang]);
+
+  const tabs: ['upcoming' | 'past' | 'all', string][] = [
+    ['upcoming', t.appointmentsUpcoming],
+    ['past', t.appointmentsPast],
+    ['all', t.all],
+  ];
+
+  return (
+    <>
+      <div className="between">
+        <h1>{t.appointments}</h1>
+        {ctx.role === 'Patient' && (
+          <button type="button" className="btn" onClick={() => ctx.go('find')}>{t.bookAppointment}</button>
+        )}
+      </div>
+      {ctx.role === 'Patient' && <PatientVisitStatusBanner ctx={ctx} />}
+      {ctx.role === 'Patient' && <NoShowStandingBanner ctx={ctx} />}
+      <div className="appointments-toolbar">
+        <div className="tabs" role="tablist" aria-label={t.appointments}>
+          {tabs.map(([key, label]) => (
+            <button key={key} type="button" role="tab" aria-selected={effectiveTab === key}
+              className={`tab ${effectiveTab === key ? 'active' : ''}`}
+              onClick={() => { setTab(key); setDismissedFocusId(focusedId); }}>
+              {label} ({counts[key]})
+            </button>
+          ))}
+        </div>
+        <input type="search" value={effectiveQuery} placeholder={t.appointmentsSearch}
+          aria-label={t.appointmentsSearch}
+          onChange={(e) => { setQuery(e.target.value); setDismissedFocusId(focusedId); }} />
+      </div>
+      <AppointmentList ctx={ctx} list={visible}
+        emptyMessage={ctx.appointments.length > 0 ? t.noAppointmentsMatch : undefined} />
+    </>
+  );
+}
+
+function NoShowStandingBanner({ ctx }: { ctx: Ctx }) {
+  const { t, lang } = ctx;
+  const [standing, setStanding] = useState<NoShowStanding | null>(null);
+  const now = useNow(60000);
+  const appointments = ctx.appointments;
+  useEffect(() => {
+    const abort = new AbortController();
+    api<NoShowStanding>('/api/appointments/no-show-standing', { signal: abort.signal })
+      .then(setStanding)
+      .catch(() => { /* banner is advisory; stay silent if unavailable */ });
+    return () => abort.abort();
+  }, [appointments]);
+  if (!standing) return null;
+  const restricted = standing.restrictedUntilUtc
+    && Date.parse(standing.restrictedUntilUtc) > now;
+  if (standing.activePoints <= 0 && !restricted) return null;
+  return (
+    <section className="standing-banner" role="alert">
+      <div className="live-visit-icon"><Icon name="shield" size={22} /></div>
+      <div className="stack gap-6 flex-1">
+        <h2>{t.noShowPoints}</h2>
+        <p>{t.noShowStandingHint}</p>
+        <div className="standing-stats">
+          <span><strong>{standing.activePoints}</strong>{t.noShowPoints}</span>
+          {standing.maxActiveBookings != null && (
+            <span><strong>{standing.maxActiveBookings}</strong>{t.noShowMaxActive}</span>
+          )}
+          {restricted && standing.restrictedUntilUtc && (
+            <span>
+              <strong>{cairoDateTime(standing.restrictedUntilUtc, lang)}</strong>
+              {t.noShowRestrictedUntil}
+            </span>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function AppointmentList({ ctx, list, emptyMessage }: {
+  ctx: Ctx; list: Appointment[]; emptyMessage?: string;
+}) {
   const { t, lang } = ctx;
   const now = useNow(1000);
+  const focusedId = ctx.focusedAppointmentId;
+  useEffect(() => {
+    if (focusedId == null) return;
+    document.getElementById(`appointment-${focusedId}`)
+      ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [focusedId, list]);
   if (list.length === 0) {
     return (
-      <div className="card empty">
+      <div className="card empty empty-state">
         <Icon name="calendar" size={42} />
-        <h3>{t.noAppointments}</h3><p>{t.noAppointmentsHint}</p>
+        <h3>{emptyMessage ?? t.noAppointments}</h3>
+        {!emptyMessage && <p>{t.noAppointmentsHint}</p>}
+        {ctx.role === 'Patient' && (
+          <button type="button" className="btn" onClick={() => ctx.go('find')}>{t.bookAppointment}</button>
+        )}
+        {ctx.role === 'Receptionist' && (
+          <button type="button" className="btn" onClick={() => ctx.go('walkin')}>{t.walkIn}</button>
+        )}
       </div>
     );
   }
@@ -2557,14 +3074,33 @@ function AppointmentList({ ctx, list }: { ctx: Ctx; list: Appointment[] }) {
         </tr></thead>
         <tbody>
           {list.map((a) => (
-            <tr key={a.id}>
+            <tr key={a.id} id={`appointment-${a.id}`}
+              className={a.id === focusedId ? 'focused-row' : undefined}>
               <td><div className="queue-num">{a.queueNumber ?? '—'}</div></td>
               <td><strong>{a.patientName}</strong><br />
                 <small>{t.bookingNo} #{a.id}</small></td>
               <td>{a.doctorName}<br /><small>{a.clinicName}</small></td>
               <td>{fmtDate(a.date, lang)}<br />
                 <strong>{fmtTime(a.startMinutes, lang)}</strong></td>
-              <td><span className={`badge ${a.status}`}>{statusName(a.status, lang)}</span></td>
+              <td>
+                <span className={`badge ${a.status}`}>{statusName(a.status, lang)}</span>
+                {ctx.role === 'Patient' && a.attendanceConfirmedAtUtc && (
+                  <div className="attendance-cell mt-6">
+                    <span className="badge attendance-ok">✓ {t.attendanceConfirmed}</span>
+                  </div>
+                )}
+                {ctx.role === 'Patient' && !a.attendanceConfirmedAtUtc
+                  && a.attendanceConfirmationRequired && (
+                  <div className="attendance-cell mt-6">
+                    {a.attendanceConfirmationDeadlineUtc && (
+                      <small className="attendance-deadline">
+                        {t.attendanceConfirmBy}: {cairoDateTime(a.attendanceConfirmationDeadlineUtc, lang)}
+                      </small>
+                    )}
+                    <small>{t.attendanceConfirmHint}</small>
+                  </div>
+                )}
+              </td>
               <td>{money(a.price, t)}<br />
                 {a.paid ? (
                   <span className="badge">{payMethodName(a.paymentMethod, t)} · {t.paid}</span>
@@ -2606,8 +3142,31 @@ async function act(ctx: Ctx, fn: () => Promise<unknown>, okMsg?: string) {
   }
 }
 
+function showResetLinkModal(ctx: Ctx, r: AdminPasswordResetLink, hint: string) {
+  const { t, lang } = ctx;
+  const link = `${window.location.origin}${r.resetPath}`;
+  ctx.setModal({
+    title: t.generateResetLink,
+    body: (
+      <div className="stack" role="status">
+        <p className="muted">{hint}</p>
+        <strong>{t.copyInviteNow}</strong>
+        <div className="row">
+          <input id="reset-link" readOnly value={link} dir="ltr" className="align-start"
+            onFocus={(e) => e.target.select()} />
+          <button type="button" className="btn light" onClick={() => {
+            void navigator.clipboard?.writeText(link).then(() => ctx.showToast(t.linkCopied));
+          }}>{t.copyLink}</button>
+        </div>
+        <small>{t.resetLinkExpiresAt}: {fmtDateTime(r.expiresAtUtc, lang)}</small>
+      </div>
+    ),
+  });
+}
+
 function AppointmentActions({ ctx, a }: { ctx: Ctx; a: Appointment }) {
   const { t, role } = ctx;
+  const confirm = useConfirm();
   const today = cairoToday();
   const [busy, setBusy] = useState(false);
   const buttons: React.ReactNode[] = [];
@@ -2615,17 +3174,38 @@ function AppointmentActions({ ctx, a }: { ctx: Ctx; a: Appointment }) {
     <button type="button" key={status + label} className={`btn small ${style}`} disabled={busy}
       onClick={() => {
         if (busy) return;
-        if (status === 'Cancelled'
-          && !window.confirm(`${t.confirmCancel}\n${a.patientName} · ${a.doctorName}`)) return;
-        if (status === 'NoShow'
-          && !window.confirm(`${t.confirmNoShow}\n${a.patientName}`)) return;
-        setBusy(true);
-        void act(ctx, () => post(`/api/appointments/${a.id}/status`, { status }))
-          .finally(() => setBusy(false));
+        void (async () => {
+          if (status === 'Cancelled' || status === 'NoShow') {
+            const ok = await confirm({
+              message: status === 'Cancelled'
+                ? `${t.confirmCancel}\n${a.patientName} · ${a.doctorName}`
+                : `${t.confirmNoShow}\n${a.patientName}`,
+              confirmLabel: label,
+              danger: true,
+            });
+            if (!ok) return;
+          }
+          setBusy(true);
+          void act(ctx, () => post(`/api/appointments/${a.id}/status`, { status }))
+            .finally(() => setBusy(false));
+        })();
       }}>{label}</button>
   );
 
   if (role === 'Patient') {
+    if (a.attendanceConfirmationRequired && !a.attendanceConfirmedAtUtc
+      && ['Pending', 'Confirmed'].includes(a.status)) {
+      buttons.push(
+        <button type="button" key="confirm-attendance" className="btn small" disabled={busy}
+          onClick={() => {
+            if (busy) return;
+            setBusy(true);
+            void act(ctx, () => post(`/api/appointments/${a.id}/confirm-attendance`, {}),
+              t.attendanceConfirmed).finally(() => setBusy(false));
+          }}>
+          <Icon name="check" size={15} /> {t.confirmAttendance}
+        </button>);
+    }
     if (a.status === 'Pending' && a.paymentStatus === 'Pending') {
       if (ctx.onlinePaymentsEnabled) {
         buttons.push(
@@ -2672,6 +3252,29 @@ function AppointmentActions({ ctx, a }: { ctx: Ctx; a: Appointment }) {
         <button type="button" key="cash" className="btn light small"
           onClick={() => openCash(ctx, a)}>{t.collectCash}</button>);
     }
+    // Manual password-reset link for this patient (no email in this product):
+    // reception generates a one-time secret link and hands it over personally.
+    buttons.push(
+      <button type="button" key="reset-link" className="btn small outline" disabled={busy}
+        onClick={() => {
+          if (busy) return;
+          void (async () => {
+            if (!await confirm({
+              message: `${t.confirmGenerateResetLinkPatient}\n${a.patientName}`,
+              confirmLabel: t.generateResetLink,
+            })) return;
+            setBusy(true);
+            try {
+              const r = await post<AdminPasswordResetLink>(
+                `/api/reception/patients/${a.patientId}/password-reset-link`, {});
+              showResetLinkModal(ctx, r, t.resetLinkReceptionHint);
+            } catch (e) {
+              ctx.showToast(errorText(ctx.t, e));
+            } finally {
+              setBusy(false);
+            }
+          })();
+        }}>{t.generateResetLink}</button>);
   }
   if (role === 'Doctor' && a.date === today) {
     if (a.status === 'CheckedIn') buttons.push(transition(t.startVisit, 'InConsultation'));
@@ -2751,6 +3354,21 @@ function openDetails(ctx: Ctx, a: Appointment) {
           <div className="between">
             <span>{t.pendingHoldHint}</span>
             <HoldCountdown a={a} />
+          </div>
+        )}
+        {a.attendanceConfirmedAtUtc ? (
+          <div className="between">
+            <span>{t.confirmAttendance}</span>
+            <span className="badge attendance-ok">✓ {t.attendanceConfirmed}</span>
+          </div>
+        ) : a.attendanceConfirmationRequired && (
+          <div className="between">
+            <span>{t.confirmAttendance}</span>
+            <span className="attendance-deadline">
+              {a.attendanceConfirmationDeadlineUtc
+                ? `${t.attendanceConfirmBy}: ${cairoDateTime(a.attendanceConfirmationDeadlineUtc, lang)}`
+                : t.attendanceConfirmHint}
+            </span>
           </div>
         )}
         {ctx.role === 'Patient' && a.date === cairoToday() && ['CheckedIn', 'InConsultation'].includes(a.status) && (
@@ -2935,47 +3553,85 @@ function PatientHistoryPage({ ctx }: { ctx: Ctx }) {
 
 function FamilyPage({ ctx }: { ctx: Ctx }) {
   const { t } = ctx;
+  const confirm = useConfirm();
+  async function removeMember(member: PatientProfile) {
+    const ok = await confirm({
+      message: `${t.confirmDeleteFamily}\n${member.fullName}`,
+      confirmLabel: t.delete,
+      danger: true,
+    });
+    if (!ok) return;
+    await act(ctx, () => del(`/api/patients/family/${member.id}`), t.save);
+  }
   return (
     <>
       <div className="between">
         <h1>{t.family}</h1>
         <button type="button" className="btn" onClick={() => ctx.setModal({
-          title: t.addChild, body: <FamilyForm ctx={ctx} />,
-        })}><Icon name="plus" size={17} /> {t.addChild}</button>
+          title: t.addFamilyMember, body: <FamilyForm ctx={ctx} />,
+        })}><Icon name="plus" size={17} /> {t.addFamilyMember}</button>
       </div>
       <p className="muted">{t.familyHint}</p>
       <div className="grid">
-        {ctx.patients.map((p) => (
-          <div key={p.id} className="card stack">
-            <div className="avatar big">{initials(p.fullName)}</div>
-            <div>
-              <h3>{p.fullName}</h3>
-              <div className="muted">{relationshipLabel(p.relationshipType, t)}</div>
+        {ctx.patients.map((p) => {
+          const isSelf = !p.relationshipType || p.relationshipType === 'Self';
+          return (
+            <div key={p.id} className="card stack">
+              <div className="avatar big">{initials(p.fullName)}</div>
+              <div>
+                <h3>{p.fullName}</h3>
+                <div className="muted">{relationshipLabel(p.relationshipType, t)}</div>
+                {p.phone && <div className="muted align-start" dir="ltr">{p.phone}</div>}
+              </div>
+              <button type="button" className="btn light" onClick={() => ctx.go('find')}>{t.bookAppointment}</button>
+              {!isSelf && (
+                <div className="family-actions">
+                  <button type="button" className="btn outline small" onClick={() => ctx.setModal({
+                    title: t.editFamilyMember, body: <FamilyForm ctx={ctx} initial={p} />,
+                  })}><Icon name="edit" size={15} /> {t.edit}</button>
+                  <button type="button" className="btn danger small"
+                    onClick={() => void removeMember(p)}>
+                    <Icon name="trash" size={15} /> {t.delete}
+                  </button>
+                </div>
+              )}
             </div>
-            <button type="button" className="btn light" onClick={() => ctx.go('find')}>{t.bookAppointment}</button>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </>
   );
 }
 
-function FamilyForm({ ctx }: { ctx: Ctx }) {
+function FamilyForm({ ctx, initial }: { ctx: Ctx; initial?: PatientProfile }) {
   const { t } = ctx;
-  const [fullName, setFullName] = useState('');
-  const [relationshipType, setRelationshipType] = useState('Son');
+  const [fullName, setFullName] = useState(initial?.fullName ?? '');
+  const [phone, setPhone] = useState(initial?.phone ?? '');
+  const [relationshipType, setRelationshipType] = useState<string>(
+    initial?.relationshipType && initial.relationshipType !== 'Self'
+      ? initial.relationshipType : 'Son');
   return (
     <form onSubmit={(e) => {
       e.preventDefault();
-      void act(ctx, () => post('/api/patients/family', { fullName, relationshipType }), t.save);
+      const body = { fullName: fullName.trim(), relationshipType, phone: phone.trim() || null };
+      void act(ctx, () => (initial
+        ? put(`/api/patients/family/${initial.id}`, body)
+        : post('/api/patients/family', body)), t.save);
     }}>
-      <div><label>{t.fullName}</label>
-        <input required value={fullName} onChange={(e) => setFullName(e.target.value)} /></div>
-      <div><label htmlFor="fld-app-8">{t.relationship}</label>
-        <select id="fld-app-8" value={relationshipType} onChange={(e) => setRelationshipType(e.target.value)}>
-          <option value="Son">{t.son}</option>
-          <option value="Daughter">{t.daughter}</option>
+      <div><label htmlFor="family-name">{t.fullName}</label>
+        <input id="family-name" required value={fullName}
+          onChange={(e) => setFullName(e.target.value)} /></div>
+      <div><label htmlFor="family-relationship">{t.relationship}</label>
+        <select id="family-relationship" value={relationshipType}
+          onChange={(e) => setRelationshipType(e.target.value)}>
+          {FAMILY_RELATIONSHIPS.map((rel) => (
+            <option key={rel} value={rel}>{relationshipLabel(rel, t)}</option>
+          ))}
         </select></div>
+      <div><label htmlFor="family-phone">{t.phone} ({t.optional})</label>
+        <input id="family-phone" type="tel" inputMode="tel" autoComplete="tel" value={phone}
+          onChange={(e) => setPhone(e.target.value)} placeholder="01xxxxxxxxx" dir="ltr"
+          className="align-start" /></div>
       <button type="submit" className="btn">{t.save}</button>
     </form>
   );
@@ -3091,10 +3747,14 @@ function StaffQueuePage({ ctx }: { ctx: Ctx }) {
               </div>
             </div>
             <DisplayControls ctx={ctx} sessionId={snapshot.doctorSessionId} />
-            <div className="table-wrap"><table><thead><tr><th>{t.ticket}</th><th>{t.status}</th><th>{t.queue}</th><th>{t.waitEstimate}</th></tr></thead>
+            <div className="table-wrap"><table><thead><tr><th>{t.ticket}</th><th>{t.patientCol}</th><th>{t.status}</th><th>{t.queue}</th><th>{t.waitEstimate}</th></tr></thead>
               <tbody>{snapshot.entries.filter((e) => ['Waiting', 'Called', 'InConsultation'].includes(e.status)).map((entry) => {
                 const estimate = entry.waitEstimate;
+                const patientName = entry.patientName
+                  ?? sessionAppointments.find((a) => a.id === entry.appointmentId)?.patientName
+                  ?? ctx.appointments.find((a) => a.id === entry.appointmentId)?.patientName;
                 return <tr key={entry.id}><td><strong>#{entry.ticketNumber}</strong></td>
+                  <td><strong>{patientName ?? '—'}</strong></td>
                   <td>{queueEntryLabel(entry.status, t)}</td><td>#{entry.appointmentId}</td>
                   <td>{estimate.expectedWaitMinutes == null ? queueEstimateFallback(estimate.queueStatus, t) : <>
                     {estimate.expectedWaitMinutes} {t.minutes}<small> · {t.waitRange}: {estimate.minWaitMinutes}–{estimate.maxWaitMinutes} {t.minutes}</small>
@@ -3119,6 +3779,7 @@ function displayDeviceStatusLabel(status: string, t: Dict): string {
 /** Round 6E staff controls: create a short-lived pairing code and revoke displays for one session. */
 function DisplayControls({ ctx, sessionId }: { ctx: Ctx; sessionId: number }) {
   const { t, lang } = ctx;
+  const confirm = useConfirm();
   const [open, setOpen] = useState(false);
   const [roomLabel, setRoomLabel] = useState('');
   const [devices, setDevices] = useState<QueueDisplayDeviceRow[]>([]);
@@ -3170,10 +3831,16 @@ function DisplayControls({ ctx, sessionId }: { ctx: Ctx; sessionId: number }) {
     }
   }
 
-  async function revoke(deviceId: number) {
+  async function revoke(device: QueueDisplayDeviceRow) {
+    const ok = await confirm({
+      message: `${t.confirmRevokeDisplay}\n${device.label || t.displayDefaultLabel}`,
+      confirmLabel: t.displayRevoke,
+      danger: true,
+    });
+    if (!ok) return;
     setError('');
     try {
-      await post<QueueDisplayDeviceRow>(`/api/queues/sessions/${sessionId}/displays/${deviceId}/revoke`, {});
+      await post<QueueDisplayDeviceRow>(`/api/queues/sessions/${sessionId}/displays/${device.id}/revoke`, {});
       await loadDevices();
       ctx.showToast(t.displayRevokedToast);
     } catch {
@@ -3235,6 +3902,8 @@ function DisplayControls({ ctx, sessionId }: { ctx: Ctx; sessionId: number }) {
               <div className="display-code" dir="ltr">{pairing.code}</div>
               <p>{t.displayPairingExpires}: <span dir="ltr">{fmtExpiry(pairing.expiresAtUtc)}</span></p>
               <p className="muted">{t.displayPairingInstructions}</p>
+              <p dir="ltr"><a className="link" href="/display" target="_blank" rel="noreferrer">
+                {window.location.origin}/display</a></p>
             </div>
           )}
           {error && <p className="display-error" role="alert">{error}</p>}
@@ -3254,7 +3923,7 @@ function DisplayControls({ ctx, sessionId }: { ctx: Ctx; sessionId: number }) {
                       <button type="button" className="btn light small" disabled={working}
                         onClick={() => void rotate(device)}>{rotatingDevice === device.id ? t.loading : t.displayRotate}</button>
                       <button type="button" className="btn danger small" disabled={working}
-                        onClick={() => void revoke(device.id)}>{t.displayRevoke}</button>
+                        onClick={() => void revoke(device)}>{t.displayRevoke}</button>
                     </div>
                   )}
                 </div>
@@ -3406,6 +4075,11 @@ function NotificationsPage({ ctx }: { ctx: Ctx }) {
           <button key={n.id} className={`notification ${n.isRead ? '' : 'new'}`} type="button"
             onClick={() => {
               if (!n.isRead) void post(`/api/notifications/${n.id}/read`, {}).then(() => ctx.refresh());
+              if (n.relatedAppointmentId != null) {
+                const linked = ctx.appointments.find((a) => a.id === n.relatedAppointmentId);
+                ctx.focusAppointment(n.relatedAppointmentId);
+                if (linked) openDetails(ctx, linked);
+              }
             }}>
             <div className="row">
               <Icon name="bell" />
@@ -3413,6 +4087,11 @@ function NotificationsPage({ ctx }: { ctx: Ctx }) {
                 <strong>{n.title}</strong>
                 <div>{n.body}</div>
                 <small>{new Date(n.createdAt).toLocaleString(lang === 'ar' ? 'ar-EG' : 'en-GB')}</small>
+                {n.relatedAppointmentId != null && (
+                  <div className="view-linked">
+                    {t.viewLinkedAppointment} #{n.relatedAppointmentId}
+                  </div>
+                )}
               </div>
             </div>
           </button>
@@ -3425,6 +4104,8 @@ function NotificationsPage({ ctx }: { ctx: Ctx }) {
 function SessionsPage({ ctx }: { ctx: Ctx }) {
   const { t, lang, role } = ctx;
   const [syncing, setSyncing] = useState(false);
+  const controls = usePagedSearch(ctx.sessions, (s) =>
+    [s.doctorName, s.clinicName, s.date, fmtDate(s.date, lang)].join(' '));
   async function sync() {
     setSyncing(true);
     try {
@@ -3443,69 +4124,52 @@ function SessionsPage({ ctx }: { ctx: Ctx }) {
       <div className="between">
         <h1>{t.sessions}</h1>
         {role === 'PlatformAdmin' && (
-          <div className="row">
-            <button type="button" className="btn light" disabled={syncing} onClick={() => void sync()}>
-              {t.syncSessions}
-            </button>
-            <button type="button" className="btn" onClick={() => ctx.setModal({
-              title: t.addSession, body: <SessionForm ctx={ctx} />,
-            })}><Icon name="plus" size={17} /> {t.addSession}</button>
-          </div>
+          <button type="button" className="btn light" disabled={syncing} onClick={() => void sync()}>
+            {t.syncSessions}
+          </button>
         )}
       </div>
+      <p className="muted">{t.sessionsExplain}</p>
       <div className="card table-wrap">
-        <table>
-          <thead><tr>
-            <th>{t.doctor}</th><th>{t.clinic}</th><th>{t.sessionDate}</th>
-            <th>{t.workingHours}</th><th>{t.capacity}</th>
-          </tr></thead>
-          <tbody>
-            {ctx.sessions.map((s) => (
-              <tr key={s.sessionId}>
-                <td>{s.doctorName}</td>
-                <td>{s.clinicName}</td>
-                <td>{fmtDate(s.date, lang)}</td>
-                <td>{fmtTime(s.startMinutes, lang)} – {fmtTime(s.endMinutes, lang)}</td>
-                <td><span className="badge">{s.bookedCount} / {s.capacity ?? '∞'}</span></td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        {ctx.sessions.length > 0 && <AdminTableControls t={t} controls={controls} />}
+        {controls.pageRows.length === 0 ? (
+          <div className="empty"><h3>{t.noTableResults}</h3></div>
+        ) : (
+          <table>
+            <thead><tr>
+              <th>{t.doctor}</th><th>{t.clinic}</th><th>{t.sessionDate}</th>
+              <th>{t.workingHours}</th><th>{t.capacity}</th><th>{t.status}</th>
+              {role === 'PlatformAdmin' && <th>{t.actions}</th>}
+            </tr></thead>
+            <tbody>
+              {controls.pageRows.map((s) => (
+                <tr key={s.sessionId}>
+                  <td>{s.doctorName}</td>
+                  <td>{s.clinicName}</td>
+                  <td>{fmtDate(s.date, lang)}</td>
+                  <td>{fmtTime(s.startMinutes, lang)} – {fmtTime(s.endMinutes, lang)}</td>
+                  <td><span className="badge">{s.bookedCount} / {s.capacity ?? '∞'}</span></td>
+                  <td>
+                    <span className="badge">{s.source === 'extra' ? t.sessionSourceExtra
+                      : s.source === 'manual' ? t.sessionSourceManual : t.sessionSourceSchedule}</span>{' '}
+                    <span className="badge">{s.isBookable === false ? t.sessionClosed : t.sessionOpen}</span>
+                  </td>
+                  {role === 'PlatformAdmin' && (
+                    <td>{s.isBookable !== false && (
+                      <button type="button" className="btn small outline" onClick={() => {
+                        void post(`/api/admin/sessions/${s.sessionId}/close`, {})
+                          .then(() => ctx.refresh())
+                          .catch((err) => ctx.showToast(errorText(t, err)));
+                      }}>{t.closeSession}</button>
+                    )}</td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </div>
     </>
-  );
-}
-
-function SessionForm({ ctx }: { ctx: Ctx }) {
-  const { t } = ctx;
-  const [assignment, setAssignment] = useState(
-    ctx.doctors.length ? `${ctx.doctors[0].doctorId},${ctx.doctors[0].clinicId}` : '');
-  const [date, setDate] = useState(cairoToday());
-  const [startTime, setStartTime] = useState('09:00');
-  const [endTime, setEndTime] = useState('13:00');
-  return (
-    <form onSubmit={(e) => {
-      e.preventDefault();
-      const [doctorID, clinicID] = assignment.split(',').map(Number);
-      void act(ctx, () => post('/api/admin/sessions',
-        { doctorID, clinicID, date, startTime, endTime }), t.save);
-    }}>
-      <div><label htmlFor="fld-app-9">{t.doctorAndClinic}</label>
-        <select id="fld-app-9" value={assignment} onChange={(e) => setAssignment(e.target.value)}>
-          {ctx.doctors.map((d) => (
-            <option key={`${d.doctorId}-${d.clinicId}`} value={`${d.doctorId},${d.clinicId}`}>
-              {d.doctorName} — {d.clinicName}
-            </option>
-          ))}
-        </select></div>
-      <div><label htmlFor="fld-app-10">{t.sessionDate}</label>
-        <input id="fld-app-10" required type="date" value={date} onChange={(e) => setDate(e.target.value)} /></div>
-      <div><label htmlFor="fld-app-11">{t.startTime}</label>
-        <input id="fld-app-11" required type="time" value={startTime} onChange={(e) => setStartTime(e.target.value)} /></div>
-      <div><label htmlFor="fld-app-12">{t.endTime}</label>
-        <input id="fld-app-12" required type="time" value={endTime} onChange={(e) => setEndTime(e.target.value)} /></div>
-      <button type="submit" className="btn">{t.save}</button>
-    </form>
   );
 }
 
@@ -3529,10 +4193,374 @@ function useFetch<T>(path: string, ctx: Ctx) {
   return { data, reload };
 }
 
+
+function DoctorSignupForm({ ctx, inviteToken }: { ctx: Ctx; inviteToken: string }) {
+  const { t, lang } = ctx;
+  const [form, setForm] = useState({
+    fullName: '', email: '', phone: '', password: '',
+    specializationID: ctx.specs[0]?.id ?? 0,
+    licenseNumber: '', bio: '', experienceYears: '',
+  });
+  const [inviteState, setInviteState] = useState<'checking' | 'valid' | 'invalid'>('checking');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const captcha = useCaptcha();
+  const set = (k: string) =>
+    (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) =>
+      setForm({ ...form, [k]: e.target.value });
+  useEffect(() => {
+    let alive = true;
+    post<{ valid: boolean; invitedName?: string | null; invitedEmail?: string | null }>(
+      '/api/auth/doctor-invite/validate', { token: inviteToken },
+      { suppressUnauthorizedHandler: true })
+      .then((r) => {
+        if (!alive) return;
+        setInviteState('valid');
+        setForm((f) => ({
+          ...f,
+          fullName: r.invitedName ?? f.fullName,
+          email: r.invitedEmail ?? f.email,
+        }));
+      })
+      .catch(() => { if (alive) setInviteState('invalid'); });
+    return () => { alive = false; };
+  }, [inviteToken]);
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true); setError('');
+    try {
+      const data = await post<AuthResponse>('/api/auth/register-doctor', {
+        inviteToken,
+        fullName: form.fullName.trim(), email: form.email.trim(),
+        phone: form.phone.trim(), password: form.password,
+        specializationID: Number(form.specializationID),
+        licenseNumber: form.licenseNumber.trim() || null,
+        bio: form.bio.trim() || null,
+        experienceYears: form.experienceYears === '' ? null : Number(form.experienceYears),
+        ...captcha.payload(),
+      }, { suppressUnauthorizedHandler: true });
+      await ctx.afterAuth(parseAuthResponse(data));
+    } catch (err) {
+      setError(errorText(t, err));
+      void captcha.refresh();
+    } finally { setBusy(false); }
+  }
+  if (inviteState === 'checking') return <div className="empty">{t.loading}</div>;
+  if (inviteState === 'invalid') {
+    return (
+      <div className="stack" role="alert">
+        <h3>{t.inviteInvalidTitle}</h3>
+        <p>{t.inviteInvalidText}</p>
+        <button type="button" className="btn" onClick={() => ctx.closeUrlTokenModal()}>{t.cancel}</button>
+      </div>
+    );
+  }
+  return (
+    <form onSubmit={submit}>
+      <p className="muted">{t.doctorInviteIntro}</p>
+      <div><label htmlFor="ds-name">{t.fullName}</label>
+        <input id="ds-name" required autoComplete="name" value={form.fullName} onChange={set('fullName')} /></div>
+      <div><label htmlFor="ds-email">{t.email}</label>
+        <input id="ds-email" required type="email" autoComplete="email" value={form.email}
+          onChange={set('email')} placeholder="you@example.com" dir="ltr" className="align-start" /></div>
+      <div><label htmlFor="ds-phone">{t.phone}</label>
+        <input id="ds-phone" required type="tel" inputMode="tel" autoComplete="tel" value={form.phone}
+          onChange={set('phone')} placeholder="01xxxxxxxxx" dir="ltr" className="align-start" /></div>
+      <div><label htmlFor="ds-password">{t.password}</label>
+        <input id="ds-password" required type="password" autoComplete="new-password"
+          minLength={12} maxLength={256} value={form.password} onChange={set('password')} />
+        <small className="field-hint">{t.passwordHint}</small></div>
+      <div><label htmlFor="ds-spec">{t.specialty}</label>
+        <select id="ds-spec" required value={form.specializationID} onChange={set('specializationID')}>
+          {ctx.specs.map((sp) => (
+            <option key={sp.id} value={sp.id}>{specialtyName(sp.name, lang)}</option>
+          ))}
+        </select></div>
+      <div><label htmlFor="ds-license">{t.licenseNumber}</label>
+        <input id="ds-license" value={form.licenseNumber} onChange={set('licenseNumber')} /></div>
+      <div><label htmlFor="ds-exp">{t.experienceYears}</label>
+        <input id="ds-exp" type="number" min={0} max={70} value={form.experienceYears}
+          onChange={set('experienceYears')} /></div>
+      <div><label htmlFor="ds-bio">{t.doctorBio}</label>
+        <textarea id="ds-bio" maxLength={1000} value={form.bio} onChange={set('bio')} /></div>
+      <CaptchaField ctx={ctx} idPrefix="ds" captcha={captcha} />
+      {error && <p className="field-error" role="alert">{error}</p>}
+      <button type="submit" className="btn" disabled={busy}>
+        {busy ? t.creatingAccount : t.createDoctorAccount}
+      </button>
+    </form>
+  );
+}
+
+interface DoctorInviteRow {
+  id: number; invitedEmail: string | null; invitedName: string | null;
+  status: string; expiresAtUtc: string; usedAtUtc: string | null;
+  revokedAtUtc: string | null; createdAtUtc: string;
+}
+
+function AdminDoctorInvites({ ctx }: { ctx: Ctx }) {
+  const { t, lang } = ctx;
+  const { data, reload } = useFetch<DoctorInviteRow[]>('/api/admin/doctor-invites', ctx);
+  const [email, setEmail] = useState('');
+  const [name, setName] = useState('');
+  const [days, setDays] = useState('3');
+  const [busy, setBusy] = useState(false);
+  const [link, setLink] = useState('');
+  async function generate(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    try {
+      const r = await post<{ linkPath: string }>('/api/admin/doctor-invites', {
+        email: email.trim() || null, name: name.trim() || null,
+        expiresInDays: Number(days) || 3,
+      });
+      setLink(`${window.location.origin}${r.linkPath}`);
+      reload();
+    } catch (err) { ctx.showToast(errorText(t, err)); }
+    finally { setBusy(false); }
+  }
+  async function regenerate(id: number) {
+    try {
+      const r = await post<{ linkPath: string }>(`/api/admin/doctor-invites/${id}/regenerate`, {});
+      setLink(`${window.location.origin}${r.linkPath}`);
+      reload();
+    } catch (err) { ctx.showToast(errorText(t, err)); }
+  }
+  const statusLabel = (st: string) => st === 'Active' ? t.inviteStatusActive
+    : st === 'Used' ? t.inviteStatusUsed
+    : st === 'Expired' ? t.inviteStatusExpired : t.inviteStatusRevoked;
+  return (
+    <>
+      <h1>{t.doctorInvites}</h1>
+      <div className="card stack">
+        <h2>{t.doctorInviteTitle}</h2>
+        <p className="muted">{t.doctorInviteHint}</p>
+        <form onSubmit={generate}>
+          <div><label htmlFor="invite-name">{t.inviteNameLabel}</label>
+            <input id="invite-name" value={name} onChange={(e) => setName(e.target.value)} /></div>
+          <div><label htmlFor="invite-email">{t.inviteEmailLabel}</label>
+            <input id="invite-email" type="email" required value={email} dir="ltr" className="align-start"
+              onChange={(e) => setEmail(e.target.value)} placeholder="doctor@example.com" /></div>
+          <div><label htmlFor="invite-days">{t.inviteExpiryLabel}</label>
+            <input id="invite-days" type="number" min={1} max={30} value={days}
+              onChange={(e) => setDays(e.target.value)} /></div>
+          <button type="submit" className="btn" disabled={busy}>{t.generateInvite}</button>
+        </form>
+        {link && (
+          <div className="stack" role="status">
+            <strong>{t.copyInviteNow}</strong>
+            <div className="row">
+              <input id="invite-link" readOnly value={link} dir="ltr" className="align-start"
+                onFocus={(e) => e.target.select()} />
+              <button type="button" className="btn light" onClick={() => {
+                void navigator.clipboard?.writeText(link).then(() => ctx.showToast(t.linkCopied));
+              }}>{t.copyLink}</button>
+            </div>
+          </div>
+        )}
+      </div>
+      <div className="card table-wrap">
+        {!data ? <div className="empty">{t.loading}</div> : data.length === 0 ? (
+          <div className="empty"><h3>{t.noInvites}</h3></div>
+        ) : (
+          <table>
+            <thead><tr>
+              <th>{t.fullName}</th><th>{t.email}</th><th>{t.status}</th>
+              <th>{t.inviteExpiresAt}</th><th>{t.actions}</th>
+            </tr></thead>
+            <tbody>
+              {data.map((inv) => (
+                <tr key={inv.id}>
+                  <td>{inv.invitedName || '—'}</td>
+                  <td dir="ltr" className="align-start">{inv.invitedEmail || '—'}</td>
+                  <td><span className="badge">{statusLabel(inv.status)}</span></td>
+                  <td>{new Date(inv.expiresAtUtc).toLocaleDateString(lang === 'ar' ? 'ar-EG' : 'en-GB')}</td>
+                  <td>
+                    <div className="row">
+                      {inv.status === 'Active' && (
+                        <button type="button" className="btn small outline" onClick={() => {
+                          void post(`/api/admin/doctor-invites/${inv.id}/revoke`, {})
+                            .then(() => reload())
+                            .catch((err) => ctx.showToast(errorText(t, err)));
+                        }}>{t.revokeInvite}</button>
+                      )}
+                      {(inv.status === 'Expired' || inv.status === 'Revoked') && (
+                        <button type="button" className="btn small light"
+                          onClick={() => void regenerate(inv.id)}>{t.regenerateInvite}</button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </>
+  );
+}
+
+function AdminDoctorApplications({ ctx }: { ctx: Ctx }) {
+  const { t, lang } = ctx;
+  const [status, setStatus] = useState('PendingApproval');
+  const { data, reload } = useFetch<DoctorApplication[]>(
+    `/api/admin/doctor-applications?status=${status}`, ctx);
+  const controls = usePagedSearch(data ?? [], (a) =>
+    [a.fullName, a.email, a.phone, a.specialty, specialtyName(a.specialty, lang),
+      a.licenseNumber ?? '', a.requestedClinicName ?? ''].join(' '));
+  const tabs: [string, string][] = [
+    ['PendingApproval', t.pendingApplications],
+    ['Approved', t.approvedApplications],
+    ['Rejected', t.rejectedApplications],
+  ];
+  return (
+    <>
+      <div className="between"><h1>{t.doctorApplications}</h1></div>
+      <div className="row" role="tablist" aria-label={t.doctorApplications}>
+        {tabs.map(([value, label]) => (
+          <button key={value} type="button" role="tab" aria-selected={status === value}
+            className={`btn small ${status === value ? '' : 'outline'}`}
+            onClick={() => setStatus(value)}>{label}</button>
+        ))}
+      </div>
+      <div className="card table-wrap">
+        {data && <AdminTableControls t={t} controls={controls} />}
+        {!data ? <div className="empty">{t.loading}</div>
+          : controls.pageRows.length === 0 ? <div className="empty"><h3>{t.noApplications}</h3></div> : (
+          <table>
+            <thead><tr>
+              <th>{t.doctor}</th><th>{t.specialty}</th><th>{t.licenseNumber}</th>
+              <th>{t.requestedClinic}</th><th>{t.applicationDate}</th><th>{t.actions}</th>
+            </tr></thead>
+            <tbody>
+              {controls.pageRows.map((a) => (
+                <tr key={a.doctorId}>
+                  <td><strong>{a.fullName}</strong><br />
+                    <small dir="ltr" className="align-start">{a.email}</small><br />
+                    <small dir="ltr" className="align-start">{a.phone}</small>
+                    {a.bio && <><br /><small>{a.bio}</small></>}
+                    {a.experienceYears != null && <><br /><small>{t.experienceYears}: {a.experienceYears}</small></>}
+                  </td>
+                  <td>{specialtyName(a.specialty, lang)}</td>
+                  <td>{a.licenseNumber ?? '—'}</td>
+                  <td>{a.requestedClinicName ?? '—'}
+                    {a.requestsNewClinic && <><br /><small>{t.newClinic}: {a.requestedClinicAddress}</small></>}
+                  </td>
+                  <td>{new Date(a.createdAt).toLocaleDateString(lang === 'ar' ? 'ar-EG' : 'en-GB')}
+                    {a.rejectionReason && <><br /><small>{t.rejectionReason}: {a.rejectionReason}</small></>}
+                  </td>
+                  <td>
+                    {a.approvalStatus === 'PendingApproval' ? (
+                      <div className="row">
+                        <button type="button" className="btn small" onClick={() => ctx.setModal({
+                          title: t.approveApplication,
+                          body: <ApproveDoctorForm ctx={ctx} application={a} onSaved={reload} />,
+                        })}><Icon name="check" size={15} /> {t.approveApplication}</button>
+                        <button type="button" className="btn small danger" onClick={() => ctx.setModal({
+                          title: t.rejectApplication,
+                          body: <RejectDoctorForm ctx={ctx} application={a} onSaved={reload} />,
+                        })}>{t.rejectApplication}</button>
+                      </div>
+                    ) : (
+                      <span className="badge">{a.approvalStatus === 'Approved'
+                        ? t.approvedApplications : t.rejectedApplications}</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </>
+  );
+}
+
+function ApproveDoctorForm({ ctx, application, onSaved }: {
+  ctx: Ctx; application: DoctorApplication; onSaved: () => void;
+}) {
+  const { t } = ctx;
+  const [linkClinic, setLinkClinic] = useState(false);
+  const [clinicID, setClinicID] = useState(
+    application.requestedClinicId ?? (application.requestsNewClinic ? 0 : ctx.clinics[0]?.id ?? 0));
+  const [price, setPrice] = useState(300);
+  const [durationMinutes, setDurationMinutes] = useState(30);
+  const [maxPatientsPerDay, setMaxPatientsPerDay] = useState('');
+  return (
+    <form onSubmit={(e) => {
+      e.preventDefault();
+      void act(ctx, () => post(`/api/admin/doctor-applications/${application.doctorId}/approve`, {
+        linkClinic,
+        clinicID: linkClinic && clinicID > 0 ? clinicID : null,
+        price, durationMinutes,
+        maxPatientsPerDay: maxPatientsPerDay === '' ? null : Number(maxPatientsPerDay),
+      }), t.approveApplication).then(onSaved);
+    }}>
+      <p><strong>{application.fullName}</strong> — {application.requestedClinicName ?? ''}</p>
+      <label className="row">
+        <input type="checkbox" checked={linkClinic}
+          onChange={(e) => setLinkClinic(e.target.checked)} />
+        {t.linkClinicOnApprove}
+      </label>
+      <p className="muted">{t.linkClinicOnApproveHint}</p>
+      {linkClinic && (<>
+      <div><label htmlFor="approve-clinic">{t.clinic}</label>
+        <select id="approve-clinic" value={clinicID}
+          onChange={(e) => setClinicID(Number(e.target.value))}>
+          {application.requestsNewClinic && (
+            <option value={0}>{t.newClinic}: {application.requestedClinicName}</option>
+          )}
+          {ctx.clinics.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select></div>
+      <div><label htmlFor="approve-price">{t.price}</label>
+        <input id="approve-price" required type="number" min={0} value={price}
+          onChange={(e) => setPrice(Number(e.target.value))} /></div>
+      <div><label htmlFor="approve-duration">{t.duration}</label>
+        <input id="approve-duration" required type="number" min={5} max={240}
+          value={durationMinutes} onChange={(e) => setDurationMinutes(Number(e.target.value))} /></div>
+      <div><label htmlFor="approve-cap">{t.maxPatientsPerDay}</label>
+        <input id="approve-cap" type="number" min={1} max={500} value={maxPatientsPerDay}
+          onChange={(e) => setMaxPatientsPerDay(e.target.value)} /></div>
+      </>)}
+      <button type="submit" className="btn">{t.approveApplication}</button>
+    </form>
+  );
+}
+
+function RejectDoctorForm({ ctx, application, onSaved }: {
+  ctx: Ctx; application: DoctorApplication; onSaved: () => void;
+}) {
+  const { t } = ctx;
+  const [reason, setReason] = useState('');
+  return (
+    <form onSubmit={(e) => {
+      e.preventDefault();
+      void act(ctx, () => post(`/api/admin/doctor-applications/${application.doctorId}/reject`,
+        { reason: reason.trim() }), t.rejectApplication).then(onSaved);
+    }}>
+      <p><strong>{application.fullName}</strong></p>
+      <div><label htmlFor="reject-reason">{t.rejectionReason}</label>
+        <textarea id="reject-reason" required minLength={3} maxLength={500}
+          value={reason} onChange={(e) => setReason(e.target.value)} /></div>
+      <button type="submit" className="btn danger">{t.rejectApplication}</button>
+    </form>
+  );
+}
+
 function AdminDoctors({ ctx }: { ctx: Ctx }) {
   const { t, lang } = ctx;
+  const confirm = useConfirm();
   const { data, reload } = useFetch<AdminDoctor[]>('/api/admin/doctors', ctx);
+  const controls = usePagedSearch(data ?? [], (d) =>
+    [d.fullName, d.email, d.phone ?? '', d.specialty, specialtyName(d.specialty, lang),
+      d.subtitle ?? ''].join(' '));
   async function toggle(d: AdminDoctor) {
+    if (d.isActive && !await confirm({
+      message: `${t.confirmDeactivate}\n${d.fullName}`,
+      confirmLabel: t.deactivate, danger: true,
+    })) return;
     try {
       await post(`/api/admin/doctors/${d.doctorId}/active`, { isActive: !d.isActive });
       await reload();
@@ -3555,14 +4583,16 @@ function AdminDoctors({ ctx }: { ctx: Ctx }) {
         </div>
       </div>
       <div className="card table-wrap">
-        {!data ? <div className="empty">{t.loading}</div> : (
+        {data && <AdminTableControls t={t} controls={controls} />}
+        {!data ? <div className="empty">{t.loading}</div>
+          : controls.pageRows.length === 0 ? <div className="empty"><h3>{t.noTableResults}</h3></div> : (
           <table>
             <thead><tr>
               <th>{t.doctor}</th><th>{t.specialty}</th><th>{t.email}</th><th>{t.phone}</th>
               <th>{t.accountStatus}</th><th>{t.actions}</th>
             </tr></thead>
             <tbody>
-              {data.map((d) => (
+              {controls.pageRows.map((d) => (
                 <tr key={d.doctorId}>
                   <td><strong>{d.fullName}</strong>{d.subtitle && <><br /><small>{d.subtitle}</small></>}</td>
                   <td>{specialtyName(d.specialty, lang)}</td>
@@ -3571,10 +4601,16 @@ function AdminDoctors({ ctx }: { ctx: Ctx }) {
                   <td><span className={`badge ${d.isActive ? '' : 'inactive'}`}>
                     {d.isActive ? t.active : t.inactive}</span></td>
                   <td>
-                    <button type="button" className={`btn small ${d.isActive ? 'danger' : 'light'}`}
-                      onClick={() => void toggle(d)}>
-                      {d.isActive ? t.deactivate : t.activate}
-                    </button>
+                    <div className="row">
+                      <button type="button" className="btn small outline" onClick={() => ctx.setModal({
+                        title: t.editDoctor,
+                        body: <DoctorEditForm ctx={ctx} doctor={d} onSaved={reload} />,
+                      })}><Icon name="edit" size={15} /> {t.edit}</button>
+                      <button type="button" className={`btn small ${d.isActive ? 'danger' : 'light'}`}
+                        onClick={() => void toggle(d)}>
+                        {d.isActive ? t.deactivate : t.activate}
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -3583,6 +4619,44 @@ function AdminDoctors({ ctx }: { ctx: Ctx }) {
         )}
       </div>
     </>
+  );
+}
+
+function DoctorEditForm({ ctx, doctor, onSaved }: {
+  ctx: Ctx; doctor: AdminDoctor; onSaved: () => void;
+}) {
+  const { t, lang } = ctx;
+  const [fullName, setFullName] = useState(doctor.fullName);
+  const [phone, setPhone] = useState(doctor.phone ?? '');
+  const [subtitle, setSubtitle] = useState(doctor.subtitle ?? '');
+  const [specializationID, setSpecializationID] = useState(doctor.specializationId);
+  return (
+    <form onSubmit={(e) => {
+      e.preventDefault();
+      void act(ctx, () => put(`/api/admin/doctors/${doctor.doctorId}`, {
+        // Empty phone must be null: DTO StringLength(min 7) rejects "" with 400.
+        fullName: fullName.trim(), phone: phone.trim() || null,
+        subtitle: subtitle.trim() || null, specializationID,
+      }), t.save).then(onSaved);
+    }}>
+      <div><label htmlFor="doctor-edit-name">{t.fullName}</label>
+        <input id="doctor-edit-name" required value={fullName}
+          onChange={(e) => setFullName(e.target.value)} /></div>
+      <div><label htmlFor="doctor-edit-phone">{t.phone}</label>
+        <input id="doctor-edit-phone" type="tel" autoComplete="tel" value={phone}
+          onChange={(e) => setPhone(e.target.value)} dir="ltr" className="align-start" /></div>
+      <div><label htmlFor="doctor-edit-subtitle">{t.subtitle}</label>
+        <input id="doctor-edit-subtitle" value={subtitle}
+          onChange={(e) => setSubtitle(e.target.value)} /></div>
+      <div><label htmlFor="doctor-edit-specialty">{t.specialty}</label>
+        <select id="doctor-edit-specialty" value={specializationID}
+          onChange={(e) => setSpecializationID(Number(e.target.value))}>
+          {ctx.specs.map((sp) => (
+            <option key={sp.id} value={sp.id}>{specialtyName(sp.name, lang)}</option>
+          ))}
+        </select></div>
+      <button type="submit" className="btn">{t.save}</button>
+    </form>
   );
 }
 
@@ -3649,30 +4723,76 @@ function SpecializationForm({ ctx }: { ctx: Ctx }) {
 
 function AdminClinics({ ctx }: { ctx: Ctx }) {
   const { t } = ctx;
+  const confirm = useConfirm();
+  // Admin list (incl. inactive) — ctx.clinics is the public active-only list, so a
+  // deactivated clinic would disappear here and could never be reactivated.
+  const { data, reload } = useFetch<Clinic[]>('/api/admin/clinics?take=500', ctx);
+  const controls = usePagedSearch(data ?? ctx.clinics, (c) =>
+    [c.name, c.address, c.phone ?? ''].join(' '), 9);
+  async function toggleActive(c: Clinic) {
+    const isActive = c.isActive !== false;
+    if (isActive && !await confirm({
+      message: `${t.confirmDeactivate}\n${c.name}`,
+      confirmLabel: t.deactivate, danger: true,
+    })) return;
+    try {
+      await post(`/api/admin/clinics/${c.id}/active`, { isActive: !isActive });
+      ctx.showToast(t.save);
+      reload();
+      await ctx.refresh();
+    } catch (e) {
+      ctx.showToast(errorText(ctx.t, e));
+    }
+  }
   return (
     <>
       <div className="between">
         <h1>{t.clinics}</h1>
         <button type="button" className="btn" onClick={() => ctx.setModal({
-          title: t.addClinic, body: <ClinicForm ctx={ctx} />,
+          title: t.addClinic, body: <ClinicForm ctx={ctx} onSaved={reload} />,
         })}><Icon name="plus" size={17} /> {t.addClinic}</button>
       </div>
-      <div className="grid">
-        {ctx.clinics.map((c) => (
-          <div key={c.id} className="card stack">
-            <div className="stat-icon"><Icon name="clinic" size={21} /></div>
-            <div>
-              <h3>{c.name}</h3>
-              <p className="muted">{c.address}</p>
-            </div>
-            <div className="divider" />
-            <strong>{ctx.doctors.filter((d) => d.clinicId === c.id).length} {t.assignedDoctors}</strong>
-            <button type="button" className="btn secondary" onClick={() => ctx.setModal({
-              title: `${t.paymentPolicy} · ${c.name}`, body: <PaymentPolicyForm ctx={ctx} clinicId={c.id} />,
-            })}>{t.paymentPolicy}</button>
-          </div>
-        ))}
+      <div className="card admin-controls-card">
+        <AdminTableControls t={t} controls={controls} />
       </div>
+      {controls.pageRows.length === 0 ? (
+        <div className="card empty"><h3>{t.noTableResults}</h3></div>
+      ) : (
+        <div className="grid">
+          {controls.pageRows.map((c) => {
+            const isActive = c.isActive !== false;
+            return (
+              <div key={c.id} className="card stack">
+                <div className="between">
+                  <div className="stat-icon"><Icon name="clinic" size={21} /></div>
+                  <span className={`badge ${isActive ? '' : 'inactive'}`}>
+                    {isActive ? t.active : t.inactive}
+                  </span>
+                </div>
+                <div>
+                  <h3>{c.name}</h3>
+                  <p className="muted">{c.address}</p>
+                  {c.phone && <p className="muted align-start" dir="ltr">{c.phone}</p>}
+                </div>
+                <div className="divider" />
+                <strong>{ctx.doctors.filter((d) => d.clinicId === c.id).length} {t.assignedDoctors}</strong>
+                <button type="button" className="btn secondary" onClick={() => ctx.setModal({
+                  title: `${t.paymentPolicy} · ${c.name}`, body: <PaymentPolicyForm ctx={ctx} clinicId={c.id} />,
+                })}>{t.paymentPolicy}</button>
+                <div className="family-actions">
+                  <button type="button" className="btn outline small" onClick={() => ctx.setModal({
+                    title: t.editClinic, body: <ClinicForm ctx={ctx} initial={c} onSaved={reload} />,
+                  })}><Icon name="edit" size={15} /> {t.edit}</button>
+                  <button type="button" className={`btn small ${isActive ? 'danger' : 'light'}`}
+                    onClick={() => void toggleActive(c)}>
+                    {isActive ? t.deactivate : t.activate}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </>
   );
 }
@@ -3713,15 +4833,25 @@ function PaymentPolicyForm({ ctx, clinicId }: { ctx: Ctx; clinicId: number }) {
   </form>;
 }
 
-function ClinicForm({ ctx }: { ctx: Ctx }) {
+function ClinicForm({ ctx, initial, onSaved }: { ctx: Ctx; initial?: Clinic; onSaved?: () => void }) {
   const { t } = ctx;
-  const [form, setForm] = useState({ name: '', address: '', phone: '' });
+  const [form, setForm] = useState({
+    name: initial?.name ?? '', address: initial?.address ?? '', phone: initial?.phone ?? '',
+  });
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement>) =>
     setForm({ ...form, [k]: e.target.value });
   return (
     <form onSubmit={(e) => {
       e.preventDefault();
-      void act(ctx, () => post('/api/admin/clinics', form), t.save);
+      // Preserve email: ClinicDto carries it and PUT replaces the row, so omitting
+      // it would wipe a stored clinic email on every edit.
+      const body = {
+        name: form.name.trim(), address: form.address.trim(),
+        phone: form.phone.trim() || null, email: initial?.email ?? null,
+      };
+      void act(ctx, () => (initial
+        ? put(`/api/admin/clinics/${initial.id}`, body)
+        : post('/api/admin/clinics', body)), t.save).then(onSaved);
     }}>
       <div><label>{t.clinic}</label>
         <input required value={form.name} onChange={set('name')} /></div>
@@ -3735,7 +4865,36 @@ function ClinicForm({ ctx }: { ctx: Ctx }) {
 }
 
 function ReportsPage({ ctx }: { ctx: Ctx }) {
-  const { t, lang, reports } = ctx;
+  const { t, lang } = ctx;
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [filtered, setFiltered] = useState<Reports | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const reports = filtered ?? ctx.reports;
+  async function applyRange() {
+    try {
+      const q = new URLSearchParams();
+      if (from) q.set('from', from);
+      if (to) q.set('to', to);
+      setFiltered(await api<Reports>(`/api/admin/reports?${q.toString()}`));
+    } catch (err) { ctx.showToast(errorText(t, err)); }
+  }
+  async function exportCsv() {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const file = await downloadReportsCsv(from, to);
+      const url = URL.createObjectURL(file.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = file.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (err) { ctx.showToast(errorText(t, err)); }
+    finally { setExporting(false); }
+  }
   if (!reports) return <p className="muted">{t.loading}</p>;
   const total = reports.totalAppointments;
   const completed = reports.byStatus.find((s) => s.status === 'Completed')?.count ?? 0;
@@ -3743,6 +4902,21 @@ function ReportsPage({ ctx }: { ctx: Ctx }) {
   return (
     <>
       <h1>{t.reports}</h1>
+      <div className="card row">
+        <div><label htmlFor="rep-from">{t.fromDate}</label>
+          <input id="rep-from" type="date" value={from}
+            onChange={(e) => setFrom(e.target.value)} /></div>
+        <div><label htmlFor="rep-to">{t.toDate}</label>
+          <input id="rep-to" type="date" value={to}
+            onChange={(e) => setTo(e.target.value)} /></div>
+        <button type="button" className="btn" onClick={() => void applyRange()}>{t.apply}</button>
+        <button type="button" className="btn outline" disabled={exporting}
+          onClick={() => void exportCsv()}>{exporting ? t.exportingCsv : t.exportCsv}</button>
+        {(from || to || filtered) && (
+          <button type="button" className="btn outline"
+            onClick={() => { setFrom(''); setTo(''); setFiltered(null); }}>{t.clear}</button>
+        )}
+      </div>
       <div className="stats">
         <Stat title={t.totalBookings} value={String(total)} icon="calendar" />
         <Stat title={t.completed} value={String(completed)} icon="check" />
@@ -3817,8 +4991,15 @@ function fmtDateTime(iso: string | null, lang: Lang): string {
 
 function AdminAssignmentsPage({ ctx }: { ctx: Ctx }) {
   const { t } = ctx;
+  const confirm = useConfirm();
   const { data, reload } = useFetch<AssignmentRow[]>('/api/admin/assignments', ctx);
+  const controls = usePagedSearch(data ?? [], (a) =>
+    [a.doctorName, a.clinicName, String(a.price)].join(' '));
   async function toggle(row: AssignmentRow) {
+    if (row.isActive && !await confirm({
+      message: `${t.confirmDeactivate}\n${row.doctorName} — ${row.clinicName}`,
+      confirmLabel: t.deactivate, danger: true,
+    })) return;
     try {
       await post(`/api/admin/assignments/${row.doctorId}/${row.clinicId}/active`, { isActive: !row.isActive });
       await reload();
@@ -3836,8 +5017,11 @@ function AdminAssignmentsPage({ ctx }: { ctx: Ctx }) {
         })}><Icon name="plus" size={17} /> {t.addAssignment}</button>
       </div>
       <div className="card table-wrap">
+        {data && data.length > 0 && <AdminTableControls t={t} controls={controls} />}
         {!data ? <div className="empty">{t.loading}</div> : data.length === 0 ? (
           <div className="empty"><h3>{t.noAssignments}</h3></div>
+        ) : controls.pageRows.length === 0 ? (
+          <div className="empty"><h3>{t.noTableResults}</h3></div>
         ) : (
           <table>
             <thead><tr>
@@ -3845,7 +5029,7 @@ function AdminAssignmentsPage({ ctx }: { ctx: Ctx }) {
               <th>{t.maxPerDay}</th><th>{t.accountStatus}</th><th>{t.actions}</th>
             </tr></thead>
             <tbody>
-              {data.map((a) => {
+              {controls.pageRows.map((a) => {
                 const active = a.isActive && a.doctorActive && a.clinicActive;
                 return (
                   <tr key={`${a.doctorId}-${a.clinicId}`}>
@@ -3857,10 +5041,16 @@ function AdminAssignmentsPage({ ctx }: { ctx: Ctx }) {
                     <td><span className={`badge ${active ? '' : 'inactive'}`}>
                       {active ? t.active : t.inactive}</span></td>
                     <td>
-                      <button type="button" className={`btn small ${a.isActive ? 'danger' : 'light'}`}
-                        onClick={() => void toggle(a)}>
-                        {a.isActive ? t.deactivate : t.activate}
-                      </button>
+                      <div className="row">
+                        <button type="button" className="btn small outline" onClick={() => ctx.setModal({
+                          title: t.editAssignment,
+                          body: <AssignmentEditForm ctx={ctx} row={a} onSaved={reload} />,
+                        })}><Icon name="edit" size={15} /> {t.edit}</button>
+                        <button type="button" className={`btn small ${a.isActive ? 'danger' : 'light'}`}
+                          onClick={() => void toggle(a)}>
+                          {a.isActive ? t.deactivate : t.activate}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -3870,6 +5060,38 @@ function AdminAssignmentsPage({ ctx }: { ctx: Ctx }) {
         )}
       </div>
     </>
+  );
+}
+
+function AssignmentEditForm({ ctx, row, onSaved }: {
+  ctx: Ctx; row: AssignmentRow; onSaved: () => void;
+}) {
+  const { t } = ctx;
+  const [price, setPrice] = useState(String(row.price));
+  const [durationMinutes, setDurationMinutes] = useState(String(row.durationMinutes));
+  const [maxPatientsPerDay, setMaxPatientsPerDay] = useState(
+    row.maxPatientsPerDay != null ? String(row.maxPatientsPerDay) : '');
+  return (
+    <form onSubmit={(e) => {
+      e.preventDefault();
+      void act(ctx, () => put(`/api/admin/assignments/${row.doctorId}/${row.clinicId}`, {
+        price: Number(price),
+        durationMinutes: Number(durationMinutes),
+        maxPatientsPerDay: maxPatientsPerDay ? Number(maxPatientsPerDay) : null,
+      }), t.save).then(onSaved);
+    }}>
+      <p className="muted">{row.doctorName} — {row.clinicName}</p>
+      <div><label htmlFor="assignment-edit-price">{t.price}</label>
+        <input id="assignment-edit-price" required type="number" min={0} step="0.01" value={price}
+          onChange={(e) => setPrice(e.target.value)} /></div>
+      <div><label htmlFor="assignment-edit-duration">{t.duration}</label>
+        <input id="assignment-edit-duration" required type="number" min={5} max={240}
+          value={durationMinutes} onChange={(e) => setDurationMinutes(e.target.value)} /></div>
+      <div><label htmlFor="assignment-edit-max">{t.maxPerDay} ({t.optional})</label>
+        <input id="assignment-edit-max" type="number" min={1} value={maxPatientsPerDay}
+          placeholder="—" onChange={(e) => setMaxPatientsPerDay(e.target.value)} /></div>
+      <button type="submit" className="btn">{t.save}</button>
+    </form>
   );
 }
 
@@ -3928,8 +5150,15 @@ function AssignmentForm({ ctx, onSaved }: { ctx: Ctx; onSaved: () => void }) {
 
 function AdminReceptionistsPage({ ctx }: { ctx: Ctx }) {
   const { t } = ctx;
+  const confirm = useConfirm();
   const { data, reload } = useFetch<ReceptionistRow[]>('/api/admin/receptionists', ctx);
+  const controls = usePagedSearch(data ?? [], (r) =>
+    [r.fullName, r.email, r.phone ?? '', r.clinics.map((c) => c.clinicName).join(' ')].join(' '));
   async function toggle(r: ReceptionistRow) {
+    if (r.isActive && !await confirm({
+      message: `${t.confirmDeactivate}\n${r.fullName}`,
+      confirmLabel: t.deactivate, danger: true,
+    })) return;
     try {
       await post(`/api/admin/receptionists/${r.id}/active`, { isActive: !r.isActive });
       await reload();
@@ -3946,8 +5175,11 @@ function AdminReceptionistsPage({ ctx }: { ctx: Ctx }) {
         })}><Icon name="plus" size={17} /> {t.addReceptionist}</button>
       </div>
       <div className="card table-wrap">
+        {data && data.length > 0 && <AdminTableControls t={t} controls={controls} />}
         {!data ? <div className="empty">{t.loading}</div> : data.length === 0 ? (
           <div className="empty"><h3>{t.noReceptionists}</h3></div>
+        ) : controls.pageRows.length === 0 ? (
+          <div className="empty"><h3>{t.noTableResults}</h3></div>
         ) : (
           <table>
             <thead><tr>
@@ -3955,7 +5187,7 @@ function AdminReceptionistsPage({ ctx }: { ctx: Ctx }) {
               <th>{t.assignedClinics}</th><th>{t.accountStatus}</th><th>{t.actions}</th>
             </tr></thead>
             <tbody>
-              {data.map((r) => (
+              {controls.pageRows.map((r) => (
                 <tr key={r.id}>
                   <td><strong>{r.fullName}</strong></td>
                   <td className="align-start" dir="ltr">{r.email}</td>
@@ -3964,10 +5196,16 @@ function AdminReceptionistsPage({ ctx }: { ctx: Ctx }) {
                   <td><span className={`badge ${r.isActive ? '' : 'inactive'}`}>
                     {r.isActive ? t.active : t.inactive}</span></td>
                   <td>
-                    <button type="button" className={`btn small ${r.isActive ? 'danger' : 'light'}`}
-                      onClick={() => void toggle(r)}>
-                      {r.isActive ? t.deactivate : t.activate}
-                    </button>
+                    <div className="row">
+                      <button type="button" className="btn small outline" onClick={() => ctx.setModal({
+                        title: t.editReceptionist,
+                        body: <ReceptionistEditForm ctx={ctx} row={r} onSaved={reload} />,
+                      })}><Icon name="edit" size={15} /> {t.edit}</button>
+                      <button type="button" className={`btn small ${r.isActive ? 'danger' : 'light'}`}
+                        onClick={() => void toggle(r)}>
+                        {r.isActive ? t.deactivate : t.activate}
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -3976,6 +5214,36 @@ function AdminReceptionistsPage({ ctx }: { ctx: Ctx }) {
         )}
       </div>
     </>
+  );
+}
+
+function ReceptionistEditForm({ ctx, row, onSaved }: {
+  ctx: Ctx; row: ReceptionistRow; onSaved: () => void;
+}) {
+  const { t } = ctx;
+  const [fullName, setFullName] = useState(row.fullName);
+  const [phone, setPhone] = useState(row.phone ?? '');
+  const [clinicID, setClinicID] = useState(row.clinics[0]?.clinicId ?? ctx.clinics[0]?.id ?? 0);
+  return (
+    <form onSubmit={(e) => {
+      e.preventDefault();
+      void act(ctx, () => put(`/api/admin/receptionists/${row.id}`, {
+        fullName: fullName.trim(), phone: phone.trim() || null, clinicID,
+      }), t.save).then(onSaved);
+    }}>
+      <div><label htmlFor="receptionist-edit-name">{t.fullName}</label>
+        <input id="receptionist-edit-name" required minLength={2} maxLength={150} value={fullName}
+          onChange={(e) => setFullName(e.target.value)} /></div>
+      <div><label htmlFor="receptionist-edit-phone">{t.phone}</label>
+        <input id="receptionist-edit-phone" type="tel" autoComplete="tel" value={phone}
+          onChange={(e) => setPhone(e.target.value)} dir="ltr" className="align-start" /></div>
+      <div><label htmlFor="receptionist-edit-clinic">{t.clinic}</label>
+        <select id="receptionist-edit-clinic" value={clinicID}
+          onChange={(e) => setClinicID(Number(e.target.value))}>
+          {ctx.clinics.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select></div>
+      <button type="submit" className="btn">{t.save}</button>
+    </form>
   );
 }
 
@@ -4024,9 +5292,47 @@ function ReceptionistForm({ ctx, onSaved }: { ctx: Ctx; onSaved: () => void }) {
 
 function AdminUsersPage({ ctx }: { ctx: Ctx }) {
   const { t, lang } = ctx;
+  const confirm = useConfirm();
   const { data, reload } = useFetch<AdminUser[]>('/api/admin/users', ctx);
+  const controls = usePagedSearch(data ?? [], (u) =>
+    [u.fullName, u.email, u.phone ?? '', u.roles.join(' '),
+      u.roles.map((r) => roleName(r, t)).join(' ')].join(' '));
   const selfId = ctx.user?.id;
+  async function resetLink(u: AdminUser) {
+    if (!await confirm({
+      message: `${t.confirmGenerateResetLink}\n${u.fullName}`,
+      confirmLabel: t.generateResetLink,
+    })) return;
+    try {
+      const r = await post<AdminPasswordResetLink>(
+        `/api/admin/users/${u.id}/password-reset-link`, {});
+      const link = `${window.location.origin}${r.resetPath}`;
+      ctx.setModal({
+        title: t.generateResetLink,
+        body: (
+          <div className="stack" role="status">
+            <p className="muted">{t.resetLinkAdminHint}</p>
+            <strong>{t.copyInviteNow}</strong>
+            <div className="row">
+              <input id="reset-link" readOnly value={link} dir="ltr" className="align-start"
+                onFocus={(e) => e.target.select()} />
+              <button type="button" className="btn light" onClick={() => {
+                void navigator.clipboard?.writeText(link).then(() => ctx.showToast(t.linkCopied));
+              }}>{t.copyLink}</button>
+            </div>
+            <small>{t.resetLinkExpiresAt}: {fmtDateTime(r.expiresAtUtc, lang)}</small>
+          </div>
+        ),
+      });
+    } catch (e) {
+      ctx.showToast(errorText(ctx.t, e));
+    }
+  }
   async function toggle(u: AdminUser) {
+    if (u.isActive && !await confirm({
+      message: `${t.confirmDeactivate}\n${u.fullName}`,
+      confirmLabel: t.deactivate, danger: true,
+    })) return;
     try {
       await post(`/api/admin/users/${u.id}/active`, { isActive: !u.isActive });
       await reload();
@@ -4038,8 +5344,11 @@ function AdminUsersPage({ ctx }: { ctx: Ctx }) {
     <>
       <h1>{t.users}</h1>
       <div className="card table-wrap">
+        {data && data.length > 0 && <AdminTableControls t={t} controls={controls} />}
         {!data ? <div className="empty">{t.loading}</div> : data.length === 0 ? (
           <div className="empty"><h3>{t.noUsers}</h3></div>
+        ) : controls.pageRows.length === 0 ? (
+          <div className="empty"><h3>{t.noTableResults}</h3></div>
         ) : (
           <table>
             <thead><tr>
@@ -4047,7 +5356,7 @@ function AdminUsersPage({ ctx }: { ctx: Ctx }) {
               <th>{t.joinedAt}</th><th>{t.lastLogin}</th><th>{t.accountStatus}</th><th>{t.actions}</th>
             </tr></thead>
             <tbody>
-              {data.map((u) => (
+              {controls.pageRows.map((u) => (
                 <tr key={u.id}>
                   <td><strong>{u.fullName}</strong>{u.id === selfId && <><br /><small>{t.profile}</small></>}</td>
                   <td className="align-start" dir="ltr">{u.email}</td>
@@ -4060,11 +5369,17 @@ function AdminUsersPage({ ctx }: { ctx: Ctx }) {
                   <td><span className={`badge ${u.isActive ? '' : 'inactive'}`}>
                     {u.isActive ? t.active : t.inactive}</span></td>
                   <td>
-                    <button type="button" className={`btn small ${u.isActive ? 'danger' : 'light'}`}
-                      disabled={u.id === selfId}
-                      onClick={() => void toggle(u)}>
-                      {u.isActive ? t.deactivate : t.activate}
-                    </button>
+                    <div className="row">
+                      <button type="button" className={`btn small ${u.isActive ? 'danger' : 'light'}`}
+                        disabled={u.id === selfId}
+                        onClick={() => void toggle(u)}>
+                        {u.isActive ? t.deactivate : t.activate}
+                      </button>
+                      <button type="button" className="btn small outline"
+                        onClick={() => void resetLink(u)}>
+                        {t.generateResetLink}
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -4078,8 +5393,15 @@ function AdminUsersPage({ ctx }: { ctx: Ctx }) {
 
 function AdminReviewsPage({ ctx }: { ctx: Ctx }) {
   const { t, lang } = ctx;
+  const confirm = useConfirm();
   const { data, reload } = useFetch<ReviewRow[]>('/api/admin/reviews', ctx);
+  const controls = usePagedSearch(data ?? [], (r) =>
+    [r.patientName, r.doctorName, r.clinicName, r.comment ?? '', String(r.rating), r.date].join(' '));
   async function toggle(r: ReviewRow) {
+    if (r.isVisible && !await confirm({
+      message: `${t.confirmHideReview}\n${r.patientName} · ${r.doctorName}`,
+      confirmLabel: t.hideReview, danger: true,
+    })) return;
     try {
       await post(`/api/admin/reviews/${r.reviewId}/visibility`, { isVisible: !r.isVisible });
       await reload();
@@ -4091,8 +5413,11 @@ function AdminReviewsPage({ ctx }: { ctx: Ctx }) {
     <>
       <h1>{t.reviewsMod}</h1>
       <div className="card table-wrap">
+        {data && data.length > 0 && <AdminTableControls t={t} controls={controls} />}
         {!data ? <div className="empty">{t.loading}</div> : data.length === 0 ? (
           <div className="empty"><h3>{t.noReviewsAdmin}</h3></div>
+        ) : controls.pageRows.length === 0 ? (
+          <div className="empty"><h3>{t.noTableResults}</h3></div>
         ) : (
           <table>
             <thead><tr>
@@ -4100,7 +5425,7 @@ function AdminReviewsPage({ ctx }: { ctx: Ctx }) {
               <th>{t.rating}</th><th>{t.comment}</th><th>{t.reviewVisible}</th><th>{t.actions}</th>
             </tr></thead>
             <tbody>
-              {data.map((r) => (
+              {controls.pageRows.map((r) => (
                 <tr key={r.reviewId}>
                   <td><strong>{r.patientName}</strong><br /><small>#{r.appointmentId}</small></td>
                   <td>{r.doctorName}<br /><small>{r.clinicName}</small></td>
@@ -4137,6 +5462,8 @@ function AdminInboxPage({ ctx }: { ctx: Ctx }) {
     }
   }
   const rows = data ?? [];
+  const controls = usePagedSearch(rows, (m) =>
+    [m.subject, m.fullName, m.email, m.phone ?? '', m.message].join(' '));
   const unread = rows.filter((m) => !m.isRead).length;
   return (
     <>
@@ -4144,11 +5471,18 @@ function AdminInboxPage({ ctx }: { ctx: Ctx }) {
         <h1>{t.inbox}</h1>
         <span className="badge pay-pending">{t.unreadLabel}: {unread}</span>
       </div>
+      {data && rows.length > 0 && (
+        <div className="card admin-controls-card">
+          <AdminTableControls t={t} controls={controls} />
+        </div>
+      )}
       {!data ? <div className="card empty">{t.loading}</div> : rows.length === 0 ? (
         <div className="card empty"><Icon name="bell" size={42} /><h3>{t.noMessages}</h3></div>
+      ) : controls.pageRows.length === 0 ? (
+        <div className="card empty"><h3>{t.noTableResults}</h3></div>
       ) : (
         <div className="stack">
-          {rows.map((m) => (
+          {controls.pageRows.map((m) => (
             <article key={m.id} className={`card stack message-card ${m.isRead ? '' : 'unread'}`}>
               <div className="between">
                 <div>
@@ -4177,14 +5511,22 @@ function AdminInboxPage({ ctx }: { ctx: Ctx }) {
 
 function AdminSchedulesPage({ ctx }: { ctx: Ctx }) {
   const { t, lang } = ctx;
+  const confirm = useConfirm();
   const { data, reload } = useFetch<SchedulesResponse>('/api/schedules', ctx);
   const [syncing, setSyncing] = useState(false);
   const days = dayNames[lang];
   const schedules = (data?.schedules ?? []).filter((s) => s.isActive);
   const exceptions = data?.exceptions ?? [];
+  const scheduleControls = usePagedSearch(schedules, (s) =>
+    [s.doctorName, s.clinicName, days[s.dayOfWeek] ?? '', s.startTime, s.endTime].join(' '));
+  const exceptionControls = usePagedSearch(exceptions, (ex) =>
+    [ex.doctorName, ex.clinicName, ex.date, ex.reason ?? ''].join(' '));
 
   async function removeSchedule(s: Schedule) {
-    if (!window.confirm(`${t.confirmDelete} (${s.doctorName} — ${days[s.dayOfWeek]} ${s.startTime}-${s.endTime})`)) return;
+    if (!await confirm({
+      message: `${t.confirmDelete} (${s.doctorName} — ${days[s.dayOfWeek]} ${s.startTime}-${s.endTime})`,
+      confirmLabel: t.delete, danger: true,
+    })) return;
     try {
       await del(`/api/admin/schedules/${s.scheduleId}`);
       ctx.showToast(t.save);
@@ -4195,7 +5537,10 @@ function AdminSchedulesPage({ ctx }: { ctx: Ctx }) {
     }
   }
   async function removeException(ex: ScheduleException) {
-    if (!window.confirm(t.confirmDelete)) return;
+    if (!await confirm({
+      message: `${t.confirmDelete}\n${ex.doctorName} · ${ex.date}`,
+      confirmLabel: t.delete, danger: true,
+    })) return;
     try {
       await del(`/api/admin/schedule-exceptions/${ex.exceptionId}`);
       ctx.showToast(t.save);
@@ -4234,8 +5579,11 @@ function AdminSchedulesPage({ ctx }: { ctx: Ctx }) {
       </div>
       <p className="muted">{t.scheduleHint}</p>
       <div className="card table-wrap">
+        {data && schedules.length > 0 && <AdminTableControls t={t} controls={scheduleControls} />}
         {!data ? <div className="empty">{t.loading}</div> : schedules.length === 0 ? (
           <div className="empty"><h3>{t.noSchedules}</h3></div>
+        ) : scheduleControls.pageRows.length === 0 ? (
+          <div className="empty"><h3>{t.noTableResults}</h3></div>
         ) : (
           <table>
             <thead><tr>
@@ -4243,7 +5591,7 @@ function AdminSchedulesPage({ ctx }: { ctx: Ctx }) {
               <th>{t.slotDuration}</th><th>{t.maxPatients}</th><th>{t.actions}</th>
             </tr></thead>
             <tbody>
-              {schedules.map((s) => (
+              {scheduleControls.pageRows.map((s) => (
                 <tr key={s.scheduleId}>
                   <td><strong>{s.doctorName}</strong></td>
                   <td>{s.clinicName}</td>
@@ -4273,8 +5621,11 @@ function AdminSchedulesPage({ ctx }: { ctx: Ctx }) {
         })}><Icon name="plus" size={17} /> {t.addException}</button>
       </div>
       <div className="card table-wrap">
+        {data && exceptions.length > 0 && <AdminTableControls t={t} controls={exceptionControls} />}
         {!data ? <div className="empty">{t.loading}</div> : exceptions.length === 0 ? (
           <div className="empty"><h3>{t.noExceptions}</h3></div>
+        ) : exceptionControls.pageRows.length === 0 ? (
+          <div className="empty"><h3>{t.noTableResults}</h3></div>
         ) : (
           <table>
             <thead><tr>
@@ -4282,7 +5633,7 @@ function AdminSchedulesPage({ ctx }: { ctx: Ctx }) {
               <th>{t.workingHours}</th><th>{t.reason}</th><th>{t.actions}</th>
             </tr></thead>
             <tbody>
-              {exceptions.map((ex) => (
+              {exceptionControls.pageRows.map((ex) => (
                 <tr key={ex.exceptionId}>
                   <td><strong>{ex.doctorName}</strong></td>
                   <td>{ex.clinicName}</td>
@@ -4452,9 +5803,266 @@ function ExceptionForm({ ctx, onSaved }: { ctx: Ctx; onSaved: () => void }) {
   );
 }
 
+function MyClinicsPage({ ctx }: { ctx: Ctx }) {
+  const { t, lang } = ctx;
+  const confirm = useConfirm();
+  const { data, reload } = useFetch<MyClinic[]>('/api/doctor/clinics', ctx);
+  const days = dayNames[lang];
+  async function toggle(clinic: MyClinic) {
+    if (clinic.assignmentActive && !await confirm({
+      message: `${t.confirmDeactivateMyClinic}\n${clinic.name}`,
+      confirmLabel: t.deactivate, danger: true,
+    })) return;
+    try {
+      await post(`/api/doctor/clinics/${clinic.clinicId}/active`,
+        { isActive: !clinic.assignmentActive });
+      reload();
+      await ctx.refresh();
+      try { ctx.updateUser(await fetchMe()); } catch { /* banner refreshes next load */ }
+    } catch (e) {
+      ctx.showToast(errorText(t, e));
+    }
+  }
+  return (
+    <>
+      <div className="between">
+        <h1>{t.myClinics}</h1>
+        <button type="button" className="btn" onClick={() => ctx.setModal({
+          title: t.addClinic, body: <MyClinicForm ctx={ctx} onSaved={reload} />,
+        })}><Icon name="plus" size={17} /> {t.addClinic}</button>
+      </div>
+      <p className="muted">{t.myClinicsHint}</p>
+      {!data ? <div className="card empty">{t.loading}</div>
+        : data.length === 0 ? (
+          <div className="card empty empty-state">
+            <Icon name="clinic" size={42} />
+            <h3>{t.noMyClinics}</h3>
+            <p>{t.noMyClinicsHint}</p>
+            <button type="button" className="btn" onClick={() => ctx.setModal({
+              title: t.addClinic, body: <MyClinicForm ctx={ctx} onSaved={reload} />,
+            })}>{t.addClinic}</button>
+          </div>
+        ) : (
+          <div className="grid two">
+            {data.map((clinic) => (
+              <div className="card stack" key={clinic.clinicId}>
+                <div className="between">
+                  <h3>{clinic.name}</h3>
+                  <span className={`badge ${clinic.assignmentActive ? '' : 'inactive'}`}>
+                    {clinic.assignmentActive ? t.active : t.inactive}
+                  </span>
+                </div>
+                <p className="muted">
+                  {clinic.address}{clinic.city ? `، ${clinic.city}` : ''}
+                  {clinic.phone ? <><br /><span dir="ltr" className="align-start">{clinic.phone}</span></> : null}
+                </p>
+                <p>
+                  <strong>{money(clinic.price, t)}</strong> · {clinic.durationMinutes} {t.minutes}
+                  {clinic.maxPatientsPerDay != null && <> · {t.maxPatientsPerDay}: {clinic.maxPatientsPerDay}</>}
+                </p>
+                <p className="muted">
+                  {clinic.workingDays.map((d) => days[d]).join('، ')}
+                  {clinic.startTime && clinic.endTime && (
+                    <> · <span dir="ltr">{clinic.startTime} – {clinic.endTime}</span></>
+                  )}
+                </p>
+                <p className="muted">
+                  {clinic.assignmentActive ? t.myClinicActive : t.myClinicInactive}
+                </p>
+                {!clinic.canEditClinicDetails && <p className="muted">{t.sharedClinicHint}</p>}
+                <div className="row">
+                  <button type="button" className="btn small outline" onClick={() => ctx.setModal({
+                    title: t.editClinic,
+                    body: <MyClinicForm ctx={ctx} initial={clinic} onSaved={reload} />,
+                  })}><Icon name="edit" size={15} /> {t.edit}</button>
+                  <button type="button"
+                    className={`btn small ${clinic.assignmentActive ? 'danger' : 'light'}`}
+                    onClick={() => void toggle(clinic)}>
+                    {clinic.assignmentActive ? t.deactivate : t.activate}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+    </>
+  );
+}
+
+function MyClinicForm({ ctx, initial, onSaved }: {
+  ctx: Ctx; initial?: MyClinic; onSaved: () => void;
+}) {
+  const { t, lang } = ctx;
+  const days = dayNames[lang];
+  const detailsLocked = initial != null && !initial.canEditClinicDetails;
+  const [form, setForm] = useState({
+    name: initial?.name ?? '',
+    address: initial?.address ?? '',
+    city: initial?.city ?? '',
+    phone: initial?.phone ?? '',
+    price: initial?.price ?? 300,
+    durationMinutes: initial?.durationMinutes ?? 30,
+    maxPatientsPerDay: initial?.maxPatientsPerDay?.toString() ?? '',
+    startTime: initial?.startTime ?? '17:00',
+    endTime: initial?.endTime ?? '22:00',
+  });
+  const [workingDays, setWorkingDays] = useState<number[]>(
+    initial?.workingDays?.length ? initial.workingDays : [6, 0, 1, 2, 3, 4]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const set = (k: string) =>
+    (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value });
+  function toggleDay(day: number) {
+    setWorkingDays(workingDays.includes(day)
+      ? workingDays.filter((d) => d !== day)
+      : [...workingDays, day].sort((a, b) => a - b));
+  }
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    if (workingDays.length === 0) { setError(t.workingDays); return; }
+    setBusy(true); setError('');
+    const payload = {
+      name: form.name.trim(), address: form.address.trim(),
+      city: form.city.trim() || null, phone: form.phone.trim() || null,
+      price: Number(form.price), durationMinutes: Number(form.durationMinutes),
+      maxPatientsPerDay: form.maxPatientsPerDay === '' ? null : Number(form.maxPatientsPerDay),
+      workingDays, startTime: form.startTime, endTime: form.endTime,
+    };
+    try {
+      if (initial) await put(`/api/doctor/clinics/${initial.clinicId}`, payload);
+      else await post('/api/doctor/clinics', payload);
+      ctx.setModal(null);
+      ctx.showToast(initial ? t.clinicSaved : t.clinicAdded);
+      onSaved();
+      await ctx.refresh();
+      try { ctx.updateUser(await fetchMe()); } catch { /* banner refreshes next load */ }
+    } catch (err) {
+      setError(errorText(t, err));
+    } finally { setBusy(false); }
+  }
+  return (
+    <form onSubmit={submit}>
+      {detailsLocked && <p className="muted">{t.sharedClinicHint}</p>}
+      <div><label htmlFor="mc-name">{t.clinicName}</label>
+        <input id="mc-name" required disabled={detailsLocked} value={form.name} onChange={set('name')} /></div>
+      <div><label htmlFor="mc-address">{t.clinicAddress}</label>
+        <input id="mc-address" required disabled={detailsLocked} value={form.address} onChange={set('address')} /></div>
+      <div className="grid two gap-12">
+        <div><label htmlFor="mc-city">{t.clinicCity}</label>
+          <input id="mc-city" disabled={detailsLocked} value={form.city} onChange={set('city')} /></div>
+        <div><label htmlFor="mc-phone">{t.clinicPhone}</label>
+          <input id="mc-phone" type="tel" inputMode="tel" disabled={detailsLocked}
+            value={form.phone} onChange={set('phone')} placeholder="01xxxxxxxxx"
+            dir="ltr" className="align-start" /></div>
+      </div>
+      <div className="grid two gap-12">
+        <div><label htmlFor="mc-price">{t.price}</label>
+          <input id="mc-price" required type="number" min={0} value={form.price} onChange={set('price')} /></div>
+        <div><label htmlFor="mc-duration">{t.duration}</label>
+          <input id="mc-duration" required type="number" min={5} max={240}
+            value={form.durationMinutes} onChange={set('durationMinutes')} /></div>
+      </div>
+      <div><label htmlFor="mc-cap">{t.maxPatientsPerDay}</label>
+        <input id="mc-cap" type="number" min={1} max={500}
+          value={form.maxPatientsPerDay} onChange={set('maxPatientsPerDay')} /></div>
+      <fieldset>
+        <legend>{t.workingDays}</legend>
+        <div className="row wrap-row">
+          {[6, 0, 1, 2, 3, 4, 5].map((day) => (
+            <label key={day} className="row">
+              <input type="checkbox" checked={workingDays.includes(day)}
+                onChange={() => toggleDay(day)} />
+              {days[day]}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <div className="grid two gap-12">
+        <div><label htmlFor="mc-start">{t.startTimeLabel}</label>
+          <input id="mc-start" required type="time" value={form.startTime} onChange={set('startTime')} /></div>
+        <div><label htmlFor="mc-end">{t.endTimeLabel}</label>
+          <input id="mc-end" required type="time" value={form.endTime} onChange={set('endTime')} /></div>
+      </div>
+      {error && <p className="field-error" role="alert">{error}</p>}
+      <button type="submit" className="btn" disabled={busy}>
+        {initial ? t.save : t.addClinic}
+      </button>
+    </form>
+  );
+}
+
+
+function DoctorExceptionForm({ ctx, onDone }: { ctx: Ctx; onDone: () => void }) {
+  const { t } = ctx;
+  const myClinicIds = [...new Set(ctx.sessions.map((x) => x.clinicId))];
+  const clinicOptions = ctx.clinics.filter((c) => myClinicIds.includes(c.id));
+  const [clinicID, setClinicID] = useState(clinicOptions[0]?.id ?? ctx.clinics[0]?.id ?? 0);
+  const [date, setDate] = useState(cairoToday());
+  const [kind, setKind] = useState<'off' | 'block' | 'extra'>('off');
+  const [startTime, setStartTime] = useState('17:00');
+  const [endTime, setEndTime] = useState('22:00');
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    try {
+      await post('/api/doctor/schedule-exceptions', {
+        doctorID: 0, clinicID: Number(clinicID), date,
+        startTime: kind === 'off' ? null : startTime,
+        endTime: kind === 'off' ? null : endTime,
+        isAvailable: kind === 'extra',
+        reason: reason.trim() || null,
+      });
+      ctx.setModal(null);
+      ctx.showToast(t.exceptionAdded);
+      onDone();
+      await ctx.refresh();
+    } catch (err) {
+      ctx.showToast(errorText(t, err));
+    } finally { setBusy(false); }
+  }
+  return (
+    <form onSubmit={submit}>
+      <div><label htmlFor="ex-clinic">{t.clinic}</label>
+        <select id="ex-clinic" required value={clinicID}
+          onChange={(e) => setClinicID(Number(e.target.value))}>
+          {(clinicOptions.length ? clinicOptions : ctx.clinics).map((c) => (
+            <option key={c.id} value={c.id}>{c.name}</option>
+          ))}
+        </select></div>
+      <div><label htmlFor="ex-date">{t.sessionDate}</label>
+        <input id="ex-date" required type="date" value={date}
+          onChange={(e) => setDate(e.target.value)} /></div>
+      <div><label htmlFor="ex-kind">{t.exceptionType}</label>
+        <select id="ex-kind" value={kind}
+          onChange={(e) => setKind(e.target.value as 'off' | 'block' | 'extra')}>
+          <option value="off">{t.exceptionDayOff}</option>
+          <option value="block">{t.exceptionBlock}</option>
+          <option value="extra">{t.exceptionExtra}</option>
+        </select></div>
+      {kind !== 'off' && (
+        <>
+          <div><label htmlFor="ex-start">{t.startTime}</label>
+            <input id="ex-start" required type="time" value={startTime}
+              onChange={(e) => setStartTime(e.target.value)} /></div>
+          <div><label htmlFor="ex-end">{t.endTime}</label>
+            <input id="ex-end" required type="time" value={endTime}
+              onChange={(e) => setEndTime(e.target.value)} /></div>
+        </>
+      )}
+      <div><label htmlFor="ex-reason">{t.reason}</label>
+        <input id="ex-reason" value={reason} onChange={(e) => setReason(e.target.value)} /></div>
+      <button type="submit" className="btn" disabled={busy}>{t.addException}</button>
+    </form>
+  );
+}
+
 function MySchedulePage({ ctx }: { ctx: Ctx }) {
   const { t, lang, role } = ctx;
-  const { data } = useFetch<SchedulesResponse>('/api/schedules', ctx);
+  const { data, reload } = useFetch<SchedulesResponse>('/api/schedules', ctx);
   const days = dayNames[lang];
   const schedules = (data?.schedules ?? []).filter((s) => s.isActive);
   const exceptions = data?.exceptions ?? [];
@@ -4462,8 +6070,17 @@ function MySchedulePage({ ctx }: { ctx: Ctx }) {
     <>
       <div className="between">
         <h1>{role === 'Doctor' ? t.mySchedule : t.schedules}</h1>
-        <button type="button" className="btn light" onClick={() => void ctx.refresh()}>{t.refreshQueue}</button>
+        <div className="row">
+          {role === 'Doctor' && (
+            <button type="button" className="btn" onClick={() => ctx.setModal({
+              title: t.addException,
+              body: <DoctorExceptionForm ctx={ctx} onDone={reload} />,
+            })}><Icon name="plus" size={17} /> {t.addException}</button>
+          )}
+          <button type="button" className="btn light" onClick={() => { reload(); void ctx.refresh(); }}>{t.refreshQueue}</button>
+        </div>
       </div>
+      {role === 'Doctor' && <p className="muted">{t.editMyScheduleHint}</p>}
 
       <h2>{t.schedules}</h2>
       <div className="card table-wrap">
@@ -4500,6 +6117,7 @@ function MySchedulePage({ ctx }: { ctx: Ctx }) {
             <thead><tr>
               <th>{t.doctor}</th><th>{t.clinic}</th><th>{t.sessionDate}</th>
               <th>{t.exceptionType}</th><th>{t.workingHours}</th><th>{t.reason}</th>
+              {role === 'Doctor' && <th>{t.actions}</th>}
             </tr></thead>
             <tbody>
               {exceptions.map((ex) => (
@@ -4514,6 +6132,13 @@ function MySchedulePage({ ctx }: { ctx: Ctx }) {
                     {ex.startTime && ex.endTime ? `${ex.startTime} – ${ex.endTime}` : '—'}
                   </td>
                   <td>{ex.reason || '—'}</td>
+                  {role === 'Doctor' && (
+                    <td><button type="button" className="btn small outline" onClick={() => {
+                      void api(`/api/doctor/schedule-exceptions/${ex.exceptionId}`, { method: 'DELETE' })
+                        .then(() => { reload(); void ctx.refresh(); })
+                        .catch((err) => ctx.showToast(errorText(t, err)));
+                    }}>{t.deleteException}</button></td>
+                  )}
                 </tr>
               ))}
             </tbody>
@@ -4574,6 +6199,7 @@ function AdminPaymentsPage({ ctx }: { ctx: Ctx }) {
         <Stat title={t.netCollected} value={money(s?.netCollected ?? 0, t)} icon="check" />
         <Stat title={t.pendingPayments} value={money(s?.pending ?? 0, t)} icon="clock" />
       </div>
+      <ReconciliationAttempts ctx={ctx} />
       <div className="card table-wrap">
         {!data ? <div className="empty">{t.loading}</div> : payments.length === 0 ? (
           <div className="empty"><Icon name="money" size={42} /><h3>{t.noPayments}</h3></div>
@@ -4662,5 +6288,141 @@ function RefundForm({ ctx, p, onSaved }: { ctx: Ctx; p: PaymentRow; onSaved: () 
           placeholder={t.refundReasonPlaceholder} /></div>
       <button type="submit" className="btn danger" disabled={busy}>{t.confirmRefund}</button>
     </form>
+  );
+}
+
+
+function ReconciliationAttempts({ ctx }: { ctx: Ctx }) {
+  const { t, lang } = ctx;
+  const confirm = useConfirm();
+  const { data, reload } = useFetch<ReconciliationAttemptRow[]>(
+    '/api/admin/payments/attempts/reconciliation?take=100', ctx);
+  const [reasons, setReasons] = useState<Record<number, string>>({});
+  const [busyId, setBusyId] = useState<number | null>(null);
+  async function resolve(row: ReconciliationAttemptRow) {
+    if (!await confirm({
+      message: `${t.resolveAttemptWarning}\n#${row.attemptId}`,
+      confirmLabel: t.resolveAttempt, danger: true,
+    })) return;
+    setBusyId(row.attemptId);
+    try {
+      await post(`/api/admin/payments/attempts/${row.attemptId}/resolve`,
+        { reason: reasons[row.attemptId]?.trim() || undefined });
+      ctx.showToast(t.resolveDone);
+      await reload();
+      await ctx.refresh();
+    } catch (e) {
+      ctx.showToast(errorText(ctx.t, e));
+    } finally {
+      setBusyId(null);
+    }
+  }
+  return (
+    <div className="card table-wrap">
+      <h2>{t.reconciliationAttempts}</h2>
+      <p className="muted">{t.reconciliationHint}</p>
+      {!data ? <div className="empty">{t.loading}</div> : data.length === 0 ? (
+        <div className="empty"><h3>{t.noReconciliationAttempts}</h3></div>
+      ) : (
+        <table>
+          <thead><tr>
+            <th>{t.attemptCol}</th><th>{t.appointments}</th><th>{t.amount}</th>
+            <th>{t.dateTime}</th><th>{t.resolveReason}</th><th>{t.actions}</th>
+          </tr></thead>
+          <tbody>
+            {data.map((row) => (
+              <tr key={row.attemptId}>
+                <td>#{row.attemptId}<br /><small>{row.provider} · {row.purpose}</small></td>
+                <td>#{row.appointmentId}</td>
+                <td><strong>{money(row.amountMinor / 100, t)}</strong></td>
+                <td><small>{fmtDateTime(row.createdAtUtc, lang)}</small></td>
+                <td>
+                  <input maxLength={300} value={reasons[row.attemptId] ?? ''}
+                    aria-label={t.resolveReason}
+                    onChange={(e) => setReasons((r) => ({ ...r, [row.attemptId]: e.target.value }))} />
+                </td>
+                <td>
+                  <button type="button" className="btn small danger" disabled={busyId === row.attemptId}
+                    onClick={() => void resolve(row)}>{t.resolveAttempt}</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
+function AdminStrikesPage({ ctx }: { ctx: Ctx }) {
+  const { t, lang } = ctx;
+  const confirm = useConfirm();
+  const { data, reload } = useFetch<NoShowStrikeRow[]>('/api/admin/no-show-strikes?take=100', ctx);
+  const [reasons, setReasons] = useState<Record<number, string>>({});
+  const [busyId, setBusyId] = useState<number | null>(null);
+  async function revoke(row: NoShowStrikeRow) {
+    const reason = (reasons[row.id] ?? '').trim();
+    if (reason.length < 3) { ctx.showToast(t.revokeStrikeReason); return; }
+    if (!await confirm({
+      message: `${t.revokeStrike}\n#${row.id} · ${row.kind} · ${row.points}`,
+      confirmLabel: t.revokeStrike,
+    })) return;
+    setBusyId(row.id);
+    try {
+      await post(`/api/admin/no-show-strikes/${row.id}/revoke`, { reason });
+      ctx.showToast(t.revokeStrikeDone);
+      await reload();
+    } catch (e) {
+      ctx.showToast(errorText(ctx.t, e));
+    } finally {
+      setBusyId(null);
+    }
+  }
+  return (
+    <>
+      <h1>{t.noShowStrikes}</h1>
+      <div className="card table-wrap">
+        {!data ? <div className="empty">{t.loading}</div> : data.length === 0 ? (
+          <div className="empty"><h3>{t.noStrikes}</h3></div>
+        ) : (
+          <table>
+            <thead><tr>
+              <th>#</th><th>{t.strikePatient}</th><th>{t.appointments}</th>
+              <th>{t.strikeKind}</th><th>{t.strikePoints}</th><th>{t.dateTime}</th>
+              <th>{t.strikeExpiresAt}</th><th>{t.accountStatus}</th><th>{t.actions}</th>
+            </tr></thead>
+            <tbody>
+              {data.map((row) => (
+                <tr key={row.id}>
+                  <td>#{row.id}</td>
+                  <td><small>patient #{row.patientId}<br />user #{row.userId}</small></td>
+                  <td>#{row.appointmentId}</td>
+                  <td>{row.kind}</td>
+                  <td><strong>{row.points}</strong></td>
+                  <td><small>{fmtDateTime(row.createdAtUtc, lang)}</small></td>
+                  <td><small>{fmtDateTime(row.expiresAtUtc, lang)}</small></td>
+                  <td>
+                    <span className={`badge ${row.revokedAtUtc ? 'inactive' : ''}`}>
+                      {row.revokedAtUtc ? t.strikeRevoked : t.strikeActive}</span>
+                    {row.revokeReason && <><br /><small>{row.revokeReason}</small></>}
+                  </td>
+                  <td>
+                    {row.revokedAtUtc ? <small>—</small> : (
+                      <div className="row">
+                        <input maxLength={300} value={reasons[row.id] ?? ''}
+                          aria-label={t.revokeStrikeReason} placeholder={t.revokeStrikeReason}
+                          onChange={(e) => setReasons((r) => ({ ...r, [row.id]: e.target.value }))} />
+                        <button type="button" className="btn small outline" disabled={busyId === row.id}
+                          onClick={() => void revoke(row)}>{t.revokeStrike}</button>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </>
   );
 }

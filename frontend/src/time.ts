@@ -79,3 +79,26 @@ export function newKey(prefix: string): string {
   if (c && typeof c.randomUUID === 'function') return `${prefix}-${c.randomUUID()}`;
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
+
+/**
+ * "Next available" slot label in Africa/Cairo: اليوم/غدًا (Today/Tomorrow)
+ * for near slots, otherwise a short date, always with the Cairo time.
+ * Returns null for missing/invalid input so callers can show a fallback.
+ */
+export function fmtNextAvailable(
+  iso: string | null | undefined,
+  lang: Lang,
+  labels: { today: string; tomorrow: string },
+): string | null {
+  if (!iso) return null;
+  const when = new Date(iso);
+  if (Number.isNaN(when.getTime())) return null;
+  const { date, minutes } = cairoParts(iso);
+  const today = cairoToday();
+  const [y, m, d] = today.split('-').map(Number);
+  const tomorrow = new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+  const dayLabel = date === today ? labels.today
+    : date === tomorrow ? labels.tomorrow
+      : fmtDate(date, lang);
+  return `${dayLabel} · ${fmtTime(minutes, lang)}`;
+}

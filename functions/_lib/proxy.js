@@ -21,6 +21,7 @@ function backendOrigin(env) {
   // Production backends must be HTTPS; plain HTTP is allowed only for local
   // `wrangler pages dev` against a backend running on the same machine.
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLocal)) return null;
+  if (url.username || url.password || url.search || url.hash || (url.pathname !== '/' && url.pathname !== '')) return null;
   return url;
 }
 
@@ -39,9 +40,16 @@ export async function proxyToBackend(context) {
 
   const incoming = new URL(request.url);
   const target = new URL(incoming.pathname + incoming.search, origin);
+  // Normalized path must stay inside the proxied surface (no %2e%2e escape).
+  if (!target.pathname.startsWith('/api/') && target.pathname !== '/api' &&
+      !target.pathname.startsWith('/hubs/') && target.pathname !== '/hubs') {
+    return new Response(JSON.stringify({ error: 'not_found' }),
+      { status: 404, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
+  }
 
   const headers = new Headers(request.headers);
   headers.delete('host');
+  for (const h of ['cf-connecting-ip','cf-ipcountry','cf-ray','cf-visitor','x-real-ip','forwarded','x-forwarded-for','x-forwarded-proto','x-forwarded-host']) headers.delete(h);
   // Let the backend see the real client/protocol. It only trusts these when
   // ForwardedHeaders:KnownProxies/KnownNetworks is configured for the proxy
   // path in front of it (see DEPLOY_CLOUDFLARE_AR.md).

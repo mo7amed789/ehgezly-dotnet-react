@@ -1,4 +1,4 @@
-# Notification/email regression tests (Round 4/4.1).
+# In-app notification regression tests (Round 4/4.1; email/SMTP removed 2026-12-24).
 # Restores packages by default so a clean checkout works; pass -NoRestore only
 # when a restore has already succeeded for this exact tree.
 param([switch]$NoRestore)

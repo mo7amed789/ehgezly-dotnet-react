@@ -3,7 +3,7 @@ import type { Clinic, DoctorCard, Specialization } from './api';
 import { specialtyName, type Dict, type Lang } from './i18n';
 import { staticPages } from './content';
 import { initials, money } from './time';
-import { Icon } from './components/ui';
+import { Icon, NextAvailableChip } from './components/ui';
 
 /**
  * Public landing (calm lavender scene identity, original code), wired to the
@@ -812,6 +812,58 @@ function featuredDoctors(doctors: DoctorCard[]): DoctorCard[] {
   return [...byDoctor.values()].slice(0, 6);
 }
 
+/**
+ * Unified doctor-card chips. A rating of exactly 0 with real reviews is a
+ * real rating and must render as 0.0; only a missing rating or zero reviews
+ * means a new profile.
+ */
+function RatingChip({ t, rating, reviewCount }: {
+  t: Dict;
+  rating: number | null;
+  reviewCount: number;
+}) {
+  if (rating == null || reviewCount <= 0) {
+    return (
+      <span className="rating-chip rating is-new">
+        <Icon name="star" size={15} /> {t.newProfile}
+      </span>
+    );
+  }
+  return (
+    <span className="rating-chip rating"
+      aria-label={`${rating.toFixed(1)} / 5 · ${reviewCount} ${t.reviews}`}>
+      <Icon name="star" size={15} /> {rating.toFixed(1)}
+      <small>({reviewCount} {t.reviews})</small>
+    </span>
+  );
+}
+
+function PriceChip({ t, price, sub }: { t: Dict; price: number; sub: string }) {
+  return (
+    <div className="price-chip price">
+      {money(price, t)}
+      <small>{sub}</small>
+    </div>
+  );
+}
+
+function SectionHead({ id, title, text, children }: {
+  id: string;
+  title: string;
+  text: string;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div className="section-head between">
+      <div className="section-head-text">
+        <h2 id={id}>{title}</h2>
+        <p className="muted">{text}</p>
+      </div>
+      {children}
+    </div>
+  );
+}
+
 export function LandingTop(props: LandingProps) {
   const { t, lang, doctors, clinics, specs } = props;
   const [query, setQuery] = useState('');
@@ -874,30 +926,55 @@ export function LandingTop(props: LandingProps) {
             </form>
             {(uniqueDoctors > 0 || clinics.length > 0 || specs.length > 0) && (
               <dl className="landing-stats">
-                <div><dt>{uniqueDoctors}</dt><dd>{t.landingStatDoctors}</dd></div>
-                <div><dt>{clinics.length}</dt><dd>{t.landingStatClinics}</dd></div>
-                <div><dt>{specs.length}</dt><dd>{t.landingStatSpecialties}</dd></div>
+                <div className="landing-stat">
+                  <dt><Icon name="doctor" size={20} /> {uniqueDoctors}</dt>
+                  <dd>{t.landingStatDoctors}</dd>
+                </div>
+                <div className="landing-stat">
+                  <dt><Icon name="clinic" size={20} /> {clinics.length}</dt>
+                  <dd>{t.landingStatClinics}</dd>
+                </div>
+                <div className="landing-stat">
+                  <dt><Icon name="heart" size={20} /> {specs.length}</dt>
+                  <dd>{t.landingStatSpecialties}</dd>
+                </div>
               </dl>
             )}
+            <ul className="trust-row">
+              <li className="trust-item">
+                <span className="trust-icon"><Icon name="calendar" size={17} /></span>
+                {t.bookNow}
+              </li>
+              <li className="trust-item">
+                <span className="trust-icon"><Icon name="wallet" size={17} /></span>
+                {t.payAtClinic}
+              </li>
+              <li className="trust-item">
+                <span className="trust-icon"><Icon name="queue" size={17} /></span>
+                {t.landingStep3Title}
+              </li>
+            </ul>
           </div>
           {spotlight && (
-            <article className="landing-spotlight" aria-label={spotlight.doctorName}>
-              <div className="row">
+            <article className="landing-spotlight doctor-card" aria-label={spotlight.doctorName}>
+              <div className="doctor-card-top row">
                 <div className="avatar big">{initials(spotlight.doctorName)}</div>
-                <div>
-                  <h2>{spotlight.doctorName}</h2>
+                <div className="doctor-card-head">
+                  <h2>
+                    <a className="plain-link" href={`#/doctor/${spotlight.doctorId}`}>
+                      {spotlight.doctorName}
+                    </a>
+                  </h2>
                   <div className="specialty">{specialtyName(spotlight.specialty, lang)}</div>
-                  <div className="rating">
-                    {spotlight.rating
-                      ? `★ ${spotlight.rating} (${spotlight.reviewCount} ${t.reviews})`
-                      : t.newProfile}
-                  </div>
+                  <RatingChip t={t} rating={spotlight.rating}
+                    reviewCount={spotlight.reviewCount} />
                 </div>
               </div>
-              <div className="between">
-                <div className="price">{money(spotlight.price, t)}
-                  <small>{spotlight.clinicName}</small>
-                </div>
+              <div className="row">
+                <NextAvailableChip t={t} lang={lang} iso={spotlight.nextAvailableAt} />
+              </div>
+              <div className="doctor-card-foot between">
+                <PriceChip t={t} price={spotlight.price} sub={spotlight.clinicName} />
                 <button type="button" className="btn" onClick={() => props.onBook(spotlight)}>
                   {t.bookNow}
                 </button>
@@ -908,11 +985,8 @@ export function LandingTop(props: LandingProps) {
       </section>
 
       <section className="stack landing-section" aria-labelledby="landing-specs-title">
-        <div className="between">
-          <div>
-            <h2 id="landing-specs-title">{t.landingSpecialtiesTitle}</h2>
-            <p className="muted">{t.landingSpecialtiesText}</p>
-          </div>
+        <SectionHead id="landing-specs-title" title={t.landingSpecialtiesTitle}
+          text={t.landingSpecialtiesText}>
           {specs.length > 3 && (
             <div className="row landing-slider-nav">
               <button type="button" className="btn outline small"
@@ -921,9 +995,12 @@ export function LandingTop(props: LandingProps) {
                 aria-label={t.landingSliderNext} onClick={() => slide(1)}>›</button>
             </div>
           )}
-        </div>
+        </SectionHead>
         {specs.length === 0 ? (
-          <div className="card empty"><p>{t.landingNoSpecialties}</p></div>
+          <div className="card empty empty-state">
+            <Icon name="search" size={42} />
+            <p>{t.landingNoSpecialties}</p>
+          </div>
         ) : (
           <div ref={sliderRef} className="landing-spec-slider">
             {specs.map((s) => (
@@ -939,17 +1016,14 @@ export function LandingTop(props: LandingProps) {
       </section>
 
       <section className="stack landing-section" aria-labelledby="landing-featured-title">
-        <div className="between">
-          <div>
-            <h2 id="landing-featured-title">{t.landingFeaturedTitle}</h2>
-            <p className="muted">{t.landingFeaturedText}</p>
-          </div>
+        <SectionHead id="landing-featured-title" title={t.landingFeaturedTitle}
+          text={t.landingFeaturedText}>
           <button type="button" className="btn outline" onClick={props.onBrowseAll}>
             {t.landingBrowseAll}
           </button>
-        </div>
+        </SectionHead>
         {featured.length === 0 ? (
-          <div className="card empty">
+          <div className="card empty empty-state">
             <Icon name="doctor" size={42} />
             <h3>{t.noDoctors}</h3>
             <p>{t.landingNoDoctorsYet}</p>
@@ -957,28 +1031,31 @@ export function LandingTop(props: LandingProps) {
         ) : (
           <div className="grid">
             {featured.map((d) => (
-              <article key={`${d.doctorId}-${d.clinicId}`} className="card doctor landing-doctor-card">
-                <div className="row">
+              <article key={`${d.doctorId}-${d.clinicId}`}
+                className="card doctor doctor-card landing-doctor-card">
+                <div className="doctor-card-top row">
                   <div className="avatar big">{initials(d.doctorName)}</div>
-                  <div>
+                  <div className="doctor-card-head">
                     <h3><a className="plain-link" href={`#/doctor/${d.doctorId}`}>{d.doctorName}</a></h3>
                     <div className="specialty">{specialtyName(d.specialty, lang)}</div>
-                    <div className="rating">
-                      {d.rating ? `★ ${d.rating} (${d.reviewCount} ${t.reviews})` : t.newProfile}
-                    </div>
+                    <RatingChip t={t} rating={d.rating} reviewCount={d.reviewCount} />
                   </div>
                 </div>
                 {d.subtitle && <div className="info">{d.subtitle}</div>}
-                <div>
+                <div className="doctor-card-clinic">
                   <strong><Icon name="clinic" size={16} />{' '}
                     <a className="plain-link" href={`#/clinic/${d.clinicId}`}>{d.clinicName}</a>
                   </strong>
-                  <div className="muted">{d.clinicAddress}</div>
-                </div>
-                <div className="between">
-                  <div className="price">{money(d.price, t)}
-                    <small>{d.durationMinutes} {t.minutes} · {t.consultation}</small>
+                  <div className="muted">
+                    <Icon name="pin" size={14} /> {d.clinicAddress}
                   </div>
+                </div>
+                <div className="row">
+                  <NextAvailableChip t={t} lang={lang} iso={d.nextAvailableAt} />
+                </div>
+                <div className="doctor-card-foot between">
+                  <PriceChip t={t} price={d.price}
+                    sub={`${d.durationMinutes} ${t.minutes} · ${t.consultation}`} />
                   <div className="row">
                     <a className="btn outline small" href={`#/doctor/${d.doctorId}`}>{t.viewProfile}</a>
                     <button type="button" className="btn" onClick={() => props.onBook(d)}>
@@ -1012,15 +1089,15 @@ export function LandingBottom(props: LandingProps) {
   return (
     <>
       <section className="stack landing-section" aria-labelledby="landing-how-title">
-        <div>
-          <h2 id="landing-how-title">{t.landingHowTitle}</h2>
-          <p className="muted">{t.landingHowText}</p>
-        </div>
+        <SectionHead id="landing-how-title" title={t.landingHowTitle}
+          text={t.landingHowText} />
         <ol className="landing-steps">
           {steps.map((s, i) => (
-            <li key={s.title} className="card landing-step">
+            <li key={s.title} className="card landing-step step-card">
               <span className="landing-step-num" aria-hidden="true">{i + 1}</span>
-              <span className="stat-icon"><Icon name={s.icon} size={22} /></span>
+              <span className="stat-icon landing-step-icon">
+                <Icon name={s.icon} size={22} />
+              </span>
               <h3>{s.title}</h3>
               <p className="muted">{s.text}</p>
             </li>
@@ -1029,7 +1106,7 @@ export function LandingBottom(props: LandingProps) {
       </section>
 
       <section className="landing-queue-band" aria-labelledby="landing-queue-title">
-        <div>
+        <div className="section-head-text queue-band-head">
           <div className="eyebrow">{t.liveQueue}</div>
           <h2 id="landing-queue-title">{t.landingQueueTitle}</h2>
           <p>{t.landingQueueText}</p>
@@ -1040,14 +1117,14 @@ export function LandingBottom(props: LandingProps) {
       </section>
 
       <section className="stack landing-section" aria-labelledby="landing-portals-title">
-        <div>
-          <h2 id="landing-portals-title">{t.landingPortalsTitle}</h2>
-          <p className="muted">{t.landingPortalsText}</p>
-        </div>
+        <SectionHead id="landing-portals-title" title={t.landingPortalsTitle}
+          text={t.landingPortalsText} />
         <div className="grid landing-portals">
           {portals.map((p) => (
-            <article key={p.title} className="card landing-portal">
-              <span className="stat-icon"><Icon name={p.icon} size={22} /></span>
+            <article key={p.title} className="card landing-portal portal-card">
+              <span className="stat-icon landing-portal-icon">
+                <Icon name={p.icon} size={22} />
+              </span>
               <h3>{p.title}</h3>
               <p className="muted">{p.text}</p>
             </article>
@@ -1056,17 +1133,14 @@ export function LandingBottom(props: LandingProps) {
       </section>
 
       <section className="stack landing-section" aria-labelledby="landing-faq-title">
-        <div className="between">
-          <div>
-            <h2 id="landing-faq-title">{t.landingFaqTitle}</h2>
-            <p className="muted">{t.landingFaqText}</p>
-          </div>
+        <SectionHead id="landing-faq-title" title={t.landingFaqTitle}
+          text={t.landingFaqText}>
           <a className="btn outline" href="#/faq">{t.faq}</a>
-        </div>
+        </SectionHead>
         <div className="landing-faq">
           {faq.map((s) => (
             <details key={s.heading} className="card landing-faq-item">
-              <summary>{s.heading}</summary>
+              <summary><span className="landing-faq-q">{s.heading}</span></summary>
               {s.body.map((p) => <p key={p.slice(0, 40)} className="muted">{p}</p>)}
             </details>
           ))}
@@ -1074,7 +1148,7 @@ export function LandingBottom(props: LandingProps) {
       </section>
 
       <section className="landing-cta" aria-labelledby="landing-cta-title">
-        <div>
+        <div className="section-head-text cta-head">
           <h2 id="landing-cta-title">{t.landingCtaTitle}</h2>
           <p>{t.landingCtaText}</p>
         </div>

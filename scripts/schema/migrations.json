@@ -1,5 +1,5 @@
 {
-  "description": "Expected EF Core migration ids in order, read by scripts/db-tool.mjs. Includes the fix-round 9th migration (Round8FixAllHardening).",
+  "description": "Expected EF Core migration ids in order, read by scripts/db-tool.mjs. 16 migrations through the 2026-12-24 merge (email removal + FK/EventKey).",
   "migrations": [
     "20261219110358_Round3Baseline",
     "20261219112536_Round3AuditLogs",
@@ -9,6 +9,13 @@
     "20261222111050_Round6EDisplayAuth",
     "20261222155125_Round7ADoctorWorkspace",
     "20261223035544_Round7BCaseManagement",
-    "20261223092546_Round8FixAllHardening"
+    "20261223092546_Round8FixAllHardening",
+    "20261223194822_NoShowProtectionAndFlowCompletion",
+    "20261223201321_DoctorSelfSignupApproval",
+    "20261224050649_DoctorOwnClinic",
+    "20261224053140_DoctorInvitesAndSessionSource",
+    "20261224070000_SecurityReviewSessionClose",
+    "20261224080000_RemoveEmailManualPasswordReset",
+    "20261224090000_MergeFkOwnershipEventKey"
   ]
 }

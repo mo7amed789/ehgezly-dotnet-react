@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  ApiError, api, fetchMe, parseAuthResponse, parseDisplaySnapshot,
-  parseQueueSnapshot, post, setUnauthorizedHandler,
+  ApiError, api, downloadReportsCsv, fetchCaptcha, fetchMe,
+  filenameFromContentDisposition, parseAuthResponse, parseCaptcha,
+  parseDisplaySnapshot, parseQueueSnapshot, post, setUnauthorizedHandler,
 } from '../api';
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -141,5 +142,65 @@ describe('runtime validation (M14)', () => {
     expect(parseDisplaySnapshot({
       sessionId: 1, queueVersion: 2, queueStatus: 'Open', upcomingTicketNumbers: [3],
     }).upcomingTicketNumbers).toEqual([3]);
+  });
+});
+
+describe('captcha (login/register challenge)', () => {
+  it('parses a challenge and treats disabled payloads as absent', () => {
+    expect(parseCaptcha({ id: 'c1', question: '3 + 4 = ?' }))
+      .toEqual({ id: 'c1', question: '3 + 4 = ?' });
+    expect(parseCaptcha({ id: 7, question: '9 - 2 = ?' }))
+      .toEqual({ id: 7, question: '9 - 2 = ?' });
+    expect(parseCaptcha({ enabled: false })).toBeNull();
+    expect(parseCaptcha({})).toBeNull();
+    expect(parseCaptcha(null)).toBeNull();
+  });
+
+  it('resolves null when the backend has CAPTCHA disabled (404)', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(404, {})));
+    await expect(fetchCaptcha()).resolves.toBeNull();
+  });
+
+  it('fetches a fresh question from /api/auth/captcha', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(200, { id: 'x', question: '5 + 1 = ?' }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(fetchCaptcha()).resolves.toEqual({ id: 'x', question: '5 + 1 = ?' });
+    expect((fetchMock.mock.calls[0] as unknown as [string])[0]).toBe('/api/auth/captcha');
+  });
+});
+
+describe('reports CSV download', () => {
+  it('requests export.csv with the date filter and reads the filename', async () => {
+    const fetchMock = vi.fn(async () => new Response('a,b\n1,2', {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/csv',
+        'Content-Disposition': 'attachment; filename="reports-2026.csv"',
+      },
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const file = await downloadReportsCsv('2026-12-01', '2026-12-24');
+    expect((fetchMock.mock.calls[0] as unknown as [string])[0])
+      .toBe('/api/admin/reports/export.csv?from=2026-12-01&to=2026-12-24');
+    expect(file.filename).toBe('reports-2026.csv');
+    await expect(file.blob.text()).resolves.toContain('a,b');
+  });
+
+  it('omits empty filters and sanitises server filenames', async () => {
+    const fetchMock = vi.fn(async () => new Response('x', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const file = await downloadReportsCsv('', '');
+    expect((fetchMock.mock.calls[0] as unknown as [string])[0]).toBe('/api/admin/reports/export.csv');
+    expect(file.filename).toBe('ehgezly-reports.csv');
+    expect(filenameFromContentDisposition(
+      "attachment; filename*=UTF-8''..%2Fevil.csv", 'fallback.csv')).toBe('_evil.csv');
+    expect(filenameFromContentDisposition(null, 'fallback.csv')).toBe('fallback.csv');
+  });
+
+  it('maps download errors to ApiError', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(403, { error: 'forbidden' })));
+    const err = await downloadReportsCsv('', '').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(403);
   });
 });

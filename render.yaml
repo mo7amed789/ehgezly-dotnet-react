@@ -33,8 +33,8 @@ services:
         value: "0"
       - key: Cors__AllowedOrigins__0
         value: https://ehgezly.pages.dev
-      - key: Email__PublicBaseUrl
-        value: https://ehgezly.pages.dev
+      - key: Captcha__Enabled
+        value: "true"
       # Litestream -> Backblaze B2 (bucket/endpoint/keys from the B2 console).
       - key: LITESTREAM_PATH
         value: ehgezly/db
@@ -50,8 +50,6 @@ services:
         sync: false
       # Secrets / site-specific values — set in dashboard, never commit.
       - key: Jwt__Key
-        sync: false
-      - key: PasswordReset__Key
         sync: false
       # The Render hostname, e.g. ehgezly-api.onrender.com (no scheme).
       - key: AllowedHosts

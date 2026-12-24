@@ -16,5 +16,5 @@ numReplicas = 1
 # ASPNETCORE_ENVIRONMENT=Production, ASPNETCORE_URLS=http://0.0.0.0:5080,
 # PORT=5080, DemoMode=false, Database__Provider=Sqlite,
 # ConnectionStrings__Default, DataProtection__KeysDirectory,
-# Jwt__Key, PasswordReset__Key, AllowedHosts, Cors__AllowedOrigins__0,
-# Database__MigrateOnStartup, Email__PublicBaseUrl
+# Jwt__Key, AllowedHosts, Cors__AllowedOrigins__0,
+# Database__MigrateOnStartup

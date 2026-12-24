@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
-import type { Dict } from '../i18n';
+import type { Dict, Lang } from '../i18n';
+import { fmtNextAvailable } from '../time';
 
 /** Shared presentational components extracted from App.tsx (M5). */
 
@@ -21,6 +22,18 @@ const paths: Record<string, string> = {
   heart: 'M20.8 5.6a5.5 5.5 0 0 0-7.8 0L12 6.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8L12 22l8.8-8.6a5.5 5.5 0 0 0 0-7.8M3 12h5l2-4 3 8 2-4h6',
   phone: 'M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.5 2.1L8 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.5c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.8 2.1z',
   clock: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20M12 6v6l4 2',
+  star: 'M12 3l2.7 5.6 6.1.8-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1L3.2 9.4l6.1-.8z',
+  shield: 'M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6zM9 12l2 2 4-4',
+  wallet: 'M3 7a2 2 0 0 1 2-2h13v3H5a2 2 0 0 0 0 4h16v7H5a2 2 0 0 1-2-2zM17 15.5h.01',
+  users: 'M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M3 20v-1.5A4.5 4.5 0 0 1 7.5 14h3A4.5 4.5 0 0 1 15 18.5V20M16 4.5a3.5 3.5 0 0 1 0 6.5M18 14.3A4.5 4.5 0 0 1 21 18.5V20',
+  settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1',
+  file: 'M6 2.5h8L19 7.5v14H6zM14 2.5v5h5M9 13h6M9 17h6',
+  chart2: 'M5 20v-6M11 20V6M17 20v-9M3 20h18',
+  pin: 'M12 21s-6.5-5.3-6.5-10A6.5 6.5 0 0 1 12 4.5 6.5 6.5 0 0 1 18.5 11c0 4.7-6.5 10-6.5 10zM12 13.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5',
+  edit: 'M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17zM13.5 6.5l3 3',
+  trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6',
+  eye: 'M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6',
+  download: 'M12 3v12M6.5 10L12 15.5 17.5 10M4 20h16',
 };
 
 export function Icon({ name, size = 20 }: { name: string; size?: number }) {
@@ -57,11 +70,48 @@ export function Stars({ value }: { value: number }) {
 export function Stat({ title, value, icon }: { title: string; value: string; icon: string }) {
   return (
     <div className="card stat">
-      <div className="between">
-        <span className="muted">{title}</span>
+      <div className="between stat-top">
+        <span className="muted stat-title">{title}</span>
         <span className="stat-icon"><Icon name={icon} size={21} /></span>
       </div>
-      <strong>{value}</strong>
+      <strong className="stat-value">{value}</strong>
+    </div>
+  );
+}
+
+/** Honest empty state for lists/sections with no data yet. */
+export function EmptyState({ icon, title, text, action }: {
+  icon?: string;
+  title: string;
+  text?: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="card empty empty-state">
+      {icon && <span className="empty-state-icon"><Icon name={icon} size={42} /></span>}
+      <h3>{title}</h3>
+      {text && <p>{text}</p>}
+      {action && <div className="empty-state-action">{action}</div>}
+    </div>
+  );
+}
+
+/** Decorative loading placeholder shaped like a content card. */
+export function SkeletonCard({ lines = 3 }: { lines?: number }) {
+  const count = Math.max(1, Math.min(6, lines));
+  return (
+    <div className="card skeleton-card" aria-hidden="true">
+      <div className="skeleton-card-top">
+        <span className="skeleton-avatar" />
+        <span className="skeleton-lines">
+          <span className="skeleton-line skeleton-line-wide" />
+          <span className="skeleton-line skeleton-line-short" />
+        </span>
+      </div>
+      {Array.from({ length: count }, (_, i) => (
+        <span key={i}
+          className={`skeleton-line${i === count - 1 ? ' skeleton-line-short' : ''}`} />
+      ))}
     </div>
   );
 }
@@ -91,6 +141,8 @@ export function Modal({ title, closeLabel, onClose, children }: {
     (first ?? panel)?.focus();
 
     const onKey = (e: KeyboardEvent) => {
+      // A ConfirmDialog overlay owns the keyboard while it is open.
+      if (document.querySelector('.confirm-bg')) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onCloseRef.current();
@@ -128,5 +180,20 @@ export function Modal({ title, closeLabel, onClose, children }: {
         {children}
       </section>
     </div>
+  );
+}
+
+/** "Next available" chip for doctor cards (directory, landing, profiles). */
+export function NextAvailableChip({ t, lang, iso }: {
+  t: Dict; lang: Lang; iso: string | null | undefined;
+}) {
+  const label = fmtNextAvailable(iso, lang, { today: t.todayLabel, tomorrow: t.tomorrowLabel });
+  if (!label) {
+    return <span className="next-available none"><Icon name="clock" size={15} /> {t.noNextAvailable}</span>;
+  }
+  return (
+    <span className="next-available">
+      <Icon name="clock" size={15} /> {t.nextAvailable}: {label}
+    </span>
   );
 }
